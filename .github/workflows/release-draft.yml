@@ -27,9 +27,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# The release PR is opened with the GitHub App token below, so GITHUB_TOKEN only reads.
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   publish-draft-release:
@@ -141,10 +141,27 @@ jobs:
           exclude-types: chore,ci,test,build
           kits-path: kits
 
+      # A short-lived GitHub App token, scoped to this repository, opens the release PR.
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.SDK_RELEASE_GITHUB_CLIENT_ID }}
+          private-key: ${{ secrets.SDK_RELEASE_GITHUB_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: mparticle-android-sdk
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Create Pull Request
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
-          token: ${{ secrets.MP_SEMANTIC_RELEASE_BOT }}
+          token: ${{ steps.app-token.outputs.token }}
+          sign-commits: true
+          # The release PR changes only these files; nothing the smoke tests leave behind is committed.
+          add-paths: |
+            VERSION
+            CHANGELOG.md
           commit-message: "chore: prepare release ${{ steps.compose-version.outputs.new-version }}"
           branch: release-prep/${{ steps.compose-version.outputs.new-version }}
           title: "chore: prepare release ${{ steps.compose-version.outputs.new-version }}"
