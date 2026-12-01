@@ -11,6 +11,7 @@ import com.mparticle.consent.CCPAConsent
 import com.mparticle.consent.ConsentState
 import com.mparticle.consent.GDPRConsent
 import com.mparticle.internal.AccessUtils
+import com.mparticle.internal.MPUtility
 import com.mparticle.testutils.AndroidUtils
 import com.mparticle.testutils.BaseCleanStartedEachTest
 import com.mparticle.testutils.MPLatch
@@ -90,7 +91,7 @@ class MParticleUserDelegateITest : BaseCleanStartedEachTest() {
                 if (storedUserAttributes[key1] == null) {
                     Assert.assertNull(value1)
                 } else {
-                    Assert.assertEquals(storedUserAttributes[key1].toString(), value1)
+                    Assert.assertEquals(MPUtility.toNumberOrString(value1), storedUserAttributes[key1])
                 }
             }
         }
