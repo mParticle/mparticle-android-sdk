@@ -3,6 +3,7 @@ package com.mparticle.kits
 import org.junit.Assert
 import org.junit.Test
 import java.util.LinkedList
+import java.util.Locale
 
 class KitUtilsTest {
     @Test
@@ -41,5 +42,17 @@ class KitUtilsTest {
         singleElementList.add("tester")
         Assert.assertEquals("tester", KitUtils.join(singleElementList, "whatever"))
         Assert.assertEquals("1whatevertestwhatevertest 2", KitUtils.join(testList, "whatever"))
+    }
+
+    @Test
+    fun testHashForFilteringIsLocaleIndependent() {
+        val defaultLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"))
+            Assert.assertEquals("first name".hashCode(), KitUtils.hashForFiltering("FIRST NAME"))
+            Assert.assertEquals(KitUtils.hashForFiltering("item"), KitUtils.hashForFiltering("ITEM"))
+        } finally {
+            Locale.setDefault(defaultLocale)
+        }
     }
 }

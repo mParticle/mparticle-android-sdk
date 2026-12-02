@@ -52,6 +52,7 @@ import java.util.Collection;
 import java.util.Date;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TimeZone;
 import java.util.UUID;
@@ -514,7 +515,7 @@ public class MPUtility {
         if (input == null || input.length() == 0)
             return hash;
 
-        char[] chars = input.toLowerCase().toCharArray();
+        char[] chars = input.toLowerCase(Locale.ROOT).toCharArray();
 
         for (char c : chars) {
             hash = ((hash << 5) - hash) + c;

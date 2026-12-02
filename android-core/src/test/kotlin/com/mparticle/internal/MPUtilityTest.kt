@@ -19,6 +19,7 @@ import org.mockito.Mockito
 import org.mockito.Mockito.`when`
 import org.mockito.MockitoAnnotations
 import java.util.Collections
+import java.util.Locale
 import java.util.UUID
 
 class MPUtilityTest {
@@ -356,5 +357,20 @@ class MPUtilityTest {
         val context: Context? = null
         val orientation: Int = MPUtility.getOrientation(context)
         Assert.assertEquals(Configuration.ORIENTATION_UNDEFINED, orientation)
+    }
+
+    @Test
+    fun testMpHashIsLocaleIndependent() {
+        val defaultLocale = Locale.getDefault()
+        try {
+            for (tag in listOf("tr-TR", "az-AZ")) {
+                Locale.setDefault(Locale.forLanguageTag(tag))
+                Assert.assertEquals("title".hashCode(), MPUtility.mpHash("TITLE"))
+                Assert.assertEquals(MPUtility.mpHash("title"), MPUtility.mpHash("Title"))
+                Assert.assertEquals("ignored".hashCode(), MPUtility.mpHash("IGNORED"))
+            }
+        } finally {
+            Locale.setDefault(defaultLocale)
+        }
     }
 }
