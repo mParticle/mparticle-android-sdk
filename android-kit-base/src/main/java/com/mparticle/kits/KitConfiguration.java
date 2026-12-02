@@ -32,6 +32,7 @@ public class KitConfiguration {
 
     private final static int ENTITY_PRODUCT = 1;
     private final static int ENTITY_PROMOTION = 2;
+    private final static String FILTERED_PRODUCT_VALUE = "Unknown";
     final static String KEY_ID = "id";
     final static String KEY_ATTRIBUTE_VALUE_FILTERING = "avf";
     private final static String KEY_PROPERTIES = "as";
@@ -750,6 +751,21 @@ public class KitConfiguration {
 
     private Product filterProductAttributes(Product product, SparseBooleanArray filters) {
         Product.Builder productBuilder = new Product.Builder(product);
+        // Name and SKU are non-null on Product, so a filtered value is replaced with the same
+        // placeholder Product itself uses when either is missing.
+        if (!filters.get(KitUtils.hashForFiltering(CommerceEventUtils.Constants.ATT_PRODUCT_NAME), true)) {
+            productBuilder.name(FILTERED_PRODUCT_VALUE);
+        }
+        if (!filters.get(KitUtils.hashForFiltering(CommerceEventUtils.Constants.ATT_PRODUCT_ID), true)) {
+            productBuilder.sku(FILTERED_PRODUCT_VALUE);
+        }
+        if (!filters.get(KitUtils.hashForFiltering(CommerceEventUtils.Constants.ATT_PRODUCT_PRICE), true)) {
+            productBuilder.unitPrice(0);
+        }
+        if (!filters.get(KitUtils.hashForFiltering(CommerceEventUtils.Constants.ATT_PRODUCT_QUANTITY), true)) {
+            // 1 is the Product.Builder default, so a filtered quantity reads as none given.
+            productBuilder.quantity(1);
+        }
         if (product.getCustomAttributes() != null && product.getCustomAttributes().size() > 0) {
             HashMap<String, String> filteredCustomAttributes = new HashMap<String, String>(product.getCustomAttributes().size());
             for (Map.Entry<String, String> customAttribute : product.getCustomAttributes().entrySet()) {

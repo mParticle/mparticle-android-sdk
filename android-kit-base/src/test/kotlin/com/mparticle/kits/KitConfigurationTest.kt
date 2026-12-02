@@ -397,6 +397,74 @@ class KitConfigurationTest {
         Assert.assertNull(filteredProduct?.brand)
     }
 
+    private fun productAttributeFilterConfiguration(attributeName: String): KitConfiguration {
+        val productFilters = JSONObject().put(KitUtils.hashForFiltering(attributeName).toString(), 0)
+        val hashes = JSONObject().put("afa", JSONObject().put("1", productFilters))
+        return MockKitConfiguration.createKitConfiguration(JSONObject().put("id", 28).put("hs", hashes))
+    }
+
+    private fun filteredProduct(attributeName: String): Product? {
+        val event =
+            CommerceEvent
+                .Builder(
+                    Product.CHECKOUT,
+                    Product
+                        .Builder("product name", "product sku", 12.5)
+                        .quantity(3.0)
+                        .build(),
+                ).build()
+        return productAttributeFilterConfiguration(attributeName)
+            .filterCommerceEvent(event)
+            .products
+            ?.get(0)
+    }
+
+    @Test
+    @Throws(Exception::class)
+    fun testFilterCommerceEntityAttributeProductName() {
+        val product = filteredProduct(CommerceEventUtils.Constants.ATT_PRODUCT_NAME)
+        Assert.assertNotNull(product)
+        Assert.assertNotEquals("product name", product?.name)
+        Assert.assertEquals("product sku", product?.sku)
+        Assert.assertEquals(12.5, product?.unitPrice ?: 0.0, 0.0)
+        Assert.assertEquals(3.0, product?.quantity ?: 0.0, 0.0)
+    }
+
+    @Test
+    @Throws(Exception::class)
+    fun testFilterCommerceEntityAttributeProductSku() {
+        val product = filteredProduct(CommerceEventUtils.Constants.ATT_PRODUCT_ID)
+        Assert.assertNotNull(product)
+        Assert.assertNotEquals("product sku", product?.sku)
+        Assert.assertEquals("product name", product?.name)
+        Assert.assertEquals(12.5, product?.unitPrice ?: 0.0, 0.0)
+        Assert.assertEquals(3.0, product?.quantity ?: 0.0, 0.0)
+    }
+
+    @Test
+    @Throws(Exception::class)
+    fun testFilterCommerceEntityAttributeProductUnitPrice() {
+        val product = filteredProduct(CommerceEventUtils.Constants.ATT_PRODUCT_PRICE)
+        Assert.assertNotNull(product)
+        Assert.assertEquals(0.0, product?.unitPrice ?: -1.0, 0.0)
+        Assert.assertEquals(0.0, product?.totalAmount ?: -1.0, 0.0)
+        Assert.assertEquals("product name", product?.name)
+        Assert.assertEquals("product sku", product?.sku)
+        Assert.assertEquals(3.0, product?.quantity ?: 0.0, 0.0)
+    }
+
+    @Test
+    @Throws(Exception::class)
+    fun testFilterCommerceEntityAttributeProductQuantity() {
+        val product = filteredProduct(CommerceEventUtils.Constants.ATT_PRODUCT_QUANTITY)
+        Assert.assertNotNull(product)
+        Assert.assertEquals(1.0, product?.quantity ?: 0.0, 0.0)
+        Assert.assertEquals(12.5, product?.totalAmount ?: 0.0, 0.0)
+        Assert.assertEquals("product name", product?.name)
+        Assert.assertEquals("product sku", product?.sku)
+        Assert.assertEquals(12.5, product?.unitPrice ?: 0.0, 0.0)
+    }
+
     @Test
     @Throws(Exception::class)
     fun testFilterCommerceEventType() {
