@@ -53,7 +53,7 @@ class MParticleUserTest {
             )
         val ids = HashMap<IdentityType, String>()
         ids[IdentityType.Alias] = "alias test"
-        (id?.currentUser as MParticleUserImpl?)?.userIdentities = ids
+        (id?.currentUser as MParticleUserImpl?)?.setUserIdentities(ids)
     }
 
     @Test

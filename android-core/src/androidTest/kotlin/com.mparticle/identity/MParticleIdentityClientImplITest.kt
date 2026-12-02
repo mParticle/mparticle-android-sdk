@@ -240,7 +240,7 @@ class MParticleIdentityClientImplITest : BaseCleanStartedEachTest() {
                     .getInstance()
                     ?.Identity()
                     ?.currentUser as MParticleUserImpl?
-                )?.userIdentities = oldUserIdentities
+                )?.setUserIdentities(oldUserIdentities)
             val latch: CountDownLatch = MPLatch(1)
             val checked = MutableBoolean(false)
             setApiClient(
