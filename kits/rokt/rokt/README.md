@@ -119,6 +119,14 @@ RoktLayout(
 )
 ```
 
+### Placement analytics
+
+Placement requests log `selectPlacements` or `selectShoppableAds` events with type
+`Other`. These events contain no custom attributes, so Rokt-visible identities,
+user attributes, and caller-supplied placement attributes are not copied into
+analytics events forwarded to other kits. The attributes sent directly to Rokt
+are unaffected. This also applies to `RoktLayout`.
+
 ## Documentation
 
 [Rokt integration](https://docs.rokt.com/developers/integration-guides/android/overview)

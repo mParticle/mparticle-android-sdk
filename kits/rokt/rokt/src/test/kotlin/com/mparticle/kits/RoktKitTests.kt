@@ -1467,7 +1467,7 @@ class RoktKitTests {
     }
 
     @Test
-    fun test_prepareFinalAttributes_logs_attributes_event() {
+    fun test_prepareFinalAttributes_logs_event_without_custom_attributes() {
         val mParticleMock = MParticle.getInstance()!!
         val method: Method = RoktKit::class.java.getDeclaredMethod(
             "prepareFinalAttributes",
@@ -1493,14 +1493,43 @@ class RoktKitTests {
         val loggedEvent = eventCaptor.value
         assertEquals("selectPlacements", loggedEvent.eventName)
         assertEquals(MParticle.EventType.Other, loggedEvent.eventType)
-        assertEquals(
-            mapOf(
-                "user_key" to "user_val",
-                "attr1" to "val1",
-                "mpid" to "9876",
-            ),
-            loggedEvent.customAttributes,
+        assertNull(loggedEvent.customAttributes)
+    }
+
+    @Test
+    fun test_prepareFinalAttributes_sends_identities_to_rokt_and_leaves_them_out_of_the_logged_event() {
+        val mParticleMock = MParticle.getInstance()!!
+        val method: Method = RoktKit::class.java.getDeclaredMethod(
+            "prepareFinalAttributes",
+            FilteredMParticleUser::class.java,
+            Map::class.java,
         )
+        method.isAccessible = true
+
+        val mockFilterUser = mock(FilteredMParticleUser::class.java)
+        val userIdentities = HashMap<IdentityType, String>()
+        userIdentities[IdentityType.Email] = "test@example.com"
+        userIdentities[IdentityType.CustomerId] = "customer-123"
+        userIdentities[IdentityType.MobileNumber] = "555-0100"
+        Mockito.`when`(mockFilterUser.userIdentities).thenReturn(userIdentities)
+        Mockito.`when`(mockFilterUser.id).thenReturn(9876L)
+        Mockito.`when`(mockFilterUser.userAttributes).thenReturn(hashMapOf<String, Any?>("user_key" to "user_val"))
+
+        roktKit.configuration = MockKitConfiguration.createKitConfiguration(JSONObject().put("hs", JSONObject()))
+
+        @Suppress("UNCHECKED_CAST")
+        val finalAttributes = method.invoke(roktKit, mockFilterUser, mapOf("attr1" to "val1")) as Map<String, String>
+
+        // Rokt still receives the identities it is permitted to see.
+        assertEquals("test@example.com", finalAttributes["email"])
+        assertEquals("customer-123", finalAttributes["customerid"])
+        assertEquals("555-0100", finalAttributes["mobile_number"])
+
+        // The event core forwards to every other kit carries none of them.
+        val eventCaptor = ArgumentCaptor.forClass(MPEvent::class.java)
+        Mockito.verify(mParticleMock).logEvent(eventCaptor.capture())
+        assertEquals("selectPlacements", eventCaptor.value.eventName)
+        assertNull(eventCaptor.value.customAttributes)
     }
 
     @Test
@@ -1533,13 +1562,7 @@ class RoktKitTests {
 
         val eventCaptor = ArgumentCaptor.forClass(MPEvent::class.java)
         Mockito.verify(mParticleMock).logEvent(eventCaptor.capture())
-        assertEquals(
-            mapOf(
-                "attr1" to "val1",
-                "mpid" to "9876",
-            ),
-            eventCaptor.value.customAttributes,
-        )
+        assertNull(eventCaptor.value.customAttributes)
     }
 
     @Test
@@ -1631,15 +1654,7 @@ class RoktKitTests {
             val loggedEvent = eventCaptor.value
             assertEquals("selectShoppableAds", loggedEvent.eventName)
             assertEquals(MParticle.EventType.Other, loggedEvent.eventType)
-            assertEquals(
-                mapOf(
-                    "user_key" to "user_val",
-                    "attr1" to "val1",
-                    "mpid" to "9876",
-                    "email" to "test@example.com",
-                ),
-                loggedEvent.customAttributes,
-            )
+            assertNull(loggedEvent.customAttributes)
         } finally {
             unmockkObject(Rokt)
         }

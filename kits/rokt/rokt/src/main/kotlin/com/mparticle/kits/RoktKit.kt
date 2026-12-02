@@ -60,9 +60,9 @@ internal fun canonicalPrivacyKey(key: String): String? = when (key.lowercase()) 
 internal fun isReservedAttributeKey(key: String): Boolean =
     key.equals(ROKT_ATTRIBUTE_SANDBOX_MODE, ignoreCase = true) || canonicalPrivacyKey(key) != null
 
-// Sent to Rokt, but skipped in new user-profile writes and in the kit's logged selectPlacements
-// and selectShoppableAds events (does not remove values stored by earlier versions or renamed by
-// placement attribute mappings).
+// Sent to Rokt, but skipped in new user-profile writes (does not remove values stored by earlier
+// versions or renamed by placement attribute mappings). The kit's logged selectPlacements and
+// selectShoppableAds events carry no custom attributes at all (see logRoktEvent).
 internal const val ROKT_ATTRIBUTE_PAYPAL_PAYER_ID: String = "paypalpayerid"
 
 internal fun isRoktOnlyAttribute(key: String): Boolean = key.equals(ROKT_ATTRIBUTE_PAYPAL_PAYER_ID, ignoreCase = true)
@@ -417,7 +417,7 @@ class RoktKit :
 
         verifyHashedEmail(finalAttributes)
 
-        logRoktEvent(eventName, finalAttributes)
+        logRoktEvent(eventName)
         return finalAttributes
     }
 
@@ -637,9 +637,15 @@ class RoktKit :
         }
     }
 
-    private fun logRoktEvent(eventName: String, attributes: Map<String, String>) {
+    /**
+     * Logs the placement event with no custom attributes. Core forwards this event to every
+     * other kit and uploads it, while the prepared attributes hold the user's identities,
+     * the Rokt-filtered profile and the caller's placement attributes, which only Rokt may
+     * receive. Copying them onto the event would skip each receiving kit's identity and
+     * user-attribute filters. This matches the iOS kit.
+     */
+    private fun logRoktEvent(eventName: String) {
         val event = MPEvent.Builder(eventName, MParticle.EventType.Other)
-            .customAttributes(attributes.filterKeys { !isRoktOnlyAttribute(it) })
             .build()
         // Kit-internal telemetry (forwarding a Rokt engagement as an mParticle event) — not a
         // partner LOG_EVENT call, so suppress the usage diagnostic.
