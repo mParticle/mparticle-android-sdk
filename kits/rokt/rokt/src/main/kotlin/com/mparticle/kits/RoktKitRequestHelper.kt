@@ -34,6 +34,62 @@ internal object RoktKitRequestHelper {
     // attribute writes later on its message handler, so the stored profile can lag behind the kit's own last write.
     internal val requestedNoTargetingTag = HashMap<Long, Boolean>()
 
+    private var consentMappingSetting: String? = null
+
+    // GDPR purpose to privacy flag pairs from the kit's consent mapping setting. Empty leaves consent unread.
+    @Volatile
+    internal var consentMappings: List<Pair<String, String>> = emptyList()
+        private set
+
+    // Parses only when the setting changes, so a bad value is logged once, not on every settings reload.
+    // Returns whether the parsed mapping changed.
+    @Synchronized
+    fun updateConsentMappings(setting: String?): Boolean {
+        if (setting == consentMappingSetting) return false
+        consentMappingSetting = setting
+        val previous = consentMappings
+        consentMappings = parseConsentMappings(setting)
+        return consentMappings != previous
+    }
+
+    // Same rules as the web kit. Purposes are trimmed and lowercased because core stores GDPR purposes that way.
+    internal fun parseConsentMappings(setting: String?): List<Pair<String, String>> {
+        if (setting.isNullOrEmpty()) return emptyList()
+        val entries = try {
+            org.json.JSONArray(setting.replace("&quot;", "\""))
+        } catch (_: JSONException) {
+            Logger.warning("RoktKit: the consent mapping setting is not a JSON array and is ignored")
+            return emptyList()
+        }
+        val mappings = mutableListOf<Pair<String, String>>()
+        for (i in 0 until entries.length()) {
+            val entry = entries.optJSONObject(i) ?: continue
+            val purpose = entry.opt("map") as? String ?: continue
+            val value = entry.opt("value") as? String ?: continue
+            val flag = canonicalPrivacyKey(value.trim())?.takeIf { it != ROKT_ATTRIBUTE_GPC_ENABLED }
+            if (flag == null) {
+                Logger.warning("RoktKit: consent mapping value \"$value\" is not a privacy flag and is ignored")
+                continue
+            }
+            val normalizedPurpose = purpose.trim().lowercase()
+            if (normalizedPurpose.isNotEmpty()) mappings += normalizedPurpose to flag
+        }
+        return mappings
+    }
+
+    // "true" for each flag mapped from a GDPR purpose the user declined. A grant or a missing purpose adds nothing.
+    private fun consentPrivacy(user: MParticleUser?): Map<String, String> {
+        val mappings = consentMappings
+        if (user == null || mappings.isEmpty()) return emptyMap()
+        var declined: Set<String> = emptySet()
+        MParticle.withoutRoktApiUsage {
+            declined = user.consentState?.gdprConsentState.orEmpty()
+                .filterValues { !it.isConsented }
+                .keys.mapTo(HashSet()) { it.trim().lowercase() }
+        }
+        return mappings.filter { it.first in declined }.associate { it.second to "true" }
+    }
+
     // Records `sequence` for each of `keys` on `mpid` and returns the keys that no newer call has
     // passed for that user.
     private fun claimPrivacyKeys(mpid: Long, keys: Set<String>, sequence: Long): Set<String> =
@@ -231,11 +287,11 @@ internal object RoktKitRequestHelper {
 
             val profilePrivacy = extractPrivacyAttributesFromObjects(profileAttributes)
             val effectivePrivacy = mergePrivacyMapsWithOptOutPrecedence(profilePrivacy, callerPrivacy)
-            finalAttributes.putAll(effectivePrivacy)
+            finalAttributes.putAll(mergePrivacyMapsWithOptOutPrecedence(effectivePrivacy, consentPrivacy(user)))
 
             syncNoTargetingToUser(
                 user = user,
-                noTargetingValue = finalAttributes[ROKT_ATTRIBUTE_NO_TARGETING],
+                noTargetingValue = effectivePrivacy[ROKT_ATTRIBUTE_NO_TARGETING],
                 profileAttributes = profileAttributes,
             )
 
@@ -366,12 +422,21 @@ internal object RoktKitRequestHelper {
     }
 
     // Re-syncs $NoTargeting for the user an identity call switched to, from that user's own sources: the profile
-    // noTargeting key and that user's last placement call in this process. A callback for a user who is no longer
-    // current is ignored; the newer change syncs instead.
+    // noTargeting key, that user's last placement call in this process and that user's consent. A callback for a user
+    // who is no longer current is ignored; the newer change syncs instead.
     fun syncNoTargetingAfterIdentityChange(user: MParticleUser) {
         // Identity callbacks hand kits a filtered, read-only user, so read and write the real current user instead.
         val currentUser = MParticle.getInstance()?.Identity()?.currentUser ?: return
-        if (currentUser.id != user.id) return
+        if (currentUser.id == user.id) syncNoTargeting(currentUser)
+    }
+
+    // Re-syncs $NoTargeting for the current user after a consent or consent mapping change. Core's consent callback
+    // names no user, and the current user's own consent is the one that applies.
+    fun syncNoTargetingForCurrentUser() {
+        MParticle.getInstance()?.Identity()?.currentUser?.let(::syncNoTargeting)
+    }
+
+    private fun syncNoTargeting(currentUser: MParticleUser) {
         val profileAttributes = currentUser.userAttributes
         val profileOptedOut = extractPrivacyAttributesFromObjects(profileAttributes)[ROKT_ATTRIBUTE_NO_TARGETING]
             .equals("true", ignoreCase = true)
@@ -384,8 +449,9 @@ internal object RoktKitRequestHelper {
         )
     }
 
-    // Sets $NoTargeting when the effective noTargeting is true and removes it otherwise, as web does, so a tag no
-    // source asks for does not stay on the profile.
+    // Sets $NoTargeting when the effective noTargeting or the user's consent says true and removes it otherwise, as web
+    // does, so a tag no source asks for does not stay on the profile. Consent is read live and never recorded as the
+    // placement result, so a later grant is not held back by a decline seen at placement time.
     private fun syncNoTargetingToUser(
         user: MParticleUser?,
         noTargetingValue: String?,
@@ -393,9 +459,10 @@ internal object RoktKitRequestHelper {
         recordsPlacementResult: Boolean = true,
     ) {
         if (user == null) return
-        val optedOut = noTargetingValue.equals("true", ignoreCase = true)
+        val placementOptedOut = noTargetingValue.equals("true", ignoreCase = true)
+        val optedOut = placementOptedOut || consentPrivacy(user)[ROKT_ATTRIBUTE_NO_TARGETING] == "true"
         val lastRequested = synchronized(placementNoTargeting) {
-            if (recordsPlacementResult) placementNoTargeting[user.id] = optedOut
+            if (recordsPlacementResult) placementNoTargeting[user.id] = placementOptedOut
             requestedNoTargetingTag.put(user.id, optedOut)
         }
         // Decide from the kit's own last write as well as the profile, so a queued opposite write never wins.

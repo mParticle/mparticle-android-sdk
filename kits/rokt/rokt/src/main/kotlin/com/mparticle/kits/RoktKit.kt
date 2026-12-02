@@ -13,11 +13,13 @@ import com.mparticle.MParticle.IdentityType
 import com.mparticle.WrapperSdk
 import com.mparticle.WrapperSdkVersion
 import com.mparticle.commerce.CommerceEvent
+import com.mparticle.consent.ConsentState
 import com.mparticle.identity.MParticleUser
 import com.mparticle.internal.Logger
 import com.mparticle.kits.KitIntegration.CommerceListener
 import com.mparticle.kits.KitIntegration.IdentityListener
 import com.mparticle.kits.KitIntegration.RoktListener
+import com.mparticle.kits.KitIntegration.UserAttributeListener
 import com.mparticle.rokt.RoktApiDiagnosticsForwarder
 import com.mparticle.rokt.RoktSession
 import com.rokt.roktsdk.PlacementOptions
@@ -139,6 +141,7 @@ class RoktKit :
     KitIntegration(),
     CommerceListener,
     IdentityListener,
+    UserAttributeListener,
     RoktListener,
     RoktKitBridge,
     RoktApiDiagnosticsForwarder {
@@ -163,6 +166,7 @@ class RoktKit :
             throwOnKitCreateError(NO_ROKT_ACCOUNT_ID)
         }
         hashedEmailUserIdentityType = settings[HASHED_EMAIL_USER_IDENTITY_TYPE]
+        RoktKitRequestHelper.updateConsentMappings(settings[CONSENT_MAPPING_SDK])
         applicationContext?.let {
             val manager = context.packageManager
             if (roktTagId != null) {
@@ -198,6 +202,13 @@ class RoktKit :
             }
         }
         return emptyList()
+    }
+
+    override fun onSettingsUpdated(settings: Map<String, String>) {
+        // A changed mapping applies now, so clearing it also lifts a $NoTargeting that consent set.
+        if (RoktKitRequestHelper.updateConsentMappings(settings[CONSENT_MAPPING_SDK])) {
+            RoktKitRequestHelper.syncNoTargetingForCurrentUser()
+        }
     }
 
     override fun setOptOut(optedOut: Boolean): List<ReportingMessage> = emptyList()
@@ -263,6 +274,30 @@ class RoktKit :
     }
 
     override fun onUserIdentified(mParticleUser: MParticleUser) {}
+
+    /*
+     * Overrides for UserAttributeListener. Only consent changes matter: a mapped GDPR decline is a $NoTargeting source.
+     */
+    override fun supportsAttributeLists(): Boolean = true
+
+    override fun onRemoveUserAttribute(key: String?) {}
+
+    override fun onSetUserAttribute(key: String?, value: Any?) {}
+
+    override fun onSetUserAttributeList(attributeKey: String?, attributeValueList: List<String>?) {}
+
+    override fun onSetAllUserAttributes(
+        userAttributes: Map<String, String>?,
+        userAttributeLists: Map<String, List<String>>?,
+    ) {}
+
+    override fun onIncrementUserAttribute(key: String?, incrementedBy: Number?, value: String?) {}
+
+    override fun onSetUserTag(key: String?) {}
+
+    override fun onConsentStateUpdated(oldState: ConsentState?, newState: ConsentState?) {
+        if (RoktKitRequestHelper.consentMappings.isNotEmpty()) RoktKitRequestHelper.syncNoTargetingForCurrentUser()
+    }
 
     private fun logError(message: String, t: Throwable) {
         Logger.error(t, "RoktKit: $message")
@@ -707,6 +742,7 @@ class RoktKit :
         const val NAME = "Rokt"
         const val ROKT_ACCOUNT_ID = "accountId"
         const val HASHED_EMAIL_USER_IDENTITY_TYPE = "hashedEmailUserIdentityType"
+        private const val CONSENT_MAPPING_SDK = "consentMappingSDK"
         const val STRIPE_PUBLISHABLE_KEY = "stripePublishableKey"
         const val STRIPE_KEY_ALIAS = "stripeKey"
         const val MPID = "mpid"

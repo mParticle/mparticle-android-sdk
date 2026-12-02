@@ -5,6 +5,8 @@ import com.mparticle.MParticle.IdentityType
 import com.mparticle.MParticleTask
 import com.mparticle.TypedUserAttributeListener
 import com.mparticle.UserAttributeListenerType
+import com.mparticle.consent.ConsentState
+import com.mparticle.consent.GDPRConsent
 import com.mparticle.identity.IdentityApi
 import com.mparticle.identity.IdentityApiRequest
 import com.mparticle.identity.IdentityApiResult
@@ -57,11 +59,13 @@ class RoktKitRequestHelperTest {
         every { kitIntegration.configuration } returns kitConfiguration
         roktListener = mockk(relaxed = true)
         RoktKitRequestHelper.requestedNoTargetingTag.clear()
+        RoktKitRequestHelper.updateConsentMappings(null)
     }
 
     @After
     fun tearDown() {
         MParticle.setInstance(null)
+        RoktKitRequestHelper.updateConsentMappings(null)
     }
 
     // A task that never completes on its own, i.e. identify still in flight.
@@ -706,5 +710,281 @@ class RoktKitRequestHelperTest {
 
         verify(exactly = 0) { staleUser.removeUserAttribute(any()) }
         verify(exactly = 0) { staleUser.setUserAttribute(any(), any()) }
+    }
+
+    private fun consent(vararg purposes: Pair<String, Boolean>): ConsentState {
+        val builder = ConsentState.builder()
+        for ((purpose, consented) in purposes) {
+            builder.addGDPRConsentState(purpose, GDPRConsent.builder(consented).build())
+        }
+        return builder.build()
+    }
+
+    // A current user whose profile reflects its own attribute writes and whose consent is read live.
+    private fun currentUserWithConsent(
+        id: Long,
+        stored: MutableMap<String, Any?>,
+        consentState: () -> ConsentState,
+    ): MParticleUser {
+        val consentingUser = identifiedUser(stored, id)
+        every { consentingUser.consentState } answers { consentState() }
+        every { identityApi.currentUser } returns consentingUser
+        return consentingUser
+    }
+
+    private fun sentAttributes(): Map<String, String> {
+        val sent = mutableListOf<Map<String, String>>()
+        verify { roktListener.selectPlacements(any(), capture(sent), any(), any(), any(), any(), any()) }
+        return sent.last()
+    }
+
+    @Test
+    fun parseConsentMappings_normalizesPurposesAndFlagsAndSkipsUnusableEntries() {
+        val mappings = RoktKitRequestHelper.parseConsentMappings(
+            """[
+                {"map": "  Targeted_Advertising ", "value": " NOTARGETING "},
+                {"map": "functional", "value": "nofunctional"},
+                {"map": "sale_of_data", "value": "gpcEnabled"},
+                {"map": "sale_of_data", "value": "unknownFlag"},
+                {"map": "   ", "value": "doNotShareOrSell"},
+                {"map": 7, "value": "doNotShareOrSell"},
+                {"map": "sale_of_data"},
+                "sale_of_data",
+                {"map": "sale_of_data", "value": "DoNotShareOrSell"}
+            ]""",
+        )
+
+        assertEquals(
+            listOf(
+                "targeted_advertising" to ROKT_ATTRIBUTE_NO_TARGETING,
+                "functional" to ROKT_ATTRIBUTE_NO_FUNCTIONAL,
+                "sale_of_data" to ROKT_ATTRIBUTE_DO_NOT_SHARE_OR_SELL,
+            ),
+            mappings,
+        )
+    }
+
+    @Test
+    fun parseConsentMappings_readsHtmlEscapedJsonAndIgnoresAnythingButAnArray() {
+        assertEquals(
+            listOf("functional" to ROKT_ATTRIBUTE_NO_FUNCTIONAL),
+            RoktKitRequestHelper.parseConsentMappings(
+                "[{&quot;map&quot;:&quot;functional&quot;,&quot;value&quot;:&quot;noFunctional&quot;}]",
+            ),
+        )
+        for (setting in listOf(null, "", "not json", "[{\"map\":", """{"map":"functional","value":"noFunctional"}""")) {
+            assertTrue(RoktKitRequestHelper.parseConsentMappings(setting).isEmpty())
+        }
+    }
+
+    @Test
+    fun onSettingsUpdated_rereadsTheConsentMapping() {
+        val kit = RoktKit()
+
+        kit.onSettingsUpdated(mapOf("consentMappingSDK" to """[{"map":"functional","value":"noFunctional"}]"""))
+        assertEquals(listOf("functional" to ROKT_ATTRIBUTE_NO_FUNCTIONAL), RoktKitRequestHelper.consentMappings)
+
+        kit.onSettingsUpdated(emptyMap())
+        assertTrue(RoktKitRequestHelper.consentMappings.isEmpty())
+    }
+
+    @Test
+    fun onSettingsUpdated_appliesAChangedMappingAndClearingItLiftsTheTag() {
+        val stored = mutableMapOf<String, Any?>()
+        currentUserWithConsent(605L, stored) { consent("targeted_advertising" to false) }
+        val kit = RoktKit()
+
+        kit.onSettingsUpdated(mapOf("consentMappingSDK" to CONSENT_MAPPING))
+        assertEquals(true, stored["\$NoTargeting"])
+
+        kit.onSettingsUpdated(emptyMap())
+        assertFalse(stored.containsKey("\$NoTargeting"))
+    }
+
+    @Test
+    fun onSettingsUpdated_withAnUnchangedMapping_writesNothing() {
+        RoktKitRequestHelper.updateConsentMappings(CONSENT_MAPPING)
+        val currentUser = currentUserWithConsent(606L, mutableMapOf()) { consent("targeted_advertising" to false) }
+
+        RoktKit().onSettingsUpdated(mapOf("consentMappingSDK" to CONSENT_MAPPING))
+
+        verify(exactly = 0) { currentUser.setUserAttribute(any(), any()) }
+        verify(exactly = 0) { currentUser.removeUserAttribute(any()) }
+    }
+
+    @Test
+    fun selectPlacements_withoutConsentMapping_neitherReadsConsentNorChangesTheRequest() {
+        every { user.consentState } returns consent("targeted_advertising" to false)
+
+        selectPlacements(mapOf("shippingcountry" to "US"))
+
+        assertFalse(sentAttributes().containsKey(ROKT_ATTRIBUTE_NO_TARGETING))
+        verify(exactly = 0) { user.consentState }
+        verify(exactly = 0) { user.setUserAttribute("\$NoTargeting", any()) }
+    }
+
+    @Test
+    fun selectPlacements_whenMappedPurposesAreDeclined_sendsTrueForTheirFlagsWithoutStoringThem() {
+        RoktKitRequestHelper.updateConsentMappings(CONSENT_MAPPING)
+        every { user.consentState } returns consent(
+            "targeted_advertising" to false,
+            "functional" to false,
+            "sale_of_data" to false,
+        )
+
+        selectPlacements(emptyMap())
+
+        val sent = sentAttributes()
+        assertEquals("true", sent[ROKT_ATTRIBUTE_NO_TARGETING])
+        assertEquals("true", sent[ROKT_ATTRIBUTE_NO_FUNCTIONAL])
+        assertEquals("true", sent[ROKT_ATTRIBUTE_DO_NOT_SHARE_OR_SELL])
+        verify(exactly = 0) { user.setUserAttributes(any()) }
+        verify(exactly = 1) { user.setUserAttribute("\$NoTargeting", true) }
+    }
+
+    @Test
+    fun selectPlacements_whenMappedPurposesAreGrantedOrMissing_addsNoPrivacyKey() {
+        RoktKitRequestHelper.updateConsentMappings(CONSENT_MAPPING)
+        every { user.consentState } returns consent("targeted_advertising" to true, "analytics" to false)
+
+        selectPlacements(mapOf("shippingcountry" to "US"))
+
+        val sent = sentAttributes()
+        assertFalse(sent.containsKey(ROKT_ATTRIBUTE_NO_TARGETING))
+        assertFalse(sent.containsKey(ROKT_ATTRIBUTE_NO_FUNCTIONAL))
+        assertFalse(sent.containsKey(ROKT_ATTRIBUTE_DO_NOT_SHARE_OR_SELL))
+        verify(exactly = 0) { user.setUserAttribute("\$NoTargeting", any()) }
+    }
+
+    @Test
+    fun selectPlacements_perCallOptOutWithConsentGranted_staysTrue() {
+        RoktKitRequestHelper.updateConsentMappings(CONSENT_MAPPING)
+        every { user.consentState } returns consent("targeted_advertising" to true)
+
+        selectPlacements(mapOf("noTargeting" to "true"))
+
+        assertEquals("true", sentAttributes()[ROKT_ATTRIBUTE_NO_TARGETING])
+        verify(exactly = 1) { user.setUserAttribute("\$NoTargeting", true) }
+    }
+
+    @Test
+    fun selectPlacements_whenOneOfTwoPurposesMappedToAFlagIsDeclined_sendsTrue() {
+        RoktKitRequestHelper.updateConsentMappings(
+            """[{"map":"targeted_advertising","value":"noTargeting"},{"map":"personalisation","value":"noTargeting"}]""",
+        )
+        every { user.consentState } returns consent("targeted_advertising" to true, "personalisation" to false)
+
+        selectPlacements(emptyMap())
+
+        assertEquals("true", sentAttributes()[ROKT_ATTRIBUTE_NO_TARGETING])
+    }
+
+    @Test
+    fun onConsentStateUpdated_setsNoTargetingOnDeclineAndRemovesItOnGrant() {
+        RoktKitRequestHelper.updateConsentMappings(CONSENT_MAPPING)
+        val stored = mutableMapOf<String, Any?>()
+        var state = consent("targeted_advertising" to false)
+        currentUserWithConsent(601L, stored) { state }
+
+        RoktKit().onConsentStateUpdated(null, state)
+        assertEquals(true, stored["\$NoTargeting"])
+
+        state = consent("targeted_advertising" to true)
+        RoktKit().onConsentStateUpdated(null, state)
+        assertFalse(stored.containsKey("\$NoTargeting"))
+    }
+
+    @Test
+    fun onConsentStateUpdated_grantKeepsNoTargetingWhileTheProfileOptsOut() {
+        RoktKitRequestHelper.updateConsentMappings(CONSENT_MAPPING)
+        val stored = mutableMapOf<String, Any?>("noTargeting" to "true")
+        var state = consent("targeted_advertising" to false)
+        currentUserWithConsent(602L, stored) { state }
+
+        RoktKit().onConsentStateUpdated(null, state)
+        state = consent("targeted_advertising" to true)
+        RoktKit().onConsentStateUpdated(null, state)
+
+        assertEquals(true, stored["\$NoTargeting"])
+    }
+
+    @Test
+    fun onConsentStateUpdated_whenAnotherUsersConsentChanges_leavesTheCurrentUserAlone() {
+        RoktKitRequestHelper.updateConsentMappings(CONSENT_MAPPING)
+        val currentUser = currentUserWithConsent(603L, mutableMapOf()) { consent("targeted_advertising" to true) }
+
+        RoktKit().onConsentStateUpdated(null, consent("targeted_advertising" to false))
+
+        verify(exactly = 0) { currentUser.setUserAttribute(any(), any()) }
+        verify(exactly = 0) { currentUser.removeUserAttribute(any()) }
+    }
+
+    @Test
+    fun onConsentStateUpdated_withoutConsentMapping_changesNothing() {
+        val stored = mutableMapOf<String, Any?>("\$NoTargeting" to true)
+        val currentUser = currentUserWithConsent(604L, stored) { consent("targeted_advertising" to false) }
+
+        RoktKit().onConsentStateUpdated(null, null)
+
+        verify(exactly = 0) { currentUser.setUserAttribute(any(), any()) }
+        verify(exactly = 0) { currentUser.removeUserAttribute(any()) }
+    }
+
+    @Test
+    fun selectPlacements_declineSeenAtPlacementTime_doesNotKeepTheTagAfterALaterGrant() {
+        RoktKitRequestHelper.updateConsentMappings(CONSENT_MAPPING)
+        val stored = mutableMapOf<String, Any?>()
+        var state = consent("targeted_advertising" to false)
+        currentUserWithConsent(605L, stored) { state }
+
+        selectPlacements(emptyMap())
+        assertEquals("true", sentAttributes()[ROKT_ATTRIBUTE_NO_TARGETING])
+        assertEquals(true, stored["\$NoTargeting"])
+
+        state = consent("targeted_advertising" to true)
+        RoktKit().onConsentStateUpdated(null, state)
+
+        assertFalse(stored.containsKey("\$NoTargeting"))
+    }
+
+    @Test
+    fun syncNoTargetingAfterIdentityChange_usesTheNewUsersOwnConsent() {
+        RoktKitRequestHelper.updateConsentMappings(CONSENT_MAPPING)
+        val previousStored = mutableMapOf<String, Any?>()
+        currentUserWithConsent(606L, previousStored) { consent("targeted_advertising" to false) }
+        selectPlacements(emptyMap())
+        assertEquals(true, previousStored["\$NoTargeting"])
+
+        val grantingUser = currentUserWithConsent(607L, mutableMapOf()) { consent("targeted_advertising" to true) }
+        RoktKitRequestHelper.syncNoTargetingAfterIdentityChange(readOnlyViewOf(grantingUser))
+        verify(exactly = 0) { grantingUser.setUserAttribute(any(), any()) }
+
+        val decliningStored = mutableMapOf<String, Any?>()
+        val decliningUser = currentUserWithConsent(608L, decliningStored) { consent("targeted_advertising" to false) }
+        RoktKitRequestHelper.syncNoTargetingAfterIdentityChange(readOnlyViewOf(decliningUser))
+        assertEquals(true, decliningStored["\$NoTargeting"])
+    }
+
+    @Test
+    fun selectPlacements_whenIdentifyCompletes_tagsTheIdentifiedUserFromItsOwnConsent() {
+        RoktKitRequestHelper.updateConsentMappings(CONSENT_MAPPING)
+        userIdentities[IdentityType.Email] = "old@example.com"
+        every { user.consentState } returns consent("targeted_advertising" to true)
+        val stored = mutableMapOf<String, Any?>()
+        val identifiedUser = identifiedUser(stored, 609L)
+        every { identifiedUser.consentState } returns consent("targeted_advertising" to false)
+
+        selectPlacements(mapOf("email" to "new@example.com"))
+        verify(exactly = 0) { user.setUserAttribute("\$NoTargeting", any()) }
+        completeIdentify(0, identifiedUser)
+
+        assertEquals(true, stored["\$NoTargeting"])
+    }
+
+    private companion object {
+        const val CONSENT_MAPPING =
+            """[{"map":"targeted_advertising","value":"noTargeting"},""" +
+                """{"map":"functional","value":"noFunctional"},""" +
+                """{"map":"sale_of_data","value":"doNotShareOrSell"}]"""
     }
 }
