@@ -88,7 +88,6 @@ dependencies {
     api "org.jetbrains.kotlin:kotlin-stdlib:$kotlin_version"
 
     testImplementation  files('libs/java-json.jar')
-    testImplementation 'com.squareup.assertj:assertj-android:1.2.0'
     testImplementation ("io.mockk:mockk:1.13.4")
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.powermock:powermock-module-junit4:2.0.9'
