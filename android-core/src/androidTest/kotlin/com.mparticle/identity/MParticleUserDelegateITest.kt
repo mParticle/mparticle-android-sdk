@@ -51,7 +51,7 @@ class MParticleUserDelegateITest : BaseCleanStartedEachTest() {
         AccessUtils.awaitMessageHandler()
         val storedUsersTemp: MutableMap<Long, Map<IdentityType, String>> = HashMap()
         for ((key, value) in attributes) {
-            val storedUserAttributes = mUserDelegate.getUserIdentities(key)
+            val storedUserAttributes = mUserDelegate.getUserIdentities(key)!!
             storedUsersTemp[key] = storedUserAttributes
             for ((key1, value1) in value) {
                 val currentAttribute: Any? = storedUserAttributes[key1]
@@ -86,7 +86,7 @@ class MParticleUserDelegateITest : BaseCleanStartedEachTest() {
 
         // retrieve and compare
         for ((key, value) in attributes) {
-            val storedUserAttributes = mUserDelegate.getUserAttributes(key)
+            val storedUserAttributes = mUserDelegate.getUserAttributes(key)!!
             for ((key1, value1) in value) {
                 if (storedUserAttributes[key1] == null) {
                     Assert.assertNull(value1)
@@ -104,7 +104,7 @@ class MParticleUserDelegateITest : BaseCleanStartedEachTest() {
         }
         AccessUtils.awaitMessageHandler()
         for ((key, value) in attributes) {
-            val storedUserAttributes = mUserDelegate.getUserAttributes(key)
+            val storedUserAttributes = mUserDelegate.getUserAttributes(key)!!
             for ((key1) in value) {
                 Assert.assertNull(storedUserAttributes[key1])
             }
