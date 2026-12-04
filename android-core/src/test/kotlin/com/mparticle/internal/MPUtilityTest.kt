@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.res.Configuration
 import android.content.res.Resources
+import android.os.Bundle
 import android.telephony.TelephonyManager
 import android.util.DisplayMetrics
 import com.mparticle.mock.MockContext
@@ -165,6 +166,43 @@ class MPUtilityTest {
         Assert.assertEquals(0, result)
         result = MPUtility.getNetworkType(context, null)
         Assert.assertNull(result)
+    }
+
+    @Test
+    fun testWrapExtrasKeepsShallowBundles() {
+        val nested = Mockito.mock(Bundle::class.java)
+        `when`(nested.isEmpty).thenReturn(false)
+        `when`(nested.keySet()).thenReturn(setOf("campaign"))
+        `when`(nested.get("campaign")).thenReturn("test_campaign")
+        val extras = Mockito.mock(Bundle::class.java)
+        `when`(extras.isEmpty).thenReturn(false)
+        `when`(extras.keySet()).thenReturn(setOf("target_url", "extras"))
+        `when`(extras.get("target_url")).thenReturn("https://example.com/item/1")
+        `when`(extras.getBundle("extras")).thenReturn(nested)
+
+        val result = MPUtility.wrapExtras(extras)
+
+        Assert.assertEquals("https://example.com/item/1", result.getString("target_url"))
+        Assert.assertEquals("test_campaign", result.getJSONObject("extras").getString("campaign"))
+    }
+
+    @Test
+    fun testWrapExtrasStopsAtMaxDepth() {
+        val extras = Mockito.mock(Bundle::class.java)
+        `when`(extras.isEmpty).thenReturn(false)
+        `when`(extras.keySet()).thenReturn(setOf("child", "leaf"))
+        `when`(extras.getBundle("child")).thenReturn(extras)
+        `when`(extras.get("leaf")).thenReturn("value")
+
+        var node: JSONObject = MPUtility.wrapExtras(extras)
+        var levels = 1
+        while (node.has("child")) {
+            node = node.getJSONObject("child")
+            levels++
+        }
+
+        Assert.assertEquals(MPUtility.MAX_EXTRAS_DEPTH, levels)
+        Assert.assertEquals("value", node.getString("leaf"))
     }
 
     @Test

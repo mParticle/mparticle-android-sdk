@@ -733,16 +733,24 @@ public class MPUtility {
         return resolveInfo.size() > 0;
     }
 
+    static final int MAX_EXTRAS_DEPTH = 10;
+
     public static JSONObject wrapExtras(Bundle extras) {
+        return wrapExtras(extras, 1);
+    }
+
+    private static JSONObject wrapExtras(Bundle extras, int depth) {
         if (extras != null && !extras.isEmpty()) {
             JSONObject parameters = new JSONObject();
             for (String key : extras.keySet()) {
                 Object value;
                 if ((value = extras.getBundle(key)) != null) {
-                    try {
-                        parameters.put(key, wrapExtras((Bundle) value));
-                    } catch (JSONException ignored) {
+                    if (depth < MAX_EXTRAS_DEPTH) {
+                        try {
+                            parameters.put(key, wrapExtras((Bundle) value, depth + 1));
+                        } catch (JSONException ignored) {
 
+                        }
                     }
                 } else if ((value = extras.get(key)) != null) {
                     String stringVal = value.toString();

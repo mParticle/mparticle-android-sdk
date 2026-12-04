@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Core
+
+#### Fixed
+
+- Stop reading launch-intent app link data past ten nested levels, so a deeply nested bundle no longer crashes the app on resume
+
 ## [6.1.13] - 2026-12-03
 
 ### Core
