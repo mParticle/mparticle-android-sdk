@@ -42,8 +42,6 @@ class NetworkOptionsManagerTest {
                 Assert.assertEquals(certificate.certificate, Constants.LETS_ENCRYPTS_ROOT_X1_CRT)
             } else if (certificate.alias == "lets_encrypt_root_x2_self") {
                 Assert.assertEquals(certificate.certificate, Constants.LETS_ENCRYPTS_ROOT_X2_SELF_SIGN_CRT)
-            } else if (certificate.alias == "lets_encrypt_root_x2_cross") {
-                Assert.assertEquals(certificate.certificate, Constants.LETS_ENCRYPTS_ROOT_X2_CROSS_SIGN_CRT)
             } else {
                 Assert.fail("unknown certificate")
             }

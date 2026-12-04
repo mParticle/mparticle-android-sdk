@@ -69,7 +69,6 @@ public class NetworkOptionsManager {
             add(Certificate.with("godaddy_root_class2", Constants.GODADDY_CLASS_2_ROOT_CRT));
             add(Certificate.with("lets_encrypt_root_x1", Constants.LETS_ENCRYPTS_ROOT_X1_CRT));
             add(Certificate.with("lets_encrypt_root_x2_self", Constants.LETS_ENCRYPTS_ROOT_X2_SELF_SIGN_CRT));
-            add(Certificate.with("lets_encrypt_root_x2_cross", Constants.LETS_ENCRYPTS_ROOT_X2_CROSS_SIGN_CRT));
         }
     });
 

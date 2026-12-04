@@ -171,6 +171,7 @@ object Constants {
             "/q4AaOeMSQ+2b1tbFfLn\n" +
             "-----END CERTIFICATE-----"
 
+    @Deprecated("Expired certificate; no longer pinned by default.")
     const val LETS_ENCRYPTS_ROOT_X2_CROSS_SIGN_CRT: String =
         "-----BEGIN CERTIFICATE-----\n" +
             "MIIEYDCCAkigAwIBAgIQB55JKIY3b9QISMI/xjHkYzANBgkqhkiG9w0BAQsFADBP\n" +
