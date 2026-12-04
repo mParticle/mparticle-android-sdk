@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+## [6.1.13] - 2026-12-03
+
+### Core
+
+#### Fixed
+
+- Hash filter names with the root locale on every device
+- Apply kit product filters to name, SKU, price, quantity
+
+#### Changed
+
+- Convert MParticleIdentityClient to Kotlin
+
+### Kits
+
+#### Rokt
+
+##### Added
+
+- Map GDPR consent to privacy flags
+
+##### Fixed
+
+- Log Android placement events without custom attributes
+
 ## [6.1.12] - 2026-11-25
 
 ### Core
