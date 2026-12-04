@@ -18,6 +18,8 @@ import org.mockito.Mock
 import org.mockito.Mockito
 import org.mockito.Mockito.`when`
 import org.mockito.MockitoAnnotations
+import java.io.ByteArrayInputStream
+import java.io.InputStream
 import java.util.Collections
 import java.util.Locale
 import java.util.UUID
@@ -357,6 +359,102 @@ class MPUtilityTest {
         val context: Context? = null
         val orientation: Int = MPUtility.getOrientation(context)
         Assert.assertEquals(Configuration.ORIENTATION_UNDEFINED, orientation)
+    }
+
+    @Test
+    fun testGetJsonResponseParsesValidJson() {
+        val payload = "{\"mpid\":\"12345\",\"context\":\"ctx/it's\",\"nested\":{\"key\":\"value\",\"escaped\":\"\\\"{[}\\\"\"}}"
+        val result = MPUtility.getJsonResponse(ByteArrayInputStream(payload.toByteArray()))
+        Assert.assertNotNull(result)
+        Assert.assertEquals("12345", result.getString("mpid"))
+        Assert.assertEquals("ctx/it's", result.getString("context"))
+        Assert.assertEquals("value", result.getJSONObject("nested").getString("key"))
+        Assert.assertEquals("\"{[}\"", result.getJSONObject("nested").getString("escaped"))
+        Assert.assertNull(MPUtility.getJsonResponse(null as InputStream?))
+    }
+
+    @Test
+    fun testGetJsonResponseRejectsDeeplyNestedJsonAndNonStandardTokens() {
+        val depth = MPUtility.MAX_JSON_NESTING_DEPTH + 10
+        val builder = StringBuilder()
+        for (i in 0 until depth) {
+            builder.append("{\"a\":")
+        }
+        builder.append("1")
+        for (i in 0 until depth) {
+            builder.append("}")
+        }
+        val deeplyNested = builder.toString()
+        val deeplyNestedStream = ByteArrayInputStream(deeplyNested.toByteArray())
+        Assert.assertNull(MPUtility.getJsonResponse(deeplyNestedStream))
+
+        val commentDesyncStream = ByteArrayInputStream(("/*\"*/" + deeplyNested).toByteArray())
+        Assert.assertNull(MPUtility.getJsonResponse(commentDesyncStream))
+
+        val singleQuotedStream = ByteArrayInputStream("{'mpid':'12345'}".toByteArray())
+        Assert.assertNull(MPUtility.getJsonResponse(singleQuotedStream))
+
+        val hashCommentDesyncStream = ByteArrayInputStream(("{\"k\": # \"\n" + deeplyNested + "}").toByteArray())
+        Assert.assertNull(MPUtility.getJsonResponse(hashCommentDesyncStream))
+
+        val bareLiteralDesyncStream = ByteArrayInputStream(("{\"k\": t\", \"j\": " + deeplyNested + ", \"z\": \"y\"}").toByteArray())
+        Assert.assertNull(MPUtility.getJsonResponse(bareLiteralDesyncStream))
+
+        val bracesInStringBuilder = StringBuilder("{\"value\":\"")
+        for (i in 0 until depth) {
+            bracesInStringBuilder.append("{[")
+        }
+        bracesInStringBuilder.append("\"}")
+        val bracesInStringStream = ByteArrayInputStream(bracesInStringBuilder.toString().toByteArray())
+        val parsed = MPUtility.getJsonResponse(bracesInStringStream)
+        Assert.assertNotNull(parsed)
+    }
+
+    @Test
+    fun testGetJsonResponseStripsOneLeadingByteOrderMarkAndKeepsBounds() {
+        val withBom = "\uFEFF{\"mpid\":\"1\"}"
+        val parsed = MPUtility.getJsonResponse(ByteArrayInputStream(withBom.toByteArray(Charsets.UTF_8)))
+        Assert.assertNotNull(parsed)
+        Assert.assertEquals("1", parsed.getString("mpid"))
+
+        val doubleBom = "\uFEFF\uFEFF{\"mpid\":\"1\"}"
+        Assert.assertNull(MPUtility.getJsonResponse(ByteArrayInputStream(doubleBom.toByteArray(Charsets.UTF_8))))
+
+        val depth = MPUtility.MAX_JSON_NESTING_DEPTH + 10
+        val builder = StringBuilder("\uFEFF")
+        for (i in 0 until depth) {
+            builder.append("{\"a\":")
+        }
+        builder.append("1")
+        for (i in 0 until depth) {
+            builder.append("}")
+        }
+        Assert.assertNull(MPUtility.getJsonResponse(ByteArrayInputStream(builder.toString().toByteArray(Charsets.UTF_8))))
+    }
+
+    @Test
+    fun testGetJsonResponseRejectsOversizedStreamAndAllowsHigherConfigCap() {
+        val oversizedBuilder = StringBuilder("{\"data\":\"")
+        for (i in 0 until MPUtility.MAX_JSON_RESPONSE_LENGTH) {
+            oversizedBuilder.append('x')
+        }
+        oversizedBuilder.append("\"}")
+        val payloadOverDefaultCap = oversizedBuilder.toString()
+        Assert.assertNull(MPUtility.getJsonResponse(ByteArrayInputStream(payloadOverDefaultCap.toByteArray())))
+
+        val parsedWithConfigCap =
+            MPUtility.getJsonResponse(
+                ByteArrayInputStream(payloadOverDefaultCap.toByteArray()),
+                MPUtility.MAX_CONFIG_JSON_RESPONSE_LENGTH,
+            )
+        Assert.assertNotNull(parsedWithConfigCap)
+
+        Assert.assertNull(
+            MPUtility.getJsonResponse(
+                ByteArrayInputStream(payloadOverDefaultCap.toByteArray()),
+                1024,
+            ),
+        )
     }
 
     @Test

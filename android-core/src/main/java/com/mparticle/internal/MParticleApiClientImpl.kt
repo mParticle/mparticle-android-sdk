@@ -3,6 +3,7 @@ package com.mparticle.internal
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.annotation.NonNull
+import com.mparticle.MParticle
 import com.mparticle.SdkListener
 import com.mparticle.audience.AudienceResponse
 import com.mparticle.audience.BaseAudienceTask
@@ -131,10 +132,10 @@ open class MParticleApiClientImpl :
 
             makeUrlRequest(Endpoint.CONFIG, connection, true)
 
-            var response: JSONObject? = JSONObject()
+            var response: JSONObject? = null
             val responseCode = connection.responseCode
             try {
-                response = MPUtility.getJsonResponse(connection)
+                response = MPUtility.getJsonResponse(connection, MPUtility.MAX_CONFIG_JSON_RESPONSE_LENGTH)
                 InternalListenerManager.listener.onNetworkRequestFinished(
                     SdkListener.Endpoint.CONFIG,
                     connection.url.toString(),
@@ -142,8 +143,18 @@ open class MParticleApiClientImpl :
                     responseCode,
                 )
             } catch (ex: Exception) {
+            } catch (err: StackOverflowError) {
+            } catch (err: OutOfMemoryError) {
             }
             if (responseCode in 200..299) {
+                if (response == null) {
+                    Logger.error("Config response failed validation or could not be parsed; keeping cached configuration.")
+                    val cachedKitConfig = mConfigManager.latestKitConfiguration
+                    if (cachedKitConfig == null || cachedKitConfig.length() == 0) {
+                        MParticle.getInstance()?.Internal()?.kitManager?.updateKits(null)
+                    }
+                    return
+                }
                 parseCookies(response)
 
                 Logger.verbose(
@@ -175,6 +186,10 @@ open class MParticleApiClientImpl :
             // some devices do not have MD5, and therefore cannot process SSL certificates
             // there's not much to do in that case except catch the error
             Logger.error("Config request failed $e")
+        } catch (err: StackOverflowError) {
+            Logger.error("Config request failed $err")
+        } catch (err: OutOfMemoryError) {
+            Logger.error("Config request failed $err")
         }
     }
 
@@ -204,6 +219,12 @@ open class MParticleApiClientImpl :
             task!!.setFailed(
                 AudienceResponse(IdentityApi.UNKNOWN_ERROR, Objects.requireNonNull(e.message)!!),
             )
+        } catch (err: StackOverflowError) {
+            Logger.error("mParticle Audience API failed. $err")
+            task!!.setFailed(AudienceResponse(IdentityApi.UNKNOWN_ERROR, err.toString()))
+        } catch (err: OutOfMemoryError) {
+            Logger.error("mParticle Audience API failed. $err")
+            task!!.setFailed(AudienceResponse(IdentityApi.UNKNOWN_ERROR, err.toString()))
         }
     }
 

@@ -286,6 +286,8 @@ public class IdentityApi {
                     }
                 } catch (Exception ex) {
                     task.setFailed(new IdentityHttpResponse(IdentityApi.UNKNOWN_ERROR, ex.toString()));
+                } catch (StackOverflowError | OutOfMemoryError err) {
+                    task.setFailed(new IdentityHttpResponse(IdentityApi.UNKNOWN_ERROR, err.toString()));
                 }
             }
         });
@@ -392,6 +394,9 @@ public class IdentityApi {
                     } catch (Exception ex) {
                         ConfigManager.setIdentityRequestInProgress(false);
                         task.setFailed(new IdentityHttpResponse(IdentityApi.UNKNOWN_ERROR, ex.toString()));
+                    } catch (StackOverflowError | OutOfMemoryError err) {
+                        ConfigManager.setIdentityRequestInProgress(false);
+                        task.setFailed(new IdentityHttpResponse(IdentityApi.UNKNOWN_ERROR, err.toString()));
                     }
                 }
             }

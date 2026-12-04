@@ -2,6 +2,7 @@ package com.mparticle.internal
 
 import android.content.SharedPreferences
 import androidx.test.filters.LargeTest
+import com.mparticle.MParticle
 import com.mparticle.internal.MParticleApiClientImpl.MPConfigException
 import com.mparticle.internal.MParticleApiClientImpl.MPThrottleException
 import com.mparticle.mock.MockContext
@@ -9,11 +10,13 @@ import com.mparticle.mock.MockSharedPreferences
 import com.mparticle.networking.MPConnection
 import com.mparticle.networking.MPUrl
 import com.mparticle.networking.MParticleBaseClientImpl
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert
 import org.junit.Test
 import org.mockito.ArgumentCaptor
 import org.mockito.Mockito
+import java.io.ByteArrayInputStream
 import java.math.BigInteger
 
 class MParticleApiClientImplTest {
@@ -114,7 +117,9 @@ class MParticleApiClientImplTest {
             Mockito.`when`(mockConnection.responseCode).thenReturn(200)
             val response = JSONObject()
             response.put("test", "value")
-            Mockito.`when`(MPUtility.getJsonResponse(mockConnection)).thenReturn(response)
+            Mockito
+                .`when`(MPUtility.getJsonResponse(mockConnection, MPUtility.MAX_CONFIG_JSON_RESPONSE_LENGTH))
+                .thenReturn(response)
             val captor =
                 ArgumentCaptor.forClass(
                     JSONObject::class.java,
@@ -135,21 +140,104 @@ class MParticleApiClientImplTest {
     @Throws(
         Exception::class,
     )
-    fun testFetchConfigSuccessWithEmptyBody() {
+    fun testFetchConfigSkipsUpdateWithEmptyBodyAndResolvesFreshInstallKits() {
         setup()
-        Mockito.mockStatic(MPUtility::class.java).use {
-            Mockito
-                .`when`(MPUtility.hmacSha256Encode(Mockito.anyString(), Mockito.anyString()))
-                .thenReturn("encoded")
-            Mockito.`when`(mockConnection.responseCode).thenReturn(200)
-            Mockito.`when`(MPUtility.getJsonResponse(mockConnection)).thenReturn(null)
-            client.fetchConfig()
-            Mockito.verify(configManager)?.updateConfig(
-                Mockito.isNull(),
-                Mockito.nullable(String::class.java),
-                Mockito.nullable(String::class.java),
-            )
+        val previousInstance = MParticle.getInstance()
+        val mockMp = Mockito.mock(MParticle::class.java)
+        val mockInternal = Mockito.mock(MParticle.Internal::class.java)
+        val mockKitManager = Mockito.mock(KitFrameworkWrapper::class.java)
+        Mockito.`when`(mockMp.Internal()).thenReturn(mockInternal)
+        Mockito.`when`(mockInternal.kitManager).thenReturn(mockKitManager)
+        MParticle.setInstance(mockMp)
+        try {
+            Mockito.mockStatic(MPUtility::class.java).use {
+                Mockito
+                    .`when`(MPUtility.hmacSha256Encode(Mockito.anyString(), Mockito.anyString()))
+                    .thenReturn("encoded")
+                Mockito.`when`(mockConnection.responseCode).thenReturn(200)
+                Mockito
+                    .`when`(MPUtility.getJsonResponse(mockConnection, MPUtility.MAX_CONFIG_JSON_RESPONSE_LENGTH))
+                    .thenReturn(null)
+
+                Mockito.`when`(configManager.latestKitConfiguration).thenReturn(null)
+                client.fetchConfig(true)
+                Mockito.verify(mockKitManager, Mockito.times(1)).updateKits(null)
+
+                Mockito.`when`(configManager.latestKitConfiguration).thenReturn(JSONArray().put(JSONObject().put("id", 42)))
+                client.fetchConfig(true)
+                Mockito.verify(mockKitManager, Mockito.times(1)).updateKits(null)
+
+                Mockito.verify(configManager, Mockito.never())?.updateConfig(
+                    Mockito.nullable(JSONObject::class.java),
+                    Mockito.nullable(String::class.java),
+                    Mockito.nullable(String::class.java),
+                )
+            }
+        } finally {
+            MParticle.setInstance(previousInstance)
         }
+    }
+
+    @Test
+    @Throws(
+        Exception::class,
+    )
+    fun testFetchConfigAcceptsLargeValidConfigAndRejectsOversizedOrDeeplyNestedResponses() {
+        setup()
+        Mockito.`when`(mockConnection.responseCode).thenReturn(200)
+
+        val largeValidConfig =
+            StringBuilder(MPUtility.MAX_JSON_RESPONSE_LENGTH + 128)
+                .append("{\"pad\":\"")
+                .apply {
+                    for (i in 0 until MPUtility.MAX_JSON_RESPONSE_LENGTH + 32) {
+                        append('a')
+                    }
+                }.append("\"}")
+                .toString()
+        Mockito
+            .`when`(mockConnection.inputStream)
+            .thenReturn(ByteArrayInputStream(largeValidConfig.toByteArray()))
+        client.fetchConfig(true)
+        Mockito.verify(configManager, Mockito.times(1))?.updateConfig(
+            Mockito.any(JSONObject::class.java),
+            Mockito.nullable(String::class.java),
+            Mockito.nullable(String::class.java),
+        )
+
+        val oversizedPayload =
+            StringBuilder(MPUtility.MAX_CONFIG_JSON_RESPONSE_LENGTH + 32)
+                .append("{\"pad\":\"")
+                .apply {
+                    for (i in 0 until MPUtility.MAX_CONFIG_JSON_RESPONSE_LENGTH) {
+                        append('a')
+                    }
+                }.append("\"}")
+                .toString()
+        Mockito
+            .`when`(mockConnection.inputStream)
+            .thenReturn(ByteArrayInputStream(oversizedPayload.toByteArray()))
+        client.fetchConfig(true)
+
+        val depth = MPUtility.MAX_JSON_NESTING_DEPTH + 10
+        val deeplyNestedBuilder = StringBuilder()
+        for (i in 0 until depth) {
+            deeplyNestedBuilder.append("{\"a\":")
+        }
+        deeplyNestedBuilder.append("1")
+        for (i in 0 until depth) {
+            deeplyNestedBuilder.append("}")
+        }
+        Mockito
+            .`when`(mockConnection.inputStream)
+            .thenReturn(ByteArrayInputStream(deeplyNestedBuilder.toString().toByteArray()))
+        client.fetchConfig(true)
+
+        Mockito.verify(configManager, Mockito.times(1))?.updateConfig(
+            Mockito.nullable(JSONObject::class.java),
+            Mockito.nullable(String::class.java),
+            Mockito.nullable(String::class.java),
+        )
     }
 
     @Test
@@ -166,7 +254,7 @@ class MParticleApiClientImplTest {
                 Mockito.`when`(configManager.ifModified).thenReturn(invalid)
                 Mockito.`when`(mockConnection.responseCode).thenReturn(200)
                 val response = JSONObject().put("test", "value")
-                Mockito.`when`(MPUtility.getJsonResponse(mockConnection)).thenReturn(response)
+                Mockito.`when`(MPUtility.getJsonResponse(mockConnection, MPUtility.MAX_CONFIG_JSON_RESPONSE_LENGTH)).thenReturn(response)
                 Mockito.`when`(mockConnection.getHeaderField("ETag")).thenReturn(invalid)
                 Mockito.`when`(mockConnection.getHeaderField("Last-Modified")).thenReturn(invalid)
 
@@ -191,7 +279,7 @@ class MParticleApiClientImplTest {
             Mockito.`when`(configManager.ifModified).thenReturn(modified)
             Mockito.`when`(mockConnection.responseCode).thenReturn(200)
             val response = JSONObject()
-            Mockito.`when`(MPUtility.getJsonResponse(mockConnection)).thenReturn(response)
+            Mockito.`when`(MPUtility.getJsonResponse(mockConnection, MPUtility.MAX_CONFIG_JSON_RESPONSE_LENGTH)).thenReturn(response)
             Mockito.`when`(mockConnection.getHeaderField("ETag")).thenReturn(etag)
             Mockito.`when`(mockConnection.getHeaderField("Last-Modified")).thenReturn(modified)
 
@@ -327,7 +415,9 @@ class MParticleApiClientImplTest {
             Mockito.`when`(mockConnection.responseCode).thenReturn(200)
             val response = JSONObject()
             response.put("test", "value")
-            Mockito.`when`(MPUtility.getJsonResponse(mockConnection)).thenReturn(response)
+            Mockito
+                .`when`(MPUtility.getJsonResponse(mockConnection, MPUtility.MAX_CONFIG_JSON_RESPONSE_LENGTH))
+                .thenReturn(response)
             val captor =
                 ArgumentCaptor.forClass(
                     JSONObject::class.java,

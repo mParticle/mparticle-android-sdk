@@ -274,42 +274,148 @@ public class MPUtility {
         return new String(chars);
     }
 
+    static final int MAX_JSON_RESPONSE_LENGTH = 1024 * 1024;
+    static final int MAX_CONFIG_JSON_RESPONSE_LENGTH = 10 * 1024 * 1024;
+    static final int MAX_JSON_NESTING_DEPTH = 128;
+
     public static JSONObject getJsonResponse(MPConnection connection) {
+        return getJsonResponse(connection, MAX_JSON_RESPONSE_LENGTH);
+    }
+
+    static JSONObject getJsonResponse(MPConnection connection, int maxResponseLength) {
+        if (connection == null) {
+            return null;
+        }
         try {
-            return getJsonResponse(connection.getInputStream());
+            return getJsonResponse(connection.getInputStream(), maxResponseLength);
         } catch (IOException ex) {
-            return getJsonResponse(connection.getErrorStream());
+            return getJsonResponse(connection.getErrorStream(), maxResponseLength);
+        } catch (OutOfMemoryError | StackOverflowError err) {
+            return null;
         }
     }
 
     public static JSONObject getJsonResponse(HttpURLConnection connection) {
+        if (connection == null) {
+            return null;
+        }
         try {
-            return getJsonResponse(connection.getInputStream());
+            return getJsonResponse(connection.getInputStream(), MAX_JSON_RESPONSE_LENGTH);
         } catch (IOException ex) {
-            return getJsonResponse(connection.getErrorStream());
+            return getJsonResponse(connection.getErrorStream(), MAX_JSON_RESPONSE_LENGTH);
+        } catch (OutOfMemoryError | StackOverflowError err) {
+            return null;
         }
     }
 
 
     public static JSONObject getJsonResponse(InputStream is) {
+        return getJsonResponse(is, MAX_JSON_RESPONSE_LENGTH);
+    }
+
+    static JSONObject getJsonResponse(InputStream is, int maxResponseLength) {
+        if (is == null) {
+            return null;
+        }
         try {
             StringBuilder responseBuilder = new StringBuilder();
-            if (is == null) {
+            BufferedReader in = new BufferedReader(new InputStreamReader(is));
+            try {
+                char[] buffer = new char[4096];
+                int charsRead;
+                while ((charsRead = in.read(buffer)) != -1) {
+                    if (responseBuilder.length() + charsRead > maxResponseLength) {
+                        Logger.warning("JSON response exceeded maximum length of " + maxResponseLength + " characters.");
+                        return null;
+                    }
+                    responseBuilder.append(buffer, 0, charsRead);
+                }
+            } finally {
+                in.close();
+            }
+            String response = responseBuilder.toString();
+            // Android's org.json JSONTokener skips one leading byte-order mark, so drop it here too and keep the
+            // depth scan in step with the parser; the length and nesting bounds still apply to the rest.
+            if (!response.isEmpty() && response.charAt(0) == '\uFEFF') {
+                response = response.substring(1);
+            }
+            if (exceedsMaxJsonNestingDepth(response, MAX_JSON_NESTING_DEPTH)) {
+                Logger.warning("JSON response exceeded maximum nesting depth of " + MAX_JSON_NESTING_DEPTH + " or contained non-standard tokens.");
                 return null;
             }
-            BufferedReader in = new BufferedReader(new InputStreamReader(is));
-            String line;
-            while ((line = in.readLine()) != null) {
-                responseBuilder.append(line + '\n');
-            }
-            in.close();
-            return new JSONObject(responseBuilder.toString());
+            return new JSONObject(response);
         } catch (IOException ex) {
 
         } catch (JSONException jse) {
 
+        } catch (OutOfMemoryError | StackOverflowError err) {
+
         }
         return null;
+    }
+
+    static boolean exceedsMaxJsonNestingDepth(String json, int maxDepth) {
+        if (json == null) {
+            return false;
+        }
+        int depth = 0;
+        boolean inString = false;
+        boolean escaped = false;
+        boolean inBareValue = false;
+        for (int i = 0, len = json.length(); i < len; i++) {
+            char c = json.charAt(i);
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    inString = false;
+                }
+            } else {
+                if (c == '"') {
+                    if (inBareValue) {
+                        return true;
+                    }
+                    inString = true;
+                } else if (c == '{' || c == '[') {
+                    inBareValue = false;
+                    depth++;
+                    if (depth > maxDepth) {
+                        return true;
+                    }
+                } else if (c == '}' || c == ']') {
+                    inBareValue = false;
+                    if (depth > 0) {
+                        depth--;
+                    }
+                } else if (c == ':' || c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                    inBareValue = false;
+                } else if (isAllowedJsonBareValueChar(c)) {
+                    inBareValue = true;
+                } else {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isAllowedJsonBareValueChar(char c) {
+        return (c >= '0' && c <= '9')
+                || c == '-'
+                || c == '+'
+                || c == '.'
+                || c == 'e'
+                || c == 'E'
+                || c == 't'
+                || c == 'r'
+                || c == 'u'
+                || c == 'f'
+                || c == 'a'
+                || c == 'l'
+                || c == 's'
+                || c == 'n';
     }
 
     public static long getDiskSpace(Context context, File path) {

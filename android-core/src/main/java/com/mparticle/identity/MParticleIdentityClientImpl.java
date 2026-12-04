@@ -137,7 +137,7 @@ public class MParticleIdentityClientImpl extends MParticleBaseClientImpl impleme
         int responseCode = connection.getResponseCode();
         JSONObject response = MPUtility.getJsonResponse(connection);
         InternalListenerManager.getListener().onNetworkRequestFinished(SdkListener.Endpoint.IDENTITY_MODIFY, url, response, responseCode);
-        return parseIdentityResponse(responseCode, response);
+        return parseIdentityResponse(responseCode, response, false);
     }
 
     private JSONObject getBaseJson() throws JSONException {
@@ -249,19 +249,32 @@ public class MParticleIdentityClientImpl extends MParticleBaseClientImpl impleme
         return jsonObject;
     }
 
-    private IdentityHttpResponse parseIdentityResponse(int httpCode, JSONObject jsonObject) {
+    @VisibleForTesting
+    IdentityHttpResponse parseIdentityResponse(int httpCode, JSONObject jsonObject) {
+        return parseIdentityResponse(httpCode, jsonObject, true);
+    }
+
+    @VisibleForTesting
+    IdentityHttpResponse parseIdentityResponse(int httpCode, JSONObject jsonObject, boolean requireJsonBody) {
         try {
             Logger.verbose("Identity response code: " + httpCode);
             if (jsonObject != null) {
                 Logger.verbose("Identity result: " + jsonObject.toString());
+            }
+            if (requireJsonBody && httpCode >= 200 && httpCode < 300 && jsonObject == null) {
+                return new IdentityHttpResponse(IdentityApi.UNKNOWN_ERROR, "Identity response was empty or exceeded maximum size or nesting depth");
             }
             IdentityHttpResponse httpResponse = new IdentityHttpResponse(httpCode, jsonObject);
             if (!MPUtility.isEmpty(httpResponse.getContext())) {
                 mConfigManager.setIdentityApiContext(httpResponse.getContext());
             }
             return httpResponse;
-        } catch (JSONException e) {
-            return new IdentityHttpResponse(httpCode, e.getMessage());
+        } catch (JSONException | NumberFormatException e) {
+            int errorCode = (httpCode >= 200 && httpCode < 300) ? IdentityApi.UNKNOWN_ERROR : httpCode;
+            return new IdentityHttpResponse(errorCode, e.getMessage() != null ? e.getMessage() : "");
+        } catch (StackOverflowError | OutOfMemoryError err) {
+            int errorCode = (httpCode >= 200 && httpCode < 300) ? IdentityApi.UNKNOWN_ERROR : httpCode;
+            return new IdentityHttpResponse(errorCode, err.toString());
         }
     }
 
