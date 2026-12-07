@@ -12,12 +12,14 @@ import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.security.KeyStore
+import java.security.KeyStoreException
 import java.security.cert.Certificate
 import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
 import java.util.HashSet
 import java.util.zip.GZIPOutputStream
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManagerFactory
 
@@ -39,7 +41,8 @@ open class NetworkConnection internal constructor(private var mConfigManager: Co
                 try {
                     connection.sslSocketFactory = getSocketFactory()
                 } catch (e: Exception) {
-                    Logger.error("Error occurred while setting SSL socket : $e")
+                    Logger.error("Certificate pinning could not be set up, request not sent: $e")
+                    throw SSLException("Certificate pinning could not be set up", e)
                 }
             }
 
@@ -80,29 +83,42 @@ open class NetworkConnection internal constructor(private var mConfigManager: Co
     @Throws(Exception::class)
     protected open fun getSocketFactory(): SSLSocketFactory {
         if (mSocketFactory == null) {
-            val keyStoreType = KeyStore.getDefaultType()
-            val keyStore = KeyStore.getInstance(keyStoreType)
-            keyStore.load(null, null)
-
-            val cf = CertificateFactory.getInstance("X.509")
-            val networkOptions = mConfigManager!!.networkOptions
-            val domainMappingList = networkOptions.getDomainMappings()
-            val domainMappingSet = HashSet<com.mparticle.networking.Certificate>(NetworkOptionsManager.getDefaultCertificates())
-            for (domainMapping in domainMappingList) {
-                domainMappingSet.addAll(domainMapping.certificates)
-            }
-            for (certificate in domainMappingSet) {
-                keyStore.setCertificateEntry(certificate.alias, generateCertificate(cf, certificate.certificate))
-            }
             val tmfAlgorithm = TrustManagerFactory.getDefaultAlgorithm()
             val tmf = TrustManagerFactory.getInstance(tmfAlgorithm)
-            tmf.init(keyStore)
+            tmf.init(pinnedKeyStore())
 
             val context = SSLContext.getInstance("TLS") // nosemgrep
             context.init(null, tmf.trustManagers, null)
             mSocketFactory = context.socketFactory
         }
         return mSocketFactory!!
+    }
+
+    @Throws(Exception::class)
+    internal fun pinnedKeyStore(): KeyStore {
+        val keyStoreType = KeyStore.getDefaultType()
+        val keyStore = KeyStore.getInstance(keyStoreType)
+        keyStore.load(null, null)
+
+        val cf = CertificateFactory.getInstance("X.509")
+        val networkOptions = mConfigManager!!.networkOptions
+        val domainMappingList = networkOptions.getDomainMappings()
+        val domainMappingSet = HashSet<com.mparticle.networking.Certificate>(NetworkOptionsManager.getDefaultCertificates())
+        for (domainMapping in domainMappingList) {
+            domainMappingSet.addAll(domainMapping.certificates)
+        }
+        for (certificate in domainMappingSet) {
+            try {
+                val parsed = generateCertificate(cf, certificate.certificate) ?: throw CertificateException("certificate could not be parsed")
+                keyStore.setCertificateEntry(certificate.alias, parsed)
+            } catch (e: Exception) {
+                Logger.error("Skipping pinned certificate \"${certificate.alias}\": ${e.javaClass.simpleName}")
+            }
+        }
+        if (keyStore.size() == 0) {
+            throw KeyStoreException("No pinned certificates could be loaded")
+        }
+        return keyStore
     }
 
     private fun shouldDisablePinning(): Boolean {
