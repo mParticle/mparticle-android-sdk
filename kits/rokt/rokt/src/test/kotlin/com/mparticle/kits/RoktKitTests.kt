@@ -211,6 +211,165 @@ class RoktKitTests {
         assertEquals("123", result["attr_non_string"])
     }
 
+    private fun prepareFinalAttributesWithProfile(
+        profile: Map<String, Any?>,
+        callAttributes: Map<String, String>,
+    ): Map<*, *> {
+        val mockFilterUser = mock(FilteredMParticleUser::class.java)
+        Mockito.`when`(mockFilterUser.userIdentities).thenReturn(HashMap())
+        Mockito.`when`(mockFilterUser.userAttributes).thenReturn(HashMap(profile))
+        val method: Method = RoktKit::class.java.getDeclaredMethod(
+            "prepareFinalAttributes",
+            FilteredMParticleUser::class.java,
+            Map::class.java,
+        )
+        method.isAccessible = true
+        return method.invoke(roktKit, mockFilterUser, callAttributes) as Map<*, *>
+    }
+
+    @Test
+    fun test_prepareFinalAttributes_doesNotCarryStoredPaymentAndOrderKeysIntoALaterCall() {
+        roktKit.configuration = MockKitConfiguration.createKitConfiguration(JSONObject().put("hs", JSONObject()))
+        // What an earlier kit version, or the app itself, left on the profile after a payment-page call.
+        val profile = mapOf<String, Any?>(
+            "firstname" to "Jane",
+            "email" to "jane@example.com",
+            "cart_value" to "42.00",
+            "paymenttype" to "card",
+            "Payment_Type" to "card",
+            "payment-type" to "card",
+            "PaymentType" to "card",
+            "confirmationref" to "ORDER-1",
+            "amount" to 19.99,
+            "paymentServiceProvider.name" to "psp",
+        )
+
+        val paymentPage = prepareFinalAttributesWithProfile(
+            profile,
+            mapOf("paymenttype" to "wallet", "confirmationref" to "ORDER-2"),
+        )
+        assertEquals("wallet", paymentPage["paymenttype"])
+        assertEquals("ORDER-2", paymentPage["confirmationref"])
+        assertFalse(paymentPage.containsKey("Payment_Type"))
+        assertFalse(paymentPage.containsKey("amount"))
+
+        val nextPage = prepareFinalAttributesWithProfile(profile, mapOf("country" to "US"))
+        for (key in listOf(
+            "paymenttype",
+            "Payment_Type",
+            "payment-type",
+            "PaymentType",
+            "confirmationref",
+            "amount",
+            "paymentServiceProvider.name",
+        )) {
+            assertFalse("$key should not be carried over", nextPage.containsKey(key))
+        }
+        assertEquals("Jane", nextPage["firstname"])
+        assertEquals("jane@example.com", nextPage["email"])
+        assertEquals("42.00", nextPage["cart_value"])
+        assertEquals("US", nextPage["country"])
+    }
+
+    @Test
+    fun test_prepareFinalAttributes_doesNotCarryStoredKeysMappedToOrFromAPaymentKey() {
+        val mapping = JSONArray()
+            .put(JSONObject().put("map", "pmt").put("value", "paymenttype"))
+            .put(JSONObject().put("map", "orderid").put("value", "order_ref_out"))
+        roktKit.configuration = MockKitConfiguration.createKitConfiguration(
+            JSONObject()
+                .put("as", JSONObject().put("placementAttributesMapping", mapping.toString()))
+                .put("hs", JSONObject()),
+        )
+
+        val result = prepareFinalAttributesWithProfile(
+            mapOf("pmt" to "card", "order_ref_out" to "ORDER-1", "firstname" to "Jane"),
+            emptyMap(),
+        )
+
+        assertFalse(result.containsKey("pmt"))
+        assertFalse(result.containsKey("order_ref_out"))
+        assertEquals("Jane", result["firstname"])
+    }
+
+    @Test
+    fun test_prepareFinalAttributes_doesNotCarryStoredKeysAtTheEndOfAMappingChain() {
+        val mapping = JSONArray()
+            .put(JSONObject().put("map", "paymenttype").put("value", "pay_alias"))
+            .put(JSONObject().put("map", "pay_alias").put("value", "pay_out"))
+            .put(JSONObject().put("map", "confirmationref").put("value", "a"))
+            .put(JSONObject().put("map", "a").put("value", "b"))
+            .put(JSONObject().put("map", "b").put("value", "c"))
+        roktKit.configuration = MockKitConfiguration.createKitConfiguration(
+            JSONObject()
+                .put("as", JSONObject().put("placementAttributesMapping", mapping.toString()))
+                .put("hs", JSONObject()),
+        )
+
+        val result = prepareFinalAttributesWithProfile(
+            mapOf(
+                "pay_out" to "card",
+                "pay-out" to "card",
+                "PayOut" to "card",
+                "pay_alias" to "card",
+                "c" to "ORDER-1",
+                "b" to "ORDER-1",
+                "firstname" to "Jane",
+            ),
+            emptyMap(),
+        )
+
+        for (key in listOf("pay_out", "pay-out", "PayOut", "pay_alias", "c", "b")) {
+            assertFalse("$key should not be carried over", result.containsKey(key))
+        }
+        assertEquals("Jane", result["firstname"])
+    }
+
+    @Test
+    fun test_transactionScopedMappedNames_followsChainsInBothDirectionsAndStopsOnCycles() {
+        val names = transactionScopedMappedNames(
+            listOf(
+                "paymenttype" to "pay_alias",
+                "pay_alias" to "pay_out",
+                "pay_out" to "pay_alias",
+                "x" to "y",
+                "y" to "order_id",
+                "email" to "email_out",
+                "paymenttype" to "",
+            ),
+        )
+
+        assertTrue(names.containsAll(listOf("paymenttype", "payalias", "payout", "x", "y", "orderid")))
+        assertFalse(names.contains("email"))
+        assertFalse(names.contains("emailout"))
+        assertFalse(names.contains(""))
+        assertTrue(isTransactionScopedAttribute("Pay-Out", names))
+        assertFalse(isTransactionScopedAttribute("email_out", names))
+    }
+
+    @Test
+    fun test_isTransactionScopedAttribute_matchesListedKeysInAnyCaseOrSeparator() {
+        for (key in listOf(
+            "paymenttype",
+            "payment_type",
+            "PaymentType",
+            "payment-type",
+            "Payment Type",
+            "CC_BIN",
+            "last_4",
+            "Confirmation-Number",
+            "ORDER_ID",
+            "conversionType",
+            "paymentServiceProvider",
+            "payment_service_provider.name",
+        )) {
+            assertTrue(key, isTransactionScopedAttribute(key))
+        }
+        for (key in listOf("email", "firstname", "cart_value", "country", "billingzipcode", "shippingcountry")) {
+            assertFalse(key, isTransactionScopedAttribute(key))
+        }
+    }
+
     @Test
     fun test_prepareFinalAttributes_converts_large_double_without_scientific_notation() {
         // Arrange

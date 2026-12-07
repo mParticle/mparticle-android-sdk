@@ -62,12 +62,94 @@ internal fun canonicalPrivacyKey(key: String): String? = when (key.lowercase()) 
 internal fun isReservedAttributeKey(key: String): Boolean =
     key.equals(ROKT_ATTRIBUTE_SANDBOX_MODE, ignoreCase = true) || canonicalPrivacyKey(key) != null
 
-// Sent to Rokt, but skipped in new user-profile writes (does not remove values stored by earlier
-// versions or renamed by placement attribute mappings). The kit's logged selectPlacements and
-// selectShoppableAds events carry no custom attributes at all (see logRoktEvent).
-internal const val ROKT_ATTRIBUTE_PAYPAL_PAYER_ID: String = "paypalpayerid"
+// Payment and order details describe one checkout, so they belong to the call that passes them.
+// They are sent to Rokt on that call but never saved to the user profile or read back from it,
+// or a later call that omits them would carry an earlier order's values. The iOS and web kits
+// are being moved to this same list and matching; change all three together.
+private val TRANSACTION_SCOPED_ATTRIBUTE_KEYS: Set<String> = setOf(
+    "paymenttype",
+    "rawpaymenttype",
+    "paymentmethod",
+    "ccbin",
+    "rawccbin",
+    "paymentbinfirst6",
+    "cardtype",
+    "last4",
+    "paypalpayerid",
+    "confirmationref",
+    "confirmationnum",
+    "confirmationnumber",
+    "orderid",
+    "ordernumber",
+    "transactionid",
+    "amount",
+    "totalprice",
+    "subtotal",
+    "tax",
+    "shipping",
+    "discount",
+    "currency",
+    "cartitems",
+    "quantity",
+    "conversiontype",
+)
+private const val TRANSACTION_SCOPED_ATTRIBUTE_PREFIX: String = "paymentserviceprovider"
 
-internal fun isRoktOnlyAttribute(key: String): Boolean = key.equals(ROKT_ATTRIBUTE_PAYPAL_PAYER_ID, ignoreCase = true)
+// Lowercase, then drop everything but a-z, 0-9 and '.', so "Payment_Type" and "payment-type" match "paymenttype".
+internal fun normalizeAttributeKey(key: String): String =
+    key.lowercase().filter { it in 'a'..'z' || it in '0'..'9' || it == '.' }
+
+private fun isNormalizedKeyTransactionScoped(normalized: String): Boolean =
+    normalized in TRANSACTION_SCOPED_ATTRIBUTE_KEYS || normalized.startsWith(TRANSACTION_SCOPED_ATTRIBUTE_PREFIX)
+
+internal fun isTransactionScopedAttribute(key: String): Boolean =
+    isNormalizedKeyTransactionScoped(normalizeAttributeKey(key))
+
+// Normalized names that placement attribute mappings link to a listed key through any number of hops, in either
+// direction. Mappings apply in order, so "paymenttype" -> "a" then "a" -> "b" leaves the payment type under "b".
+internal fun transactionScopedMappedNames(mappings: List<Pair<String, String>>): Set<String> {
+    val linked = HashMap<String, MutableSet<String>>()
+    for ((from, to) in mappings) {
+        val normalizedFrom = normalizeAttributeKey(from)
+        val normalizedTo = normalizeAttributeKey(to)
+        if (normalizedFrom.isEmpty() || normalizedTo.isEmpty()) continue
+        linked.getOrPut(normalizedFrom) { HashSet() } += normalizedTo
+        linked.getOrPut(normalizedTo) { HashSet() } += normalizedFrom
+    }
+    val scoped = linked.keys.filterTo(HashSet(), ::isNormalizedKeyTransactionScoped)
+    val pending = ArrayDeque(scoped)
+    while (pending.isNotEmpty()) {
+        for (next in linked[pending.removeFirst()].orEmpty()) {
+            if (scoped.add(next)) pending.addLast(next)
+        }
+    }
+    return scoped
+}
+
+// Also true for a key in `scopedMappedNames`, compared after the same normalization.
+internal fun isTransactionScopedAttribute(key: String, scopedMappedNames: Set<String>): Boolean {
+    val normalized = normalizeAttributeKey(key)
+    return isNormalizedKeyTransactionScoped(normalized) || normalized in scopedMappedNames
+}
+
+// The kit's placement attribute mapping as (map, value) pairs. Empty when unset or not valid JSON.
+internal fun placementAttributeMappings(
+    kitConfig: KitConfiguration?,
+    warnIfInvalid: Boolean = true,
+): List<Pair<String, String>> {
+    val jsonArray = try {
+        kitConfig?.placementAttributesMapping ?: return emptyList()
+    } catch (e: org.json.JSONException) {
+        if (warnIfInvalid) Logger.warning("Invalid placementAttributes for Rokt Kit JSON: ${e.message}")
+        return emptyList()
+    }
+    val mappings = mutableListOf<Pair<String, String>>()
+    for (i in 0 until jsonArray.length()) {
+        val obj = jsonArray.optJSONObject(i) ?: continue
+        mappings += obj.optString("map") to obj.optString("value")
+    }
+    return mappings
+}
 
 internal fun normalizePrivacyValue(rawValue: String): String = when {
     rawValue.equals("true", ignoreCase = true) -> "true"
@@ -400,10 +482,17 @@ class RoktKit :
         eventName: String,
     ): Map<String, String> {
         val finalAttributes = mutableMapOf<String, String>()
+        // The request helper already warned about a malformed mapping on this call.
+        val scopedMappedNames =
+            transactionScopedMappedNames(placementAttributeMappings(configuration, warnIfInvalid = false))
 
         filterUser?.userAttributes?.let { userAttrs ->
             for ((key, value) in userAttrs) {
-                if (value != null && key != SCREEN_VIEW_ID && canonicalPrivacyKey(key) == null) {
+                if (value != null &&
+                    key != SCREEN_VIEW_ID &&
+                    canonicalPrivacyKey(key) == null &&
+                    !isTransactionScopedAttribute(key, scopedMappedNames)
+                ) {
                     finalAttributes[key] = convertValueToString(value)
                 }
             }

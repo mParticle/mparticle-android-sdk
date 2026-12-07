@@ -596,11 +596,97 @@ class RoktKitRequestHelperTest {
             )
         } returns Unit
 
-        selectPlacements(mapOf("screen_view_id" to "caller-sv-123", "cart_value" to "42.00"))
+        selectPlacements(
+            mapOf("screen_view_id" to "caller-sv-123", "cart_value" to "42.00", "paymenttype" to "card"),
+        )
 
         assertFalse(persistedAttributes.captured.containsKey("screen_view_id"))
+        assertFalse(persistedAttributes.captured.containsKey("paymenttype"))
         assertEquals("42.00", persistedAttributes.captured["cart_value"])
         assertEquals("caller-sv-123", forwardedAttributes.captured["screen_view_id"])
+        assertEquals("card", forwardedAttributes.captured["paymenttype"])
+    }
+
+    // A profile that reflects the kit's own writes and removals.
+    private fun storingUser(stored: MutableMap<String, Any?>) {
+        every { user.userAttributes } answers { HashMap(stored) }
+        every { user.setUserAttributes(any()) } answers {
+            stored.putAll(firstArg<Map<String, Any>>())
+            true
+        }
+        every { user.removeUserAttribute(any()) } answers {
+            stored.remove(firstArg<String>())
+            true
+        }
+    }
+
+    @Test
+    fun selectPlacements_sendsPaymentPageKeysOnTheCallButNeverStoresThem() {
+        val stored = mutableMapOf<String, Any?>()
+        storingUser(stored)
+
+        selectPlacements(
+            mapOf(
+                "email" to "jane@example.com",
+                "firstname" to "Jane",
+                "paymenttype" to "card",
+                "payment_type" to "card",
+                "PaymentType" to "card",
+                "payment-type" to "card",
+                "confirmationref" to "ORDER-1",
+                "Amount" to "19.99",
+                "paymentServiceProvider.name" to "psp",
+            ),
+        )
+        val paymentPage = sentAttributes()
+        assertEquals("card", paymentPage["paymenttype"])
+        assertEquals("card", paymentPage["payment_type"])
+        assertEquals("card", paymentPage["PaymentType"])
+        assertEquals("card", paymentPage["payment-type"])
+        assertEquals("ORDER-1", paymentPage["confirmationref"])
+        assertEquals("19.99", paymentPage["Amount"])
+        assertEquals("psp", paymentPage["paymentServiceProvider.name"])
+        assertEquals(mapOf<String, Any?>("email" to "jane@example.com", "firstname" to "Jane"), stored)
+
+        selectPlacements(mapOf("country" to "US"))
+        assertEquals(mapOf<String, Any?>("email" to "jane@example.com", "firstname" to "Jane", "country" to "US"), stored)
+    }
+
+    @Test
+    fun selectPlacements_doesNotStoreKeysMappedToOrFromAPaymentKey() {
+        every { kitConfiguration.placementAttributesMapping } returns org.json.JSONArray(
+            """[{"map":"pmt","value":"paymenttype"},{"map":"orderid","value":"order_ref_out"},""" +
+                """{"map":"fname","value":"firstname"}]""",
+        )
+        val stored = mutableMapOf<String, Any?>()
+        storingUser(stored)
+
+        selectPlacements(mapOf("pmt" to "card", "orderid" to "ORDER-1", "fname" to "Jane"))
+
+        val sent = sentAttributes()
+        assertEquals("card", sent["paymenttype"])
+        assertEquals("ORDER-1", sent["order_ref_out"])
+        assertEquals("Jane", sent["firstname"])
+        assertEquals(mapOf<String, Any?>("firstname" to "Jane"), stored)
+    }
+
+    @Test
+    fun selectPlacements_doesNotStoreAPaymentValueRenamedThroughAMappingChain() {
+        every { kitConfiguration.placementAttributesMapping } returns org.json.JSONArray(
+            """[{"map":"paymenttype","value":"pay_alias"},{"map":"pay_alias","value":"pay_out"},""" +
+                """{"map":"confirmationref","value":"a"},{"map":"a","value":"b"},{"map":"b","value":"c"},""" +
+                """{"map":"fname","value":"firstname"}]""",
+        )
+        val stored = mutableMapOf<String, Any?>()
+        storingUser(stored)
+
+        selectPlacements(mapOf("paymenttype" to "card", "confirmationref" to "ORDER-1", "fname" to "Jane"))
+
+        val sent = sentAttributes()
+        assertEquals("card", sent["pay_out"])
+        assertEquals("ORDER-1", sent["c"])
+        assertEquals("Jane", sent["firstname"])
+        assertEquals(mapOf<String, Any?>("firstname" to "Jane"), stored)
     }
 
     // What the kit's identity callbacks receive: a filtered, read-only view of the user.

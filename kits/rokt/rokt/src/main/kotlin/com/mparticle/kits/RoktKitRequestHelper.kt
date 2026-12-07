@@ -242,17 +242,10 @@ internal object RoktKitRequestHelper {
         kitConfig: KitConfiguration?,
         onPrepared: (MutableMap<String, String>) -> Unit,
     ) {
-        val jsonArray = try {
-            kitConfig?.placementAttributesMapping ?: org.json.JSONArray()
-        } catch (e: JSONException) {
-            Logger.warning("Invalid placementAttributes for Rokt Kit JSON: ${e.message}")
-            org.json.JSONArray()
-        }
+        val mappings = placementAttributeMappings(kitConfig)
+        val scopedMappedNames = transactionScopedMappedNames(mappings)
 
-        for (i in 0 until jsonArray.length()) {
-            val obj = jsonArray.optJSONObject(i) ?: continue
-            val mapFrom = obj.optString("map")
-            val mapTo = obj.optString("value")
+        for ((mapFrom, mapTo) in mappings) {
             if (finalAttributes.containsKey(mapFrom)) {
                 val value = finalAttributes.remove(mapFrom)
                 if (value != null) {
@@ -274,7 +267,10 @@ internal object RoktKitRequestHelper {
 
         val objectAttributes = mutableMapOf<String, Any>()
         for ((key, value) in finalAttributes) {
-            if (value.isNotEmpty() && key != RoktKit.SCREEN_VIEW_ID && !isRoktOnlyAttribute(key)) {
+            if (value.isNotEmpty() &&
+                key != RoktKit.SCREEN_VIEW_ID &&
+                !isTransactionScopedAttribute(key, scopedMappedNames)
+            ) {
                 objectAttributes[key] = value
             }
         }
