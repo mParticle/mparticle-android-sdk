@@ -8,6 +8,20 @@
 
 - Stop reading launch-intent app link data past ten nested levels, so a deeply nested bundle no longer crashes the app on resume
 
+## [6.1.14] - 2026-12-07
+
+### Core
+
+#### Fixed
+
+- Bound JSON response length and nesting depth
+- Bound launch-intent extras nesting depth
+- Stop pinning the expired ISRG Root X2 cross-signed certificate
+
+#### Changed
+
+- Convert MParticleUserDelegate to Kotlin
+
 ## [6.1.13] - 2026-12-03
 
 ### Core
