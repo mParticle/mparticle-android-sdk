@@ -307,6 +307,7 @@ public class KitManagerImpl implements KitManager, AttributionListener, Identity
                 }
                 ids.remove();
                 Intent intent = new Intent(MParticle.ServiceProviders.BROADCAST_DISABLED + id);
+                intent.setPackage(getContext().getPackageName());
                 getContext().sendBroadcast(intent);
             }
         }
@@ -359,6 +360,7 @@ public class KitManagerImpl implements KitManager, AttributionListener, Identity
         }
 
         Intent intent = new Intent(MParticle.ServiceProviders.BROADCAST_ACTIVE + activeKit.getConfiguration().getKitId());
+        intent.setPackage(getContext().getPackageName());
         getContext().sendBroadcast(intent);
     }
 

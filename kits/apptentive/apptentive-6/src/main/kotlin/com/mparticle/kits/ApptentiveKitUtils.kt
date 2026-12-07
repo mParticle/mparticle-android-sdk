@@ -2,16 +2,24 @@ package com.mparticle.kits
 
 import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Context.RECEIVER_EXPORTED
+import android.content.Context.RECEIVER_NOT_EXPORTED
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
+import androidx.annotation.ChecksSdkIntAtLeast
 import apptentive.com.android.feedback.Apptentive
 import apptentive.com.android.feedback.ApptentiveActivityInfo
 import com.mparticle.MParticle
 import com.mparticle.internal.Logger
 
 object ApptentiveKitUtils {
+    internal fun currentSdkInt(): Int = Build.VERSION.SDK_INT
+
+    @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.TIRAMISU)
+    internal fun isAtLeastTiramisu(): Boolean = currentSdkInt() >= Build.VERSION_CODES.TIRAMISU
+
+    internal fun createIntentFilter(action: String): IntentFilter = IntentFilter(action)
+
     @JvmStatic
     fun registerApptentiveActivityContext(callback: ApptentiveActivityInfo) {
         val broadcastReceiver =
@@ -30,11 +38,13 @@ object ApptentiveKitUtils {
             Logger.debug("ApptentiveKitUtils", "registerApptentiveActivityContext: kit is active")
         } else {
             val filter =
-                IntentFilter(MParticle.ServiceProviders.BROADCAST_ACTIVE + MParticle.ServiceProviders.APPTENTIVE)
-            if (Build.VERSION.SDK_INT > Build.VERSION_CODES.TIRAMISU) {
+                createIntentFilter(
+                    "${MParticle.ServiceProviders.BROADCAST_ACTIVE}${MParticle.ServiceProviders.APPTENTIVE}",
+                )
+            if (isAtLeastTiramisu()) {
                 callback
                     .getApptentiveActivityInfo()
-                    ?.registerReceiver(broadcastReceiver, filter, RECEIVER_EXPORTED)
+                    ?.registerReceiver(broadcastReceiver, filter, RECEIVER_NOT_EXPORTED)
                 Logger.debug("ApptentiveKitUtils", "registerApptentiveActivityContext: SDK 33+")
             } else {
                 callback

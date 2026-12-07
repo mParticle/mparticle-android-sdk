@@ -1,7 +1,11 @@
 package com.mparticle.kits
 
+import android.app.Activity
 import android.content.Context
+import android.content.IntentFilter
+import android.os.Build
 import apptentive.com.android.feedback.Apptentive
+import apptentive.com.android.feedback.ApptentiveActivityInfo
 import apptentive.com.android.util.InternalUseOnly
 import com.mparticle.MParticle
 import com.mparticle.MParticleOptions
@@ -9,6 +13,7 @@ import com.mparticle.identity.IdentityApi
 import com.mparticle.identity.MParticleUser
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkObject
 import io.mockk.mockkStatic
 import io.mockk.unmockkAll
 import io.mockk.verify
@@ -66,6 +71,90 @@ class ApptentiveKitTest {
             }
         }
         Assert.fail("$className not found as a known integration.")
+    }
+
+    @Test
+    fun testRegisterApptentiveActivityContextUsesReceiverNotExportedOnTiramisu() {
+        mockkObject(ApptentiveKitUtils)
+        val filter = mockk<IntentFilter>(relaxed = true)
+        every { ApptentiveKitUtils.currentSdkInt() } returns Build.VERSION_CODES.TIRAMISU
+        every { ApptentiveKitUtils.createIntentFilter(any()) } returns filter
+        MParticle.setInstance(null)
+        val activity = mockk<Activity>(relaxed = true)
+        val callback =
+            object : ApptentiveActivityInfo {
+                override fun getApptentiveActivityInfo(): Activity = activity
+            }
+
+        ApptentiveKitUtils.registerApptentiveActivityContext(callback)
+
+        verify(exactly = 1) {
+            ApptentiveKitUtils.createIntentFilter(
+                "${MParticle.ServiceProviders.BROADCAST_ACTIVE}${MParticle.ServiceProviders.APPTENTIVE}",
+            )
+            activity.registerReceiver(any(), filter, Context.RECEIVER_NOT_EXPORTED)
+        }
+        verify(exactly = 1) {
+            activity.registerReceiver(any(), any(), any<Int>())
+        }
+        verify(exactly = 0) {
+            activity.registerReceiver(any(), any())
+        }
+    }
+
+    @Test
+    fun testRegisterApptentiveActivityContextUsesReceiverNotExportedAboveTiramisu() {
+        mockkObject(ApptentiveKitUtils)
+        val filter = mockk<IntentFilter>(relaxed = true)
+        every { ApptentiveKitUtils.currentSdkInt() } returns Build.VERSION_CODES.TIRAMISU + 1
+        every { ApptentiveKitUtils.createIntentFilter(any()) } returns filter
+        MParticle.setInstance(null)
+        val activity = mockk<Activity>(relaxed = true)
+        val callback =
+            object : ApptentiveActivityInfo {
+                override fun getApptentiveActivityInfo(): Activity = activity
+            }
+
+        ApptentiveKitUtils.registerApptentiveActivityContext(callback)
+
+        verify(exactly = 1) {
+            ApptentiveKitUtils.createIntentFilter(
+                "${MParticle.ServiceProviders.BROADCAST_ACTIVE}${MParticle.ServiceProviders.APPTENTIVE}",
+            )
+            activity.registerReceiver(any(), filter, Context.RECEIVER_NOT_EXPORTED)
+        }
+        verify(exactly = 1) {
+            activity.registerReceiver(any(), any(), any<Int>())
+        }
+        verify(exactly = 0) {
+            activity.registerReceiver(any(), any())
+        }
+    }
+
+    @Test
+    fun testRegisterApptentiveActivityContextUsesLegacyRegisterReceiverBelowTiramisu() {
+        mockkObject(ApptentiveKitUtils)
+        val filter = mockk<IntentFilter>(relaxed = true)
+        every { ApptentiveKitUtils.currentSdkInt() } returns Build.VERSION_CODES.S_V2
+        every { ApptentiveKitUtils.createIntentFilter(any()) } returns filter
+        MParticle.setInstance(null)
+        val activity = mockk<Activity>(relaxed = true)
+        val callback =
+            object : ApptentiveActivityInfo {
+                override fun getApptentiveActivityInfo(): Activity = activity
+            }
+
+        ApptentiveKitUtils.registerApptentiveActivityContext(callback)
+
+        verify(exactly = 1) {
+            ApptentiveKitUtils.createIntentFilter(
+                "${MParticle.ServiceProviders.BROADCAST_ACTIVE}${MParticle.ServiceProviders.APPTENTIVE}",
+            )
+            activity.registerReceiver(any(), filter)
+        }
+        verify(exactly = 0) {
+            activity.registerReceiver(any(), any(), any())
+        }
     }
 
     @Test

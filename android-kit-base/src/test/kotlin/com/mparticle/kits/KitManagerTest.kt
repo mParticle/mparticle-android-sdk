@@ -1,6 +1,7 @@
 package com.mparticle.kits
 
 import android.app.Activity
+import android.content.Intent
 import android.location.Location
 import android.net.Uri
 import android.os.Looper
@@ -17,17 +18,21 @@ import com.mparticle.mock.MockKitManagerImpl
 import com.mparticle.mock.MockMParticle
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert
 import org.junit.Before
 import org.junit.Test
+import org.mockito.MockedConstruction
 import org.mockito.Mockito
 
 class KitManagerTest {
     private lateinit var manager: KitManagerImpl
+    private var intentConstruction: MockedConstruction<Intent>? = null
 
     @Before
     @Throws(Exception::class)
     fun setUp() {
+        intentConstruction = Mockito.mockConstruction(Intent::class.java)
         val mockMp: MParticle = MockMParticle()
         MParticle.setInstance(mockMp)
         manager = MockKitManagerImpl(MockContext(), null, MockCoreCallbacks())
@@ -35,6 +40,12 @@ class KitManagerTest {
         val mockKitFactory =
             MockKitIntegrationFactory(MParticleOptions.builder(MockContext()).build())
         manager.setKitFactory(mockKitFactory)
+    }
+
+    @After
+    fun tearDown() {
+        intentConstruction?.close()
+        intentConstruction = null
     }
 
     @Test

@@ -1264,11 +1264,18 @@ public class MParticle {
      * <p>
      * You can also register a {@link android.content.BroadcastReceiver} with an {@link android.content.IntentFilter}, using an action of
      * {@link MParticle.ServiceProviders#BROADCAST_ACTIVE} or {@link MParticle.ServiceProviders#BROADCAST_DISABLED}
-     * concatenated with the service provider ID:
+     * concatenated with the service provider ID. These broadcasts are scoped to the host application's package
+     * ({@link android.content.Context#getPackageName()}); on Android 13 (API 33) and above, register the receiver with
+     * {@link android.content.Context#RECEIVER_NOT_EXPORTED}:
      *
      * <pre>
      * {@code
-     * Context.registerReceiver(yourReceiver, new IntentFilter(MParticle.ServiceProviders.BROADCAST_ACTIVE + MParticle.ServiceProviders.APPBOY));}
+     * IntentFilter filter = new IntentFilter(MParticle.ServiceProviders.BROADCAST_ACTIVE + MParticle.ServiceProviders.APPBOY);
+     * if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+     *     context.registerReceiver(yourReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+     * } else {
+     *     context.registerReceiver(yourReceiver, filter);
+     * }}
      * </pre>
      *
      * @param serviceProviderId

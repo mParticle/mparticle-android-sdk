@@ -1,5 +1,6 @@
 package com.mparticle.kits
 
+import android.content.Intent
 import android.os.Looper
 import android.os.SystemClock
 import com.mparticle.BaseEvent
@@ -15,6 +16,7 @@ import com.mparticle.consent.GDPRConsent
 import com.mparticle.identity.IdentityApi
 import com.mparticle.identity.MParticleUser
 import com.mparticle.internal.CoreCallbacks
+import com.mparticle.internal.ReportingManager
 import com.mparticle.internal.SideloadedKit
 import com.mparticle.kits.KitIntegration.ModifyIdentityListener
 import com.mparticle.kits.KitIntegration.UserAttributeListener
@@ -36,6 +38,7 @@ import org.junit.Before
 import org.junit.Test
 import org.mockito.ArgumentMatchers.any
 import org.mockito.ArgumentMatchers.eq
+import org.mockito.MockedConstruction
 import org.mockito.MockedStatic
 import org.mockito.Mockito
 import org.mockito.Mockito.mock
@@ -50,6 +53,7 @@ import java.util.concurrent.ConcurrentHashMap
 class KitManagerImplTest {
     private lateinit var looperStatic: MockedStatic<Looper>
     private lateinit var systemClockStatic: MockedStatic<SystemClock>
+    private var intentConstruction: MockedConstruction<Intent>? = null
     var mparticle: MParticle? = null
     var mockIdentity: IdentityApi? = null
 
@@ -57,6 +61,17 @@ class KitManagerImplTest {
     fun before() {
         looperStatic = Mockito.mockStatic(Looper::class.java)
         systemClockStatic = Mockito.mockStatic(SystemClock::class.java)
+        intentConstruction =
+            Mockito.mockConstruction(Intent::class.java) { mockIntent, ctx ->
+                val action = ctx.arguments().firstOrNull() as? String
+                var pkg: String? = null
+                `when`(mockIntent.action).thenReturn(action)
+                `when`(mockIntent.setPackage(Mockito.nullable(String::class.java))).thenAnswer { inv ->
+                    pkg = inv.getArgument(0)
+                    mockIntent
+                }
+                `when`(mockIntent.`package`).thenAnswer { pkg }
+            }
         mockIdentity = mock(IdentityApi::class.java)
         val instance = MockMParticle()
         instance.setIdentityApi(mockIdentity)
@@ -65,8 +80,20 @@ class KitManagerImplTest {
 
     @After
     fun tearDown() {
-        systemClockStatic.close()
-        looperStatic.close()
+        try {
+            intentConstruction?.close()
+        } finally {
+            intentConstruction = null
+            try {
+                if (::systemClockStatic.isInitialized) {
+                    systemClockStatic.close()
+                }
+            } finally {
+                if (::looperStatic.isInitialized) {
+                    looperStatic.close()
+                }
+            }
+        }
     }
 
     @Test
@@ -740,6 +767,53 @@ class KitManagerImplTest {
         Assert.assertEquals(3, manager.providers.size)
         assertTrue(manager.providers.containsKey(idOne))
         assertTrue(manager.providers.containsKey(idOne))
+    }
+
+    @Test
+    fun testKitBroadcastsAreScopedToApplicationPackage() {
+        val sentActionsAndPackages = mutableListOf<Pair<String?, String?>>()
+        val trackingContext =
+            object : MockContext() {
+                override fun sendBroadcast(intent: Intent?) {
+                    sentActionsAndPackages.add(Pair(intent?.action, intent?.`package`))
+                }
+            }
+        val kitId = 80
+        val configJSONObj = JSONObject().apply { put("id", kitId) }
+        val mockedKitConfig = KitConfiguration.createKitConfiguration(configJSONObj)
+        val mockKit = mock(KitIntegration::class.java)
+        `when`(mockKit.configuration).thenReturn(mockedKitConfig)
+        `when`(mockKit.isDisabled).thenReturn(false)
+
+        val coreCallbacks = mock(CoreCallbacks::class.java)
+        `when`(coreCallbacks.getKitListener()).thenReturn(CoreCallbacks.KitListener.EMPTY)
+        val manager: KitManagerImpl =
+            MockKitManagerImpl(
+                trackingContext,
+                mock(ReportingManager::class.java),
+                coreCallbacks,
+            )
+        val factory = mock(KitIntegrationFactory::class.java)
+        manager.setKitFactory(factory)
+        `when`(factory.isSupported(Mockito.anyInt())).thenReturn(true)
+        `when`(factory.getSupportedKits()).thenReturn(setOf(kitId))
+        `when`(
+            factory.createInstance(
+                any(KitManagerImpl::class.java),
+                any(KitConfiguration::class.java),
+            ),
+        ).thenReturn(mockKit)
+
+        manager.configureKits(mutableListOf(mockedKitConfig))
+        manager.configureKits(mutableListOf())
+
+        Assert.assertEquals(
+            listOf(
+                Pair("${MParticle.ServiceProviders.BROADCAST_ACTIVE}$kitId", trackingContext.packageName),
+                Pair("${MParticle.ServiceProviders.BROADCAST_DISABLED}$kitId", trackingContext.packageName),
+            ),
+            sentActionsAndPackages,
+        )
     }
 
     @Test

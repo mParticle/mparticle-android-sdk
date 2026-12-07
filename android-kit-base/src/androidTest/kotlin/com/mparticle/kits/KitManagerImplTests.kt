@@ -1,11 +1,18 @@
 package com.mparticle.kits
 
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import com.mparticle.MPEvent
 import com.mparticle.MParticle
 import com.mparticle.MParticleOptions
+import com.mparticle.internal.AccessUtils
 import com.mparticle.internal.ConfigManager
 import com.mparticle.internal.KitManager
 import com.mparticle.kits.testkits.IdentityListenerTestKit
@@ -21,6 +28,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
@@ -45,6 +53,54 @@ class KitManagerImplTests : BaseKitOptionsTest() {
         assertTrue(getKit(1001) is ModifyIdentityListenerTestKit)
         assertTrue(getKit(1002) is IdentityListenerTestKit)
         assertTrue(getKit(1003) is UserAttributeListenerTestKit)
+    }
+
+    @Test
+    fun testKitLifecycleBroadcastsDeliveredToInAppReceiver() {
+        val kitId = 1001
+        val activeAction = "${MParticle.ServiceProviders.BROADCAST_ACTIVE}$kitId"
+        val disabledAction = "${MParticle.ServiceProviders.BROADCAST_DISABLED}$kitId"
+        val received = LinkedBlockingQueue<Intent>()
+        val receiver =
+            object : BroadcastReceiver() {
+                override fun onReceive(
+                    context: Context,
+                    intent: Intent,
+                ) {
+                    received.add(intent)
+                }
+            }
+        val filter = IntentFilter(activeAction).apply { addAction(disabledAction) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            mContext.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            mContext.registerReceiver(receiver, filter)
+        }
+        try {
+            KitOptions()
+                .addKit(kitId, ModifyIdentityListenerTestKit::class.java)
+                .let {
+                    MParticleOptions
+                        .builder(mContext)
+                        .configuration(it)
+                }.let {
+                    startMParticle(it)
+                }
+
+            val activation = received.poll(MPLatch.TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            assertEquals(activeAction, activation?.action)
+            assertEquals(mContext.packageName, activation?.`package`)
+
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                AccessUtils.getKitManager().configureKits(emptyList())
+            }
+
+            val deactivation = received.poll(MPLatch.TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            assertEquals(disabledAction, deactivation?.action)
+            assertEquals(mContext.packageName, deactivation?.`package`)
+        } finally {
+            mContext.unregisterReceiver(receiver)
+        }
     }
 
     @Test
