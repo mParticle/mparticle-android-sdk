@@ -8,6 +8,29 @@
 
 - Stop reading launch-intent app link data past ten nested levels, so a deeply nested bundle no longer crashes the app on resume
 
+## [6.1.15] - 2026-12-10
+
+### Core
+
+#### Fixed
+
+- Fail closed when certificate pinning can't be set up
+
+### Kits
+
+#### Apptentive
+
+##### Fixed
+
+- Scope kit activation broadcasts to the app package
+
+#### Rokt
+
+##### Fixed
+
+- Stop carrying payment and order attributes into later placement calls
+- Pin Rokt Android SDK 6.4.3
+
 ## [6.1.14] - 2026-12-07
 
 ### Core
