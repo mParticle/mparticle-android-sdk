@@ -45,11 +45,11 @@ internal open class MParticleUserDelegate internal constructor(
             if (id == null) {
                 Logger.debug("Removing User Identity type: ${identityType.name}")
             } else {
-                Logger.debug("Setting User Identity: $id")
+                Logger.debug("Setting User Identity type: ${identityType.name}")
             }
 
             if (!MPUtility.isEmpty(id) && id!!.length > Constants.LIMIT_ATTR_VALUE) {
-                Logger.warning("User Identity value length exceeds limit. Will not set id: $id")
+                Logger.warning("User Identity value length exceeds limit. Will not set identity for type: ${identityType.name}")
                 return false
             }
 
@@ -112,7 +112,7 @@ internal open class MParticleUserDelegate internal constructor(
                 }
                 return true
             } catch (e: JSONException) {
-                Logger.error("Error setting identity: $id")
+                Logger.error("Error setting identity for type: ${identityType.name}")
             }
         }
         return false
