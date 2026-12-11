@@ -14,7 +14,11 @@ class Braze {
     fun getCustomAttributeArray(): java.util.HashMap<String, MutableList<String>> = Companion.currentUser.getCustomAttribute()
 
     fun getCurrentUser(callback: IValueCallback<BrazeUser>) {
-        callback.onSuccess(currentUser)
+        if (failCurrentUserLookup) {
+            callback.onError()
+        } else {
+            callback.onSuccess(currentUser)
+        }
     }
 
     fun logCustomEvent(
@@ -60,6 +64,7 @@ class Braze {
         }
 
         val currentUser = BrazeUser()
+        var failCurrentUserLookup = false
 
         @JvmStatic
         fun configure(

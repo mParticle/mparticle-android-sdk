@@ -340,7 +340,7 @@ open class BrazeKit :
                     }
 
                     override fun onError() {
-                        Logger.warning("unable to set key: " + keyIn + " with value: " + attributeValue)
+                        Logger.warning("Braze: unable to set a user attribute (no current user)")
                     }
                 },
             )
@@ -376,7 +376,7 @@ open class BrazeKit :
         if (calendar != null) {
             user.setDateOfBirth(calendar[Calendar.YEAR], Month.JANUARY, 1)
         } else {
-            Logger.warning("unable to set DateOfBirth for " + UserAttributes.AGE + " = " + attributeValue)
+            Logger.warning("Braze: unable to set date of birth from age (invalid value)")
         }
     }
 
@@ -388,7 +388,7 @@ open class BrazeKit :
             OPTED_IN -> user.setEmailNotificationSubscriptionType(NotificationSubscriptionType.OPTED_IN)
             UNSUBSCRIBED -> user.setEmailNotificationSubscriptionType(NotificationSubscriptionType.UNSUBSCRIBED)
             SUBSCRIBED -> user.setEmailNotificationSubscriptionType(NotificationSubscriptionType.SUBSCRIBED)
-            else -> Logger.warning("unable to set email_subscribe with invalid value: $attributeValue")
+            else -> Logger.warning("Braze: unable to set email_subscribe (invalid value)")
         }
     }
 
@@ -400,7 +400,7 @@ open class BrazeKit :
             OPTED_IN -> user.setPushNotificationSubscriptionType(NotificationSubscriptionType.OPTED_IN)
             UNSUBSCRIBED -> user.setPushNotificationSubscriptionType(NotificationSubscriptionType.UNSUBSCRIBED)
             SUBSCRIBED -> user.setPushNotificationSubscriptionType(NotificationSubscriptionType.SUBSCRIBED)
-            else -> Logger.warning("unable to set push_subscribe with invalid value: $attributeValue")
+            else -> Logger.warning("Braze: unable to set push_subscribe (invalid value)")
         }
     }
 
@@ -425,9 +425,7 @@ open class BrazeKit :
             "true" -> groupId?.let { user.addToSubscriptionGroup(it) }
             "false" -> groupId?.let { user.removeFromSubscriptionGroup(it) }
             else ->
-                Logger.warning(
-                    "Unable to set Subscription Group ID for user attribute: $key due to invalid value data type. Expected Boolean.",
-                )
+                Logger.warning("Braze: unable to set subscription group (expected a boolean)")
         }
     }
 
@@ -453,10 +451,8 @@ open class BrazeKit :
         val date =
             runCatching {
                 LocalDate.parse(value, DateTimeFormatter.ISO_LOCAL_DATE)
-            }.getOrElse { exception ->
-                Logger.warning(
-                    """Unable to set DateOfBirth for "dob"="$value". Exception: ${exception.message}""",
-                )
+            }.getOrElse {
+                Logger.warning("Braze: unable to set date of birth from dob")
                 return
             }
 
@@ -504,7 +500,7 @@ open class BrazeKit :
                     }
 
                     override fun onError() {
-                        Logger.warning("unable to remove User Attribute with key: " + key)
+                        Logger.warning("Braze: unable to remove a user attribute (no current user)")
                     }
                 },
             )
@@ -544,9 +540,7 @@ open class BrazeKit :
                     }
 
                     override fun onError() {
-                        Logger.warning(
-                            "unable to set key: " + attributeKey + " with User Attribute List: " + attributeValueList,
-                        )
+                        Logger.warning("Braze: unable to set a user attribute list (no current user)")
                     }
                 },
             )
@@ -574,7 +568,7 @@ open class BrazeKit :
                             }
 
                             override fun onError() {
-                                Logger.warning("unable to set key: " + key + " with User Attribute List: " + value)
+                                Logger.warning("Braze: unable to sync a user attribute list (no current user)")
                             }
                         },
                     )
@@ -1461,7 +1455,7 @@ open class BrazeKit :
                     }
 
                     override fun onError() {
-                        Logger.warning("unable to change user to customer ID: " + customerId)
+                        Logger.warning("Braze: unable to change user (no current user)")
                     }
                 },
             )
@@ -1483,7 +1477,7 @@ open class BrazeKit :
                         }
 
                         override fun onError() {
-                            Logger.warning("unable to set email with value: " + email)
+                            Logger.warning("Braze: unable to set email (no current user)")
                         }
                     },
                 )
