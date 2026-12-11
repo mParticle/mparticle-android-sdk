@@ -1125,6 +1125,39 @@ class KitManagerImplTest {
         assertEquals(setOf(2), manager.providers.keys)
     }
 
+    @Test
+    fun testLogoutSkipsLegacyBranchKitAndInvokesOtherLogoutListeners() {
+        val manager: KitManagerImpl = MockKitManagerImpl()
+        val branchKit =
+            mock(
+                KitIntegration::class.java,
+                withSettings().extraInterfaces(KitIntegration.LogoutListener::class.java),
+            )
+        val branchConfig = mock(KitConfiguration::class.java)
+        `when`(branchConfig.kitId).thenReturn(MParticle.ServiceProviders.BRANCH_METRICS)
+        `when`(branchKit.configuration).thenReturn(branchConfig)
+        `when`(branchKit.isDisabled).thenReturn(false)
+
+        val otherKit =
+            mock(
+                KitIntegration::class.java,
+                withSettings().extraInterfaces(KitIntegration.LogoutListener::class.java),
+            )
+        val otherConfig = mock(KitConfiguration::class.java)
+        `when`(otherConfig.kitId).thenReturn(MParticle.ServiceProviders.SINGULAR)
+        `when`(otherKit.configuration).thenReturn(otherConfig)
+        `when`(otherKit.isDisabled).thenReturn(false)
+        `when`((otherKit as KitIntegration.LogoutListener).logout()).thenReturn(emptyList())
+
+        manager.providers[MParticle.ServiceProviders.BRANCH_METRICS] = branchKit
+        manager.providers[MParticle.ServiceProviders.SINGULAR] = otherKit
+
+        manager.logout()
+
+        verify(branchKit as KitIntegration.LogoutListener, never()).logout()
+        verify(otherKit as KitIntegration.LogoutListener).logout()
+    }
+
     internal inner class KitManagerEventCounter : MockKitManagerImpl() {
         var logBaseEventCalled = 0
         var logCommerceEventCalled = 0

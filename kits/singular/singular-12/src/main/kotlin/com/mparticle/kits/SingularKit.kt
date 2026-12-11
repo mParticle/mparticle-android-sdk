@@ -12,14 +12,16 @@ import com.mparticle.MParticle.IdentityType
 import com.mparticle.commerce.CommerceEvent
 import com.mparticle.commerce.Product
 import com.mparticle.consent.ConsentState
+import com.mparticle.identity.MParticleUser
 import com.mparticle.internal.Logger
 import com.mparticle.internal.MPUtility
 import com.mparticle.kits.KitIntegration.ActivityListener
 import com.mparticle.kits.KitIntegration.ApplicationStateListener
-import com.mparticle.kits.KitIntegration.ModifyIdentityListener
 import com.mparticle.kits.KitIntegration.CommerceListener
 import com.mparticle.kits.KitIntegration.EventListener
+import com.mparticle.kits.KitIntegration.IdentityListener
 import com.mparticle.kits.KitIntegration.LogoutListener
+import com.mparticle.kits.KitIntegration.ModifyIdentityListener
 import com.mparticle.kits.KitIntegration.PushListener
 import com.mparticle.kits.KitIntegration.UserAttributeListener
 import com.singular.sdk.SDIDAccessorHandler
@@ -40,6 +42,7 @@ open class SingularKit :
     ApplicationStateListener,
     UserAttributeListener,
     ModifyIdentityListener,
+    IdentityListener,
     LogoutListener {
     interface DeviceAttributionCallback : SingularDeviceAttributionHandler
 
@@ -48,6 +51,11 @@ open class SingularKit :
     private val logger = SingularLog.getLogger(Singular::class.java.simpleName)
     private var isInitialized = false
     private var deviceToken: String? = null
+    private val identityLock = Any()
+    private var awaitingPostLogoutIdentity = false
+    private var logoutMpid: Long? = null
+    private var boundPostLogoutMpid: Long? = null
+    private var boundPostLogoutFallback = false
 
     //endregion
     //region Kit Integration Implementation
@@ -176,24 +184,27 @@ open class SingularKit :
     //region Event Listener Implementation
     override fun logEvent(mpEvent: MPEvent): List<ReportingMessage>? {
         val messages: MutableList<ReportingMessage> = ArrayList()
-        executeIfSingularInitialized({
-            val eventName = mpEvent.eventName
-            val eventInfo = mpEvent.customAttributes
+        synchronized(identityLock) {
+            ensurePostLogoutIdentityBound()
+            executeIfSingularInitialized({
+                val eventName = mpEvent.eventName
+                val eventInfo = mpEvent.customAttributes
 
-            // Logging the event with the Singular API
-            val eventStatus: Boolean =
-                if (!eventInfo.isNullOrEmpty()) {
-                    Singular.eventJSON(eventName, JSONObject(eventInfo))
-                } else {
-                    Singular.event(eventName)
+                // Logging the event with the Singular API
+                val eventStatus: Boolean =
+                    if (!eventInfo.isNullOrEmpty()) {
+                        Singular.eventJSON(eventName, JSONObject(eventInfo))
+                    } else {
+                        Singular.event(eventName)
+                    }
+
+                // If the Singular event logging was successful, return the message to the mParticle Kit
+                // So it won't retry the event
+                if (eventStatus) {
+                    messages.add(ReportingMessage.fromEvent(this, mpEvent))
                 }
-
-            // If the Singular event logging was successful, return the message to the mParticle Kit
-            // So it won't retry the event
-            if (eventStatus) {
-                messages.add(ReportingMessage.fromEvent(this, mpEvent))
-            }
-        }, forceInitSingular = true, "logEvent")
+            }, forceInitSingular = true, "logEvent")
+        }
         return messages
     }
 
@@ -279,13 +290,16 @@ open class SingularKit :
     //region Commerce Listener Implementation
     override fun logEvent(commerceEvent: CommerceEvent): List<ReportingMessage> {
         var list = emptyList<ReportingMessage>()
-        executeIfSingularInitialized(operation = {
-            if (commerceEvent.productAction == Product.PURCHASE) {
-                list = handlePurchaseEvents(commerceEvent)
-            } else {
-                list = handleNonPurchaseEvents(commerceEvent)
-            }
-        }, forceInitSingular = true, "logEvent")
+        synchronized(identityLock) {
+            ensurePostLogoutIdentityBound()
+            executeIfSingularInitialized(operation = {
+                if (commerceEvent.productAction == Product.PURCHASE) {
+                    list = handlePurchaseEvents(commerceEvent)
+                } else {
+                    list = handleNonPurchaseEvents(commerceEvent)
+                }
+            }, forceInitSingular = true, "logEvent")
+        }
         return list
     }
 
@@ -367,13 +381,16 @@ open class SingularKit :
             }
         }
         if (map.isNotEmpty()) {
-            executeIfSingularInitialized(
-                {
-                    Singular.eventJSON("UserAttribute", (map as Map<*, *>?)?.let { JSONObject(it) })
-                },
-                forceInitSingular = false,
-                "setUserAttribute",
-            )
+            synchronized(identityLock) {
+                ensurePostLogoutIdentityBound()
+                executeIfSingularInitialized(
+                    {
+                        Singular.eventJSON("UserAttribute", (map as Map<*, *>?)?.let { JSONObject(it) })
+                    },
+                    forceInitSingular = false,
+                    "setUserAttribute",
+                )
+            }
         }
     }
 
@@ -410,29 +427,158 @@ open class SingularKit :
         s: String,
     ) {
         if (identityType == IdentityType.CustomerId) {
-            executeIfSingularInitialized({
-                Singular.setCustomUserId(s)
-            }, forceInitSingular = false, "setUserIdentity")
+            synchronized(identityLock) {
+                executeIfSingularInitialized({
+                    val trackingPostLogout = awaitingPostLogoutIdentity || boundPostLogoutMpid != null
+                    awaitingPostLogoutIdentity = false
+                    logoutMpid = null
+                    boundPostLogoutFallback = false
+                    if (trackingPostLogout) {
+                        boundPostLogoutMpid = currentUser?.id?.takeIf { it != 0L }
+                    }
+                    Singular.setCustomUserId(s)
+                }, forceInitSingular = false, "setUserIdentity")
+            }
         }
     }
 
     override fun removeUserIdentity(identityType: IdentityType) {
         if (identityType == IdentityType.CustomerId) {
-            executeIfSingularInitialized({
-                Singular.unsetCustomUserId()
-                isInitialized = false
-            }, forceInitSingular = false, "removeUserIdentity")
+            synchronized(identityLock) {
+                if (awaitingPostLogoutIdentity || boundPostLogoutFallback) {
+                    return
+                }
+                executeIfSingularInitialized({
+                    logoutMpid = null
+                    boundPostLogoutMpid = null
+                    boundPostLogoutFallback = false
+                    Singular.unsetCustomUserId()
+                    isInitialized = false
+                }, forceInitSingular = false, "removeUserIdentity")
+            }
         }
     }
 
     override fun logout(): List<ReportingMessage> {
         val messageList: MutableList<ReportingMessage> = ArrayList()
-        executeIfSingularInitialized({
-            Singular.unsetCustomUserId()
-            isInitialized = false
-            messageList.add(ReportingMessage.logoutMessage(this))
-        }, forceInitSingular = false, "logout")
+        synchronized(identityLock) {
+            executeIfSingularInitialized({
+                awaitingPostLogoutIdentity = true
+                logoutMpid = currentUser?.id?.takeIf { it != 0L }
+                boundPostLogoutMpid = null
+                boundPostLogoutFallback = false
+                Singular.unsetCustomUserId()
+                messageList.add(ReportingMessage.logoutMessage(this))
+            }, forceInitSingular = false, "logout")
+        }
         return messageList
+    }
+
+    override fun onIdentifyCompleted(
+        mParticleUser: MParticleUser,
+        identityApiRequest: FilteredIdentityApiRequest,
+    ) {
+        updatePostLogoutIdentity(mParticleUser, "onIdentifyCompleted")
+    }
+
+    override fun onLoginCompleted(
+        mParticleUser: MParticleUser,
+        identityApiRequest: FilteredIdentityApiRequest,
+    ) {
+        updatePostLogoutIdentity(mParticleUser, "onLoginCompleted")
+    }
+
+    private fun bindPostLogoutUserIdentity(
+        user: MParticleUser,
+        allowCustomerId: Boolean,
+    ) {
+        val mpid = user.id.takeIf { it != 0L } ?: return
+        val customerId =
+            if (allowCustomerId) {
+                user.userIdentities
+                    ?.get(IdentityType.CustomerId)
+                    ?.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+        boundPostLogoutMpid = mpid
+        boundPostLogoutFallback = customerId == null
+        Singular.setCustomUserId(customerId ?: mpid.toString())
+    }
+
+    private fun ensurePostLogoutIdentityBound() {
+        synchronized(identityLock) {
+            if (!isInitialized || (!awaitingPostLogoutIdentity && boundPostLogoutMpid == null)) {
+                return
+            }
+            val activeUser = currentUser ?: return
+            val currentMpid = activeUser.id.takeIf { it != 0L } ?: return
+            if (awaitingPostLogoutIdentity) {
+                val switchedAfterLogout =
+                    (logoutMpid != null && currentMpid != logoutMpid) || activeUser.isLoggedIn
+                awaitingPostLogoutIdentity = false
+                logoutMpid = null
+                bindPostLogoutUserIdentity(activeUser, allowCustomerId = switchedAfterLogout)
+            } else if (boundPostLogoutMpid != currentMpid || (boundPostLogoutFallback && activeUser.isLoggedIn)) {
+                bindPostLogoutUserIdentity(activeUser, allowCustomerId = true)
+            }
+        }
+    }
+
+    private fun updatePostLogoutIdentity(
+        mParticleUser: MParticleUser,
+        operation: String,
+    ) {
+        synchronized(identityLock) {
+            executeIfSingularInitialized({
+                val activeUser = currentUser
+                if (activeUser != null && activeUser.id != mParticleUser.id) {
+                    return@executeIfSingularInitialized
+                }
+                val mpid = mParticleUser.id.takeIf { it != 0L } ?: return@executeIfSingularInitialized
+                if (awaitingPostLogoutIdentity) {
+                    if ((logoutMpid != null && mpid != logoutMpid) || mParticleUser.isLoggedIn) {
+                        awaitingPostLogoutIdentity = false
+                        logoutMpid = null
+                        bindPostLogoutUserIdentity(mParticleUser, allowCustomerId = true)
+                    }
+                } else if (
+                    boundPostLogoutMpid != null &&
+                    (boundPostLogoutMpid != mpid || (boundPostLogoutFallback && mParticleUser.isLoggedIn))
+                ) {
+                    bindPostLogoutUserIdentity(mParticleUser, allowCustomerId = true)
+                }
+            }, forceInitSingular = false, operation)
+        }
+    }
+
+    override fun onLogoutCompleted(
+        mParticleUser: MParticleUser,
+        identityApiRequest: FilteredIdentityApiRequest,
+    ) {
+        synchronized(identityLock) {
+            executeIfSingularInitialized({
+                if (awaitingPostLogoutIdentity) {
+                    val activeUser = currentUser
+                    if (activeUser == null || activeUser.id == mParticleUser.id) {
+                        val switchedAfterLogout =
+                            (logoutMpid != null && mParticleUser.id != logoutMpid) || mParticleUser.isLoggedIn
+                        awaitingPostLogoutIdentity = false
+                        logoutMpid = null
+                        bindPostLogoutUserIdentity(mParticleUser, allowCustomerId = switchedAfterLogout)
+                    }
+                }
+            }, forceInitSingular = false, "onLogoutCompleted")
+        }
+    }
+
+    override fun onModifyCompleted(
+        mParticleUser: MParticleUser,
+        identityApiRequest: FilteredIdentityApiRequest,
+    ) {
+    }
+
+    override fun onUserIdentified(mParticleUser: MParticleUser) {
     }
 
     override fun onApplicationForeground() {

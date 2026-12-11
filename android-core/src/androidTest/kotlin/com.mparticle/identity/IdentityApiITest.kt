@@ -7,6 +7,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.mparticle.MParticle
 import com.mparticle.MParticle.IdentityType
 import com.mparticle.internal.ConfigManager
+import com.mparticle.internal.KitFrameworkWrapperITest
 import com.mparticle.internal.Logger
 import com.mparticle.networking.Matcher
 import com.mparticle.testutils.AndroidUtils
@@ -20,6 +21,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(AndroidJUnit4::class)
 class IdentityApiITest : BaseCleanStartedEachTest() {
@@ -704,5 +706,62 @@ class IdentityApiITest : BaseCleanStartedEachTest() {
             latch.countDown()
         }
         latch.await()
+    }
+
+    @Test
+    @Throws(InterruptedException::class)
+    fun testFailedLogoutPreservesUserAndDoesNotNotifyKits() {
+        val identity = MParticle.getInstance()!!.Identity()
+        val logoutCalls = AtomicInteger(0)
+        val onLogoutCompletedCalls = AtomicInteger(0)
+        val originalKitManager = identity.mKitManager
+        val originalApiClient = identity.apiClient
+        val latch: CountDownLatch = MPLatch(1)
+        val failureCalled = AndroidUtils.Mutable(false)
+
+        try {
+            identity.mKitManager =
+                object : KitFrameworkWrapperITest.StubKitManager(mContext) {
+                    override fun logout() {
+                        logoutCalls.incrementAndGet()
+                    }
+
+                    override fun onLogoutCompleted(
+                        user: MParticleUser,
+                        request: IdentityApiRequest,
+                    ) {
+                        onLogoutCompletedCalls.incrementAndGet()
+                    }
+                }
+            identity.setApiClient(
+                object : MParticleIdentityClientImpl(
+                    mContext,
+                    mConfigManager,
+                    MParticle.OperatingSystem.ANDROID,
+                ) {
+                    override fun logout(request: IdentityApiRequest?): IdentityHttpResponse = IdentityHttpResponse(500, "failed")
+                },
+            )
+            identity
+                .logout(IdentityApiRequest.withEmptyUser().build())
+                .addFailureListener {
+                    failureCalled.value = true
+                    latch.countDown()
+                }
+            latch.await()
+            com.mparticle.internal.AccessUtils
+                .awaitUploadHandler()
+            val mainDrainLatch: CountDownLatch = MPLatch(1)
+            Handler(Looper.getMainLooper()).post { mainDrainLatch.countDown() }
+            mainDrainLatch.await()
+        } finally {
+            identity.mKitManager = originalKitManager
+            identity.setApiClient(originalApiClient)
+        }
+
+        Assert.assertTrue(failureCalled.value)
+        Assert.assertEquals(0, logoutCalls.get())
+        Assert.assertEquals(0, onLogoutCompletedCalls.get())
+        Assert.assertEquals(mStartingMpid, identity.currentUser?.id)
     }
 }

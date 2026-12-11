@@ -382,6 +382,10 @@ public class KitFrameworkWrapper implements KitManager {
     @Override
     public void logout() {
         if (mKitManager != null) {
+            if (mKitManager.isKitActive(MParticle.ServiceProviders.BRANCH_METRICS)
+                && !mKitManager.skipsLegacyBranchLogout()) {
+                return;
+            }
             mKitManager.logout();
         }
     }

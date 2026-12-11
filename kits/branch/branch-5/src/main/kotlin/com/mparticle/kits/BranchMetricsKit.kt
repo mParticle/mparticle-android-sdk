@@ -243,12 +243,14 @@ class BranchMetricsKit :
 
     override fun removeUserIdentity(identityType: IdentityType) {}
 
-    override fun logout(): List<ReportingMessage> {
-        branch?.logout()
-        val messageList: MutableList<ReportingMessage> = LinkedList()
-        messageList.add(ReportingMessage.logoutMessage(this))
-        return messageList
-    }
+    /**
+     * Branch Android SDK 5.20.x+ executes logout asynchronously and clears its request queue on
+     * completion, which can drop the replacement setIdentity() sent by onLogoutCompleted() and
+     * subsequent events, and 5.20.0-5.20.1 / queue-clear paths can omit LogoutStatusListener
+     * callbacks. Preserve existing 5.x behavior here until a compatible Branch SDK contract is
+     * adopted.
+     */
+    override fun logout(): List<ReportingMessage> = emptyList()
 
     override fun onIdentifyCompleted(
         mParticleUser: MParticleUser,

@@ -750,4 +750,46 @@ class KitFrameworkWrapperTest {
 
         verify(mockKitManager).setWrapperSdkVersion(expectedSdkVersion)
     }
+
+    @Test
+    fun testLogoutAndResetForwardToKitManagerWhenLoaded() {
+        val wrapper = newWrapper()
+        wrapper.logout()
+        wrapper.reset()
+
+        val mockKitManager = mock(KitManager::class.java)
+        wrapper.setKitManager(mockKitManager)
+
+        wrapper.logout()
+        wrapper.reset()
+
+        verify(mockKitManager, times(1)).logout()
+        verify(mockKitManager, times(1)).reset()
+    }
+
+    @Test
+    fun testLogoutSkipsUnguardedKitManagerWhenBranchIsActive() {
+        val wrapper = newWrapper()
+        val mockKitManager = mock(KitManager::class.java)
+        `when`(mockKitManager.isKitActive(MParticle.ServiceProviders.BRANCH_METRICS)).thenReturn(true)
+        `when`(mockKitManager.skipsLegacyBranchLogout()).thenReturn(false)
+        wrapper.setKitManager(mockKitManager)
+
+        wrapper.logout()
+
+        verify(mockKitManager, times(0)).logout()
+    }
+
+    @Test
+    fun testLogoutForwardsToGuardedKitManagerWhenBranchIsActive() {
+        val wrapper = newWrapper()
+        val mockKitManager = mock(KitManager::class.java)
+        `when`(mockKitManager.isKitActive(MParticle.ServiceProviders.BRANCH_METRICS)).thenReturn(true)
+        `when`(mockKitManager.skipsLegacyBranchLogout()).thenReturn(true)
+        wrapper.setKitManager(mockKitManager)
+
+        wrapper.logout()
+
+        verify(mockKitManager, times(1)).logout()
+    }
 }

@@ -12,6 +12,7 @@ import com.mparticle.testutils.MPLatch
 import org.junit.Assert
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 
 @RunWith(AndroidJUnit4::class)
@@ -82,8 +83,19 @@ class KitFrameworkWrapperITest : BaseCleanStartedEachTest() {
         val mpid = ran.nextLong()
         val latch: CountDownLatch = MPLatch(1)
         val called = MutableBoolean(false)
+        val callOrder = CopyOnWriteArrayList<String>()
         setKitManager(
             object : StubKitManager(mContext) {
+                override fun logout() {
+                    val currentUser = MParticle.getInstance()?.Identity()?.currentUser
+                    Assert.assertEquals(mpid, currentUser?.id)
+                    Assert.assertEquals(
+                        "replacement-customer",
+                        currentUser?.userIdentities?.get(MParticle.IdentityType.CustomerId),
+                    )
+                    callOrder.add("logout")
+                }
+
                 override fun onLogoutCompleted(
                     user: MParticleUser,
                     request: IdentityApiRequest,
@@ -91,16 +103,28 @@ class KitFrameworkWrapperITest : BaseCleanStartedEachTest() {
                     if (user.id == mStartingMpid) {
                         return
                     }
+                    callOrder.add("onLogoutCompleted")
                     Assert.assertEquals(mpid, user.id)
+                    Assert.assertEquals(
+                        "replacement-customer",
+                        user.userIdentities[MParticle.IdentityType.CustomerId],
+                    )
                     called.value = true
                     latch.countDown()
                 }
             },
         )
         mServer.setupHappyLogout(mpid)
-        MParticle.getInstance()?.Identity()?.logout(IdentityApiRequest.withEmptyUser().build())
+        MParticle
+            .getInstance()
+            ?.Identity()
+            ?.logout(IdentityApiRequest.withEmptyUser().customerId("replacement-customer").build())
         latch.await()
         Assert.assertTrue(called.value)
+        Assert.assertEquals(
+            listOf("logout", "onLogoutCompleted"),
+            callOrder,
+        )
     }
 
     @Test

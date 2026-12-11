@@ -174,8 +174,23 @@ public class IdentityApi {
             }
 
             @Override
+            @Nullable
+            public Runnable onBeforeUserIdentities() {
+                return new Runnable() {
+                    @Override
+                    public void run() {
+                        if (mKitManager != null) {
+                            mKitManager.logout();
+                        }
+                    }
+                };
+            }
+
+            @Override
             public void onPostExecute(IdentityApiResult result) {
-                mKitManager.onLogoutCompleted(result.getUser(), logoutRequest);
+                if (mKitManager != null) {
+                    mKitManager.onLogoutCompleted(result.getUser(), logoutRequest);
+                }
             }
         });
     }
@@ -210,6 +225,12 @@ public class IdentityApi {
             }
 
             @Override
+            @Nullable
+            public Runnable onBeforeUserIdentities() {
+                return null;
+            }
+
+            @Override
             public void onPostExecute(IdentityApiResult result) {
                 mKitManager.onLoginCompleted(result.getUser(), loginRequest);
             }
@@ -231,6 +252,12 @@ public class IdentityApi {
             @Override
             public IdentityHttpResponse request(IdentityApiRequest request) throws Exception {
                 return getApiClient().identify(request);
+            }
+
+            @Override
+            @Nullable
+            public Runnable onBeforeUserIdentities() {
+                return null;
             }
 
             @Override
@@ -381,7 +408,14 @@ public class IdentityApi {
                             long newMpid = result.getMpId();
                             boolean isLoggedIn = result.isLoggedIn();
                             ConfigManager.setIdentityRequestInProgress(false);
-                            mUserDelegate.setUser(mContext, startingMpid, newMpid, identityApiRequest.getUserIdentities(), isLoggedIn);
+                            mUserDelegate.setUser(
+                                mContext,
+                                startingMpid,
+                                newMpid,
+                                identityApiRequest.getUserIdentities(),
+                                isLoggedIn,
+                                networkRequest.onBeforeUserIdentities()
+                            );
                             final MParticleUser previousUser = startingMpid != newMpid ? getUser(startingMpid) : null;
                             task.setSuccessful(new IdentityApiResult(MParticleUserImpl.getInstance(mContext, newMpid, mUserDelegate), previousUser));
                             new Handler(Looper.getMainLooper()).post(new Runnable() {
@@ -420,6 +454,9 @@ public class IdentityApi {
 
     interface IdentityNetworkRequestRunnable {
         IdentityHttpResponse request(IdentityApiRequest request) throws Exception;
+
+        @Nullable
+        Runnable onBeforeUserIdentities();
 
         void onPostExecute(IdentityApiResult result);
     }

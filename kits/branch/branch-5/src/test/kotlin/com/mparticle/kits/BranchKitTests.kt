@@ -106,4 +106,9 @@ class BranchKitTests {
 
         Mockito.verifyZeroInteractions(branchEvent)
     }
+
+    @Test
+    fun testLogoutPreservesBranch5xBehaviorAsNoOp() {
+        Assert.assertTrue(BranchMetricsKit().logout().isEmpty())
+    }
 }

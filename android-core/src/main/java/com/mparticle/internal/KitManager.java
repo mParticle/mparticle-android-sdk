@@ -10,6 +10,7 @@ import android.os.Bundle;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.annotation.RestrictTo;
 
 import com.mparticle.AttributionResult;
 import com.mparticle.BaseEvent;
@@ -50,6 +51,11 @@ public interface KitManager {
     void setLocation(Location location);
 
     void logout();
+
+    @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+    default boolean skipsLegacyBranchLogout() {
+        return false;
+    }
 
     void setUserAttribute(String key, String value, long mpid);
 

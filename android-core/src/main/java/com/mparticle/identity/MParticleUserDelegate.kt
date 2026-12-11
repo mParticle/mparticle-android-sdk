@@ -38,7 +38,9 @@ internal open class MParticleUserDelegate internal constructor(
 
     open fun getUserIdentities(mpId: Long): Map<MParticle.IdentityType, String>? = mMessageManager!!.getUserIdentities(mpId)
 
-    open fun setUserIdentity(id: String?, identityType: MParticle.IdentityType?, mpId: Long): Boolean {
+    open fun setUserIdentity(id: String?, identityType: MParticle.IdentityType?, mpId: Long): Boolean = setUserIdentity(id, identityType, mpId, true)
+
+    private fun setUserIdentity(id: String?, identityType: MParticle.IdentityType?, mpId: Long, notifyKitManager: Boolean): Boolean {
         if (identityType != null) {
             if (id == null) {
                 Logger.debug("Removing User Identity type: ${identityType.name}")
@@ -105,10 +107,8 @@ internal open class MParticleUserDelegate internal constructor(
                     mMessageManager.logUserIdentityChangeMessage(newObject, oldIdentity, userIdentities, mpId)
                 }
 
-                if (id == null) {
-                    mKitManager!!.removeUserIdentity(identityType)
-                } else {
-                    mKitManager!!.setUserIdentity(id, identityType)
+                if (notifyKitManager) {
+                    notifyKitUserIdentity(id, identityType)
                 }
                 return true
             } catch (e: JSONException) {
@@ -116,6 +116,41 @@ internal open class MParticleUserDelegate internal constructor(
             }
         }
         return false
+    }
+
+    private fun notifyKitUserIdentity(id: String?, identityType: MParticle.IdentityType) {
+        if (id == null) {
+            mKitManager?.removeUserIdentity(identityType)
+        } else {
+            mKitManager?.setUserIdentity(id, identityType)
+        }
+    }
+
+    private fun persistUserIdentities(identities: Map<MParticle.IdentityType, String?>?, mpid: Long): List<Pair<MParticle.IdentityType, String?>> {
+        if (identities == null) {
+            return emptyList()
+        }
+        val persisted = ArrayList<Pair<MParticle.IdentityType, String?>>(identities.size)
+        if (identities.containsKey(MParticle.IdentityType.CustomerId)) {
+            val value = identities[MParticle.IdentityType.CustomerId]
+            if (setUserIdentity(value, MParticle.IdentityType.CustomerId, mpid, false)) {
+                persisted.add(MParticle.IdentityType.CustomerId to value)
+            }
+        }
+        if (identities.containsKey(MParticle.IdentityType.Email)) {
+            val value = identities[MParticle.IdentityType.Email]
+            if (setUserIdentity(value, MParticle.IdentityType.Email, mpid, false)) {
+                persisted.add(MParticle.IdentityType.Email to value)
+            }
+        }
+        for ((identityType, value) in identities) {
+            if (identityType != MParticle.IdentityType.CustomerId && identityType != MParticle.IdentityType.Email) {
+                if (setUserIdentity(value, identityType, mpid, false)) {
+                    persisted.add(identityType to value)
+                }
+            }
+        }
+        return persisted
     }
 
     open fun setUserAttribute(key: String?, value: Any?, userMpId: Long): Boolean = setUserAttribute(key, value, userMpId, false)
@@ -224,13 +259,35 @@ internal open class MParticleUserDelegate internal constructor(
         newMpid: Long,
         identities: Map<MParticle.IdentityType, String?>?,
         isLoggedIn: Boolean,
+    ): Boolean = setUser(context, previousMpid, newMpid, identities, isLoggedIn, null)
+
+    open fun setUser(
+        context: Context?,
+        previousMpid: Long,
+        newMpid: Long,
+        identities: Map<MParticle.IdentityType, String?>?,
+        isLoggedIn: Boolean,
+        beforeUserIdentities: Runnable?,
     ): Boolean {
-        setUserIdentities(this, identities, newMpid)
         // if the mpid remains equal to the temporary_mpid, as the case could be when a network request fails
         // or on startup, then there is no reason to do anything
         if (newMpid == Constants.TEMPORARY_MPID) {
+            setUserIdentities(this, identities, newMpid)
             return false
         }
+        if (beforeUserIdentities != null) {
+            val persistedIdentities = persistUserIdentities(identities, newMpid)
+            mConfigManager!!.mergeUserConfigs(Constants.TEMPORARY_MPID, newMpid)
+            mMessageManager!!.mParticleDBManager!!.updateMpId(Constants.TEMPORARY_MPID, newMpid)
+            mConfigManager.deleteUserStorage(Constants.TEMPORARY_MPID)
+            mConfigManager.setMpid(newMpid, isLoggedIn)
+            beforeUserIdentities.run()
+            for ((identityType, value) in persistedIdentities) {
+                notifyKitUserIdentity(value, identityType)
+            }
+            return true
+        }
+        setUserIdentities(this, identities, newMpid)
         mConfigManager!!.mergeUserConfigs(Constants.TEMPORARY_MPID, newMpid)
         mMessageManager!!.mParticleDBManager!!.updateMpId(Constants.TEMPORARY_MPID, newMpid)
         mConfigManager.deleteUserStorage(Constants.TEMPORARY_MPID)

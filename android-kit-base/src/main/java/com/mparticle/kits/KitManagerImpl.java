@@ -16,6 +16,7 @@ import android.os.Looper;
 import androidx.annotation.MainThread;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.annotation.RestrictTo;
 
 import com.mparticle.AttributionError;
 import com.mparticle.AttributionListener;
@@ -781,9 +782,19 @@ public class KitManagerImpl implements KitManager, AttributionListener, Identity
     }
 
     @Override
+    @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+    public boolean skipsLegacyBranchLogout() {
+        return true;
+    }
+
+    @Override
     public void logout() {
         for (KitIntegration kit : activeKits()) {
             try {
+                KitConfiguration configuration = kit.getConfiguration();
+                if (configuration != null && configuration.getKitId() == MParticle.ServiceProviders.BRANCH_METRICS) {
+                    continue;
+                }
                 if (kit instanceof LogoutListener listener) {
                     getReportingManager().logAll(listener.logout());
                 }
