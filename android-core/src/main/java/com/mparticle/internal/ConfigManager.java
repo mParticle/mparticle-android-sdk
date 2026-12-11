@@ -90,7 +90,7 @@ public class ConfigManager {
 
     private static JSONArray sPushKeys;
     private boolean directUrlRouting = false;
-    private UserStorage mUserStorage;
+    private volatile UserStorage mUserStorage;
     private String mLogUnhandledExceptions = VALUE_APP_DEFINED;
     private boolean audienceAPIFlag = false;
     private boolean mDeviceBasedConsentEnabled = false;
@@ -233,10 +233,12 @@ public class ConfigManager {
     }
 
     public UserStorage getUserStorage(long mpId) {
-        if (mUserStorage == null || mUserStorage.getMpid() != mpId) {
-            mUserStorage = UserStorage.create(mContext, mpId);
+        UserStorage userStorage = mUserStorage;
+        if (userStorage == null || userStorage.getMpid() != mpId) {
+            userStorage = UserStorage.create(mContext, mpId);
+            mUserStorage = userStorage;
         }
-        return mUserStorage;
+        return userStorage;
     }
 
     public static UserStorage getUserStorage(Context context) {
@@ -248,8 +250,9 @@ public class ConfigManager {
     }
 
     public void deleteUserStorage(Context context, long mpid) {
-        if (mUserStorage != null) {
-            mUserStorage.deleteUserConfig(context, mpid);
+        UserStorage userStorage = mUserStorage;
+        if (userStorage != null) {
+            userStorage.deleteUserConfig(context, mpid);
         }
     }
 
@@ -901,7 +904,7 @@ public class ConfigManager {
     public void setMpid(long newMpid, boolean isLoggedInUser) {
         long previousMpid = getMpid();
         boolean currentLoggedInUser = false;
-        UserStorage currentUserStorage = getUserStorage();
+        UserStorage currentUserStorage = getUserStorage(previousMpid);
         if (currentUserStorage != null) {
             currentUserStorage.setLastSeenTime(System.currentTimeMillis());
             currentLoggedInUser = currentUserStorage.isLoggedIn();
@@ -910,9 +913,10 @@ public class ConfigManager {
         userStorage.setLoggedInUser(isLoggedInUser);
 
         sPreferences.edit().putLong(Constants.PrefKeys.MPID, newMpid).apply();
-        if (mUserStorage == null || mUserStorage.getMpid() != newMpid) {
+        UserStorage cachedUserStorage = mUserStorage;
+        if (cachedUserStorage == null || cachedUserStorage.getMpid() != newMpid) {
             mUserStorage = userStorage;
-            mUserStorage.setFirstSeenTime(System.currentTimeMillis());
+            userStorage.setFirstSeenTime(System.currentTimeMillis());
         }
         if ((previousMpid != newMpid || currentLoggedInUser != isLoggedInUser)) {
             triggerMpidChangeListenerCallbacks(newMpid, previousMpid);

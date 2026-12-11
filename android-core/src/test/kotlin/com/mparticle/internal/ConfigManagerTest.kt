@@ -1,5 +1,7 @@
 package com.mparticle.internal
 
+import android.content.Context
+import android.content.SharedPreferences
 import com.mparticle.MParticle
 import com.mparticle.MParticleOptions
 import com.mparticle.MockMParticle
@@ -19,6 +21,11 @@ import org.junit.Before
 import org.junit.Test
 import org.mockito.Mockito
 import java.util.Random
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 class ConfigManagerTest {
@@ -893,6 +900,279 @@ class ConfigManagerTest {
         disabledManager.updateConfig(JSONObject(providerPersistenceConfig("other_sdk_prefs", ADOBE_AID_KEY, "aid")))
         Assert.assertNull(disabledManager.providerPersistence)
         Assert.assertFalse(prefs.contains("mp::aid"))
+    }
+
+    @Test
+    fun testGetUserStorageConcurrentMpidIsolation() {
+        val perFileContext = PerFileMockContext()
+        val concurrentManager =
+            ConfigManager(
+                perFileContext,
+                MParticle.Environment.Production,
+                "some api key",
+                "some api secret",
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+            )
+        val mpids = longArrayOf(1001L, 1002L, 1003L, 1004L)
+        val iterations = 250
+        val barrier = CyclicBarrier(mpids.size)
+        val failure = AtomicReference<Throwable?>(null)
+        val executor = Executors.newFixedThreadPool(mpids.size)
+        try {
+            val futures =
+                mpids.map { mpid ->
+                    executor.submit {
+                        val purpose = "purpose-$mpid"
+                        val consent =
+                            ConsentState
+                                .builder()
+                                .addGDPRConsentState(
+                                    purpose,
+                                    GDPRConsent.builder(true).build(),
+                                ).build()
+                        val identities =
+                            JSONArray().put(
+                                JSONObject()
+                                    .put(Constants.MessageKey.IDENTITY_NAME, MParticle.IdentityType.CustomerId.value)
+                                    .put(Constants.MessageKey.IDENTITY_VALUE, "user-$mpid"),
+                            )
+                        try {
+                            for (i in 0 until iterations) {
+                                barrier.await(10, TimeUnit.SECONDS)
+                                val storage = concurrentManager.getUserStorage(mpid)
+                                Assert.assertEquals(mpid, storage.mpid)
+
+                                concurrentManager.setConsentState(consent, mpid)
+                                concurrentManager.saveUserIdentityJson(identities, mpid)
+
+                                val storedConsent = concurrentManager.getConsentState(mpid).gdprConsentState
+                                Assert.assertEquals(setOf(purpose), storedConsent.keys)
+
+                                val storedIdentities = concurrentManager.getUserIdentityJson(mpid)
+                                Assert.assertEquals(1, storedIdentities.length())
+                                Assert.assertEquals(
+                                    "user-$mpid",
+                                    storedIdentities.getJSONObject(0).getString(Constants.MessageKey.IDENTITY_VALUE),
+                                )
+                            }
+                        } catch (t: Throwable) {
+                            failure.compareAndSet(null, t)
+                        }
+                    }
+                }
+            for (future in futures) {
+                future.get(30, TimeUnit.SECONDS)
+            }
+            failure.get()?.let { throw it }
+
+            for (mpid in mpids) {
+                val storedConsent = concurrentManager.getConsentState(mpid).gdprConsentState
+                Assert.assertEquals(setOf("purpose-$mpid"), storedConsent.keys)
+                val storedIdentities = concurrentManager.getUserIdentityJson(mpid)
+                Assert.assertEquals(
+                    "user-$mpid",
+                    storedIdentities.getJSONObject(0).getString(Constants.MessageKey.IDENTITY_VALUE),
+                )
+            }
+        } finally {
+            executor.shutdownNow()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun testSetMpidDoesNotWriteFirstSeenTimeToConcurrentMpid() {
+        val perFileContext = PerFileMockContext()
+        val concurrentManager =
+            ConfigManager(
+                perFileContext,
+                MParticle.Environment.Production,
+                "some api key",
+                "some api secret",
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+            )
+        val mpidA = 2001L
+        val mpidB = 2002L
+        val untouchedMpid = 2003L
+        val iterations = 200
+        val barrier = CyclicBarrier(2)
+        val failure = AtomicReference<Throwable?>(null)
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val switcher =
+                executor.submit {
+                    try {
+                        for (i in 0 until iterations) {
+                            barrier.await(10, TimeUnit.SECONDS)
+                            val targetMpid = if (i % 2 == 0) mpidA else mpidB
+                            concurrentManager.setMpid(targetMpid, true)
+                        }
+                    } catch (t: Throwable) {
+                        failure.compareAndSet(null, t)
+                    }
+                }
+            val reader =
+                executor.submit {
+                    try {
+                        for (i in 0 until iterations) {
+                            barrier.await(10, TimeUnit.SECONDS)
+                            val storage = concurrentManager.getUserStorage(untouchedMpid)
+                            Assert.assertEquals(untouchedMpid, storage.mpid)
+                        }
+                    } catch (t: Throwable) {
+                        failure.compareAndSet(null, t)
+                    }
+                }
+            switcher.get(30, TimeUnit.SECONDS)
+            reader.get(30, TimeUnit.SECONDS)
+            failure.get()?.let { throw it }
+
+            val untouchedPrefs =
+                perFileContext.getSharedPreferences(
+                    "${ConfigManager.PREFERENCES_FILE}:$untouchedMpid",
+                    Context.MODE_PRIVATE,
+                )
+            Assert.assertFalse(untouchedPrefs.contains("mp::first_seen"))
+            val mpidAPrefs =
+                perFileContext.getSharedPreferences(
+                    "${ConfigManager.PREFERENCES_FILE}:$mpidA",
+                    Context.MODE_PRIVATE,
+                )
+            val mpidBPrefs =
+                perFileContext.getSharedPreferences(
+                    "${ConfigManager.PREFERENCES_FILE}:$mpidB",
+                    Context.MODE_PRIVATE,
+                )
+            Assert.assertTrue(mpidAPrefs.contains("mp::first_seen"))
+            Assert.assertTrue(mpidBPrefs.contains("mp::first_seen"))
+        } finally {
+            executor.shutdownNow()
+            executor.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
+
+    private class PerFileMockContext : MockContext() {
+        private val files = ConcurrentHashMap<String, ThreadSafeSharedPreferences>()
+
+        override fun getApplicationContext(): Context = this
+
+        override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = files.computeIfAbsent(name ?: "") { ThreadSafeSharedPreferences() }
+    }
+
+    private class ThreadSafeSharedPreferences : SharedPreferences {
+        private val values = ConcurrentHashMap<String, Any>()
+
+        override fun getAll(): MutableMap<String, *> = HashMap(values)
+
+        override fun getString(key: String?, defValue: String?): String? = (key?.let { values[it] } as? String) ?: defValue
+
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? = (key?.let { values[it] } as? Set<String>)?.toMutableSet() ?: defValues
+
+        override fun getInt(key: String?, defValue: Int): Int = (key?.let { values[it] } as? Int) ?: defValue
+
+        override fun getLong(key: String?, defValue: Long): Long = (key?.let { values[it] } as? Long) ?: defValue
+
+        override fun getFloat(key: String?, defValue: Float): Float = (key?.let { values[it] } as? Float) ?: defValue
+
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = (key?.let { values[it] } as? Boolean) ?: defValue
+
+        override fun contains(key: String?): Boolean = key != null && values.containsKey(key)
+
+        override fun edit(): SharedPreferences.Editor = EditorImpl(values)
+
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = throw UnsupportedOperationException()
+
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = throw UnsupportedOperationException()
+
+        private class EditorImpl(
+            private val target: ConcurrentHashMap<String, Any>,
+        ) : SharedPreferences.Editor {
+            private val pending = HashMap<String, Any?>()
+            private var clearAll = false
+
+            override fun putString(key: String?, value: String?): SharedPreferences.Editor {
+                if (key != null) {
+                    pending[key] = value
+                }
+                return this
+            }
+
+            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor {
+                if (key != null) {
+                    pending[key] = values?.let { HashSet(it) }
+                }
+                return this
+            }
+
+            override fun putInt(key: String?, value: Int): SharedPreferences.Editor {
+                if (key != null) {
+                    pending[key] = value
+                }
+                return this
+            }
+
+            override fun putLong(key: String?, value: Long): SharedPreferences.Editor {
+                if (key != null) {
+                    pending[key] = value
+                }
+                return this
+            }
+
+            override fun putFloat(key: String?, value: Float): SharedPreferences.Editor {
+                if (key != null) {
+                    pending[key] = value
+                }
+                return this
+            }
+
+            override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor {
+                if (key != null) {
+                    pending[key] = value
+                }
+                return this
+            }
+
+            override fun remove(key: String?): SharedPreferences.Editor {
+                if (key != null) {
+                    pending[key] = null
+                }
+                return this
+            }
+
+            override fun clear(): SharedPreferences.Editor {
+                clearAll = true
+                return this
+            }
+
+            override fun commit(): Boolean {
+                apply()
+                return true
+            }
+
+            override fun apply() {
+                if (clearAll) {
+                    target.clear()
+                }
+                for ((k, v) in pending) {
+                    if (v == null) {
+                        target.remove(k)
+                    } else {
+                        target[k] = v
+                    }
+                }
+            }
+        }
     }
 
     private fun providerPersistenceConfig(fileName: String, key: String, mpVar: String): String = """{ "cms":[ { "id":1, "pr":[ { "f":"$fileName", "m":0, "ps":[ { "k":"$key", "t":1, "n":"$mpVar", "d":"default" } ] } ] } ] }"""
