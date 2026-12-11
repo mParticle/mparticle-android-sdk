@@ -40,6 +40,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -647,10 +648,19 @@ public class ConfigManager {
     }
 
     public void setCredentials(String apiKey, String secret) {
-        sPreferences.edit()
+        String previousApiKey = getApiKey();
+        boolean apiKeyChanged = previousApiKey != null && !Objects.equals(previousApiKey, apiKey);
+        if (apiKeyChanged) {
+            clearConfig();
+        }
+        SharedPreferences.Editor editor = sPreferences.edit()
                 .putString(Constants.PrefKeys.API_KEY, apiKey)
-                .putString(Constants.PrefKeys.API_SECRET, secret)
-                .apply();
+                .putString(Constants.PrefKeys.API_SECRET, secret);
+        if (apiKeyChanged) {
+            editor.remove(WORKSPACE_TOKEN)
+                    .remove(ALIAS_MAX_WINDOW);
+        }
+        editor.apply();
     }
 
     public long getUploadInterval() {

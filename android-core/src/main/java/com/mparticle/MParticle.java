@@ -178,17 +178,34 @@ public class MParticle {
      * @param context the Activity that is creating the instance
      * @return An instance of the mParticle SDK configured with your API key
      */
-    @NonNull
-    private static MParticle getInstance(@NonNull Context context, @NonNull MParticleOptions options) {
+    @Nullable
+    private static MParticle getInstance(@Nullable Context context, @Nullable MParticleOptions options) {
         if (instance == null) {
             synchronized (MParticle.class) {
                 if (instance == null) {
+                    if (context == null || options == null) {
+                        failIdentityTask(options, "mParticle failed to start: context is required.");
+                        return null;
+                    }
+                    Context originalContext = context;
+                    Context appContext = context.getApplicationContext();
+                    if (appContext == null) {
+                        String message = "mParticle failed to start: application context is required.";
+                        Logger.error(message);
+                        failIdentityTask(options, message);
+                        return null;
+                    }
+                    context = appContext;
+                    if (!options.hasResolvedCredentials(context)) {
+                        String message = "mParticle failed to start: API key and secret are required.";
+                        Logger.error(message);
+                        failIdentityTask(options, message);
+                        return null;
+                    }
                     sDevicePerformanceMetricsDisabled = options.isDevicePerformanceMetricsDisabled();
                     sAndroidIdEnabled = options.isAndroidIdEnabled();
                     setLogLevel(options.getLogLevel());
 
-                    Context originalContext = context;
-                    context = context.getApplicationContext();
                     if (!MPUtility.checkPermission(context, Manifest.permission.INTERNET)) {
                         Logger.error("mParticle requires android.permission.INTERNET permission.");
                     }
@@ -197,22 +214,33 @@ public class MParticle {
                     instance.mKitManager = new KitFrameworkWrapper(options.getContext(), instance.mMessageManager, instance.Internal().getConfigManager(), instance.Internal().getAppStateManager(), options);
                     instance.mIdentityApi = new IdentityApi(options.getContext(), instance.mInternal.getAppStateManager(), instance.mMessageManager, instance.mConfigManager, instance.mKitManager, options.getOperatingSystem());
 
-                    // Check if we've switched workspaces on startup
+                    // Check if we've switched workspaces on startup or are restarting internally
                     UploadSettings lastUploadSettings = instance.mConfigManager.getLastUploadSettings();
-                    if (lastUploadSettings != null && !Objects.equals(lastUploadSettings.getApiKey(), options.getApiKey())) {
-                        // Different workspace, so batch previous messages under old upload settings before starting
+                    boolean workspaceChanged = lastUploadSettings != null
+                            && !Objects.equals(lastUploadSettings.getApiKey(), instance.mConfigManager.getApiKey());
+                    if (lastUploadSettings != null && (workspaceChanged || options.isInternalRestart())) {
+                        // Package previous messages under saved upload settings before starting
                         try {
-                            instance.mMessageManager.mUploadHandler.prepareMessageUploads(lastUploadSettings);
+                            while (instance.mDatabaseManager.hasMessagesForUpload()) {
+                                if (!instance.mMessageManager.mUploadHandler.prepareMessageUploads(lastUploadSettings)) {
+                                    break;
+                                }
+                            }
                         } catch (Exception e) {
                             Logger.error(e, "Unable to create upload records for previous workspace");
                         }
-
+                    }
+                    if (workspaceChanged) {
                         // Delete the cached config
                         instance.mConfigManager.clearConfig();
                     }
 
-                    // Cache the upload settings in case we switch workspaces on startup
-                    instance.mConfigManager.setLastUploadSettings(instance.mConfigManager.getUploadSettings());
+                    // Cache the upload settings in case we switch workspaces on startup;
+                    // preserve the host's saved snapshot across same-workspace internal restarts.
+                    UploadSettings currentUploadSettings = instance.mConfigManager.getUploadSettings();
+                    if (currentUploadSettings != null && (!options.isInternalRestart() || lastUploadSettings == null || workspaceChanged)) {
+                        instance.mConfigManager.setLastUploadSettings(currentUploadSettings);
+                    }
 
                     instance.mMessageManager.refreshConfiguration();
                     instance.identify(options);
@@ -337,6 +365,18 @@ public class MParticle {
      */
     public static void switchWorkspace(@NonNull MParticleOptions options) {
         MParticle.logRoktApiUsage("SWITCH_WORKSPACE");
+        if (options == null || options.getContext() == null || options.getContext().getApplicationContext() == null) {
+            String message = "mParticle failed to switch workspace: application context is required.";
+            Logger.error(message);
+            failIdentityTask(options, message);
+            return;
+        }
+        if (!options.hasExplicitCredentials()) {
+            String message = "mParticle failed to switch workspace: API key and secret are required.";
+            Logger.error(message);
+            failIdentityTask(options, message);
+            return;
+        }
         synchronized (MParticle.class) {
             MParticle localInstance = instance;
             if (localInstance == null) {
@@ -362,6 +402,12 @@ public class MParticle {
                     });
                 });
             }
+        }
+    }
+
+    private static void failIdentityTask(@Nullable MParticleOptions options, @NonNull String message) {
+        if (options != null && options.getIdentityTask() != null) {
+            options.getIdentityTask().setFailed(new IdentityHttpResponse(IdentityApi.UNKNOWN_ERROR, message));
         }
     }
 

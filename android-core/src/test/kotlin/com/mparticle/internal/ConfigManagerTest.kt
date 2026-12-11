@@ -903,6 +903,46 @@ class ConfigManagerTest {
     }
 
     @Test
+    @Throws(Exception::class)
+    fun testSetCredentialsClearsCachedConfigOnlyWhenApiKeyChanges() {
+        ConfigManager.sPreferences
+            .edit()
+            .putString(Constants.PrefKeys.ETAG, "workspace-a-etag")
+            .putString(Constants.PrefKeys.IF_MODIFIED, "workspace-a-if-modified")
+            .putString(ConfigManager.WORKSPACE_TOKEN, "workspace-a-token")
+            .putInt(ConfigManager.ALIAS_MAX_WINDOW, 180)
+            .apply()
+        val initialCoreConfig = ConfigManager.sPreferences.getString(ConfigManager.CONFIG_JSON, null)
+        val initialKitConfig = manager.kitConfigPreferences.getString(ConfigManager.KIT_CONFIG_KEY, null)
+        Assert.assertNotNull(initialCoreConfig)
+        Assert.assertNotNull(initialKitConfig)
+
+        // Updating the secret for the same API key preserves cached config.
+        manager.setCredentials("some api key", "updated api secret")
+        Assert.assertEquals("some api key", manager.apiKey)
+        Assert.assertEquals("updated api secret", manager.apiSecret)
+        Assert.assertEquals(initialCoreConfig, ConfigManager.sPreferences.getString(ConfigManager.CONFIG_JSON, null))
+        Assert.assertEquals("workspace-a-etag", ConfigManager.sPreferences.getString(Constants.PrefKeys.ETAG, null))
+        Assert.assertEquals("workspace-a-if-modified", ConfigManager.sPreferences.getString(Constants.PrefKeys.IF_MODIFIED, null))
+        Assert.assertEquals("workspace-a-token", manager.workspaceToken)
+        Assert.assertEquals(180, manager.aliasMaxWindow)
+        Assert.assertEquals(initialKitConfig, manager.kitConfigPreferences.getString(ConfigManager.KIT_CONFIG_KEY, null))
+
+        // Switching to a different API key clears cached core, kit, and workspace-scoped config immediately.
+        manager.setCredentials("different api key", "different api secret")
+        Assert.assertEquals("different api key", manager.apiKey)
+        Assert.assertEquals("different api secret", manager.apiSecret)
+        Assert.assertNull(ConfigManager.sPreferences.getString(ConfigManager.CONFIG_JSON, null))
+        Assert.assertFalse(ConfigManager.sPreferences.contains(ConfigManager.CONFIG_JSON_TIMESTAMP))
+        Assert.assertNull(ConfigManager.sPreferences.getString(Constants.PrefKeys.ETAG, null))
+        Assert.assertNull(ConfigManager.sPreferences.getString(Constants.PrefKeys.IF_MODIFIED, null))
+        Assert.assertEquals("", manager.workspaceToken)
+        Assert.assertFalse(ConfigManager.sPreferences.contains(ConfigManager.ALIAS_MAX_WINDOW))
+        Assert.assertEquals(90, manager.aliasMaxWindow)
+        Assert.assertNull(manager.kitConfigPreferences.getString(ConfigManager.KIT_CONFIG_KEY, null))
+    }
+
+    @Test
     fun testGetUserStorageConcurrentMpidIsolation() {
         val perFileContext = PerFileMockContext()
         val concurrentManager =

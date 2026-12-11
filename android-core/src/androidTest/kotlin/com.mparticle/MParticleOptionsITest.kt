@@ -8,13 +8,21 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
 import com.mparticle.MParticleOptions.BatchCreationListener
+import com.mparticle.identity.BaseIdentityTask
+import com.mparticle.identity.IdentityHttpResponse
 import com.mparticle.internal.AccessUtils
 import com.mparticle.internal.ConfigManager
 import com.mparticle.internal.Constants
 import com.mparticle.internal.Logger
 import com.mparticle.internal.Logger.DefaultLogHandler
 import com.mparticle.internal.MPUtility
+import com.mparticle.internal.MessageManager
+import com.mparticle.internal.database.services.UploadService
+import com.mparticle.networking.DomainMapping
+import com.mparticle.networking.MParticleBaseClientImpl
 import com.mparticle.networking.Matcher
+import com.mparticle.networking.NetworkOptions
+import com.mparticle.networking.getUrl
 import com.mparticle.testutils.AndroidUtils
 import com.mparticle.testutils.BaseAbstractTest
 import com.mparticle.testutils.MPLatch
@@ -25,6 +33,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(AndroidJUnit4::class)
 class MParticleOptionsITest : BaseAbstractTest() {
@@ -779,5 +789,339 @@ class MParticleOptionsITest : BaseAbstractTest() {
                 .credentials("this", "that")
                 .build()
         Assert.assertNull(options.batchCreationListener)
+    }
+
+    @Test
+    @Throws(Exception::class)
+    fun testCredentialLessInternalRestartAllowsSubsequentStart() {
+        clearStoredPreferences()
+        MParticle.setInstance(null)
+
+        val restartOptions = MParticleOptions.builder(mContext).buildForInternalRestart()
+        MParticle.start(restartOptions)
+        Assert.assertNull(MParticle.getInstance())
+
+        startMParticle(
+            MParticleOptions
+                .builder(mContext)
+                .credentials("host-api-key", "host-api-secret"),
+        )
+        Assert.assertNotNull(MParticle.getInstance())
+        Assert.assertEquals("host-api-key", MParticle.getInstance()?.mInternal?.configManager?.apiKey)
+        Assert.assertEquals("host-api-secret", MParticle.getInstance()?.mInternal?.configManager?.apiSecret)
+    }
+
+    @Test
+    @Throws(Exception::class)
+    fun testInternalRestartWithStoredCredentialsPreservesCachedConfig() {
+        mServer.setupConfigDeferred()
+        startMParticle(
+            MParticleOptions
+                .builder(mContext)
+                .credentials("saved-api-key", "saved-api-secret"),
+        )
+        val initialInstance = MParticle.getInstance()
+        Assert.assertNotNull(initialInstance)
+        val initialConfigManager = initialInstance!!.mInternal.configManager
+        val currentUploadSettings = initialConfigManager.uploadSettings
+        Assert.assertNotNull(currentUploadSettings)
+        // lastUploadSettings is scoped per MPID, and startMParticle switches from TEMPORARY_MPID during identify.
+        initialConfigManager.setLastUploadSettings(currentUploadSettings)
+        Assert.assertEquals("saved-api-key", initialConfigManager.lastUploadSettings?.apiKey)
+
+        val cachedCoreConfig = "{\"wst\":1234}"
+        val cachedKitConfig = "[{\"id\":42}]"
+        val kitConfigPreferences =
+            mContext.getSharedPreferences(ConfigManager.KIT_CONFIG_PREFERENCES, Context.MODE_PRIVATE)
+        credentialsPreferences
+            .edit()
+            .putString(ConfigManager.CONFIG_JSON, cachedCoreConfig)
+            .putLong(ConfigManager.CONFIG_JSON_TIMESTAMP, System.currentTimeMillis())
+            .putString(Constants.PrefKeys.ETAG, "cached-etag")
+            .putString(Constants.PrefKeys.IF_MODIFIED, "cached-if-modified")
+            .commit()
+        kitConfigPreferences
+            .edit()
+            .putString(ConfigManager.KIT_CONFIG_KEY, cachedKitConfig)
+            .commit()
+
+        initialInstance.mKitManager.reset()
+        initialInstance.mAppStateManager.shutdown()
+        initialInstance.mMessageManager.disable()
+        MParticle.setInstance(null)
+        MessageManager.destroy()
+
+        MParticle.start(MParticleOptions.builder(mContext).buildForInternalRestart())
+
+        val restarted = MParticle.getInstance()
+        Assert.assertNotNull(restarted)
+        Assert.assertEquals("saved-api-key", restarted?.mInternal?.configManager?.apiKey)
+        Assert.assertEquals("saved-api-secret", restarted?.mInternal?.configManager?.apiSecret)
+        Assert.assertEquals(
+            cachedCoreConfig,
+            credentialsPreferences.getString(ConfigManager.CONFIG_JSON, null),
+        )
+        Assert.assertEquals(
+            "cached-etag",
+            credentialsPreferences.getString(Constants.PrefKeys.ETAG, null),
+        )
+        Assert.assertEquals(
+            "cached-if-modified",
+            credentialsPreferences.getString(Constants.PrefKeys.IF_MODIFIED, null),
+        )
+        Assert.assertEquals(
+            cachedKitConfig,
+            kitConfigPreferences.getString(ConfigManager.KIT_CONFIG_KEY, null),
+        )
+        val restoredKits = restarted?.mInternal?.configManager?.latestKitConfiguration
+        Assert.assertNotNull(restoredKits)
+        Assert.assertEquals(1, restoredKits?.length())
+        Assert.assertEquals(42, restoredKits?.getJSONObject(0)?.getInt("id"))
+    }
+
+    @Test
+    @Throws(Exception::class)
+    fun testNewKeyLaunchWithoutLastUploadSettingsClearsCachedConfigBeforeInternalRestart() {
+        mServer.setupConfigDeferred()
+        startMParticle(
+            MParticleOptions
+                .builder(mContext)
+                .credentials("workspace-a-key", "workspace-a-secret"),
+        )
+        val initialInstance = MParticle.getInstance()
+        Assert.assertNotNull(initialInstance)
+        val initialConfigManager = initialInstance!!.mInternal.configManager
+        // After identify switches MPID, the active UserStorage has no lastUploadSettings snapshot.
+        Assert.assertNull(initialConfigManager.lastUploadSettings)
+
+        val kitConfigPreferences =
+            mContext.getSharedPreferences(ConfigManager.KIT_CONFIG_PREFERENCES, Context.MODE_PRIVATE)
+        credentialsPreferences
+            .edit()
+            .putString(ConfigManager.CONFIG_JSON, "{\"wst\":1234}")
+            .putLong(ConfigManager.CONFIG_JSON_TIMESTAMP, System.currentTimeMillis())
+            .putString(Constants.PrefKeys.ETAG, "workspace-a-etag")
+            .putString(Constants.PrefKeys.IF_MODIFIED, "workspace-a-if-modified")
+            .commit()
+        kitConfigPreferences
+            .edit()
+            .putString(ConfigManager.KIT_CONFIG_KEY, "[{\"id\":42}]")
+            .commit()
+
+        initialInstance.mKitManager.reset()
+        initialInstance.mAppStateManager.shutdown()
+        initialInstance.mMessageManager.disable()
+        MParticle.setInstance(null)
+        MessageManager.destroy()
+
+        MParticle.start(
+            MParticleOptions
+                .builder(mContext)
+                .credentials("workspace-b-key", "workspace-b-secret")
+                .build(),
+        )
+        val workspaceBInstance = MParticle.getInstance()
+        Assert.assertNotNull(workspaceBInstance)
+        workspaceBInstance!!.mKitManager.reset()
+        workspaceBInstance.mAppStateManager.shutdown()
+        workspaceBInstance.mMessageManager.disable()
+        MParticle.setInstance(null)
+        MessageManager.destroy()
+
+        Assert.assertNull(credentialsPreferences.getString(ConfigManager.CONFIG_JSON, null))
+        Assert.assertNull(credentialsPreferences.getString(Constants.PrefKeys.ETAG, null))
+        Assert.assertNull(credentialsPreferences.getString(Constants.PrefKeys.IF_MODIFIED, null))
+        Assert.assertNull(kitConfigPreferences.getString(ConfigManager.KIT_CONFIG_KEY, null))
+
+        MParticle.start(MParticleOptions.builder(mContext).buildForInternalRestart())
+
+        val restarted = MParticle.getInstance()
+        Assert.assertNotNull(restarted)
+        Assert.assertEquals("workspace-b-key", restarted?.mInternal?.configManager?.apiKey)
+        Assert.assertEquals("workspace-b-secret", restarted?.mInternal?.configManager?.apiSecret)
+        Assert.assertNull(credentialsPreferences.getString(ConfigManager.CONFIG_JSON, null))
+        Assert.assertNull(kitConfigPreferences.getString(ConfigManager.KIT_CONFIG_KEY, null))
+        Assert.assertNull(restarted?.mInternal?.configManager?.latestKitConfiguration)
+    }
+
+    @Test
+    @Throws(Exception::class)
+    fun testInternalRestartPreservesSavedUploadDestinationForPendingEvents() {
+        val customEventsHost = "custom-events.example.test"
+        val customNetworkOptions =
+            NetworkOptions
+                .builder()
+                .addDomainMapping(DomainMapping.eventsMapping(customEventsHost).build())
+                .build()
+
+        mServer.setupConfigDeferred()
+        startMParticle(
+            MParticleOptions
+                .builder(mContext)
+                .credentials("saved-api-key", "saved-api-secret")
+                .networkOptions(customNetworkOptions)
+                .uploadInterval(600),
+        )
+        val initialInstance = MParticle.getInstance()
+        Assert.assertNotNull(initialInstance)
+        val initialConfigManager = initialInstance!!.mInternal.configManager
+        val initialUploadSettings = initialConfigManager.uploadSettings
+        Assert.assertNotNull(initialUploadSettings)
+        initialConfigManager.setLastUploadSettings(initialUploadSettings)
+        Assert.assertEquals(
+            customEventsHost,
+            initialConfigManager.lastUploadSettings
+                ?.networkOptions
+                ?.eventsDomain
+                ?.url,
+        )
+
+        val cachedCoreConfig = "{\"wst\":1234}"
+        val cachedKitConfig = "[{\"id\":42}]"
+        val kitConfigPreferences =
+            mContext.getSharedPreferences(ConfigManager.KIT_CONFIG_PREFERENCES, Context.MODE_PRIVATE)
+        credentialsPreferences
+            .edit()
+            .putString(ConfigManager.CONFIG_JSON, cachedCoreConfig)
+            .putLong(ConfigManager.CONFIG_JSON_TIMESTAMP, System.currentTimeMillis())
+            .commit()
+        kitConfigPreferences
+            .edit()
+            .putString(ConfigManager.KIT_CONFIG_KEY, cachedKitConfig)
+            .commit()
+
+        initialInstance.logEvent(MPEvent.Builder("pending-restart-event").build())
+        val persistedLatch = MPLatch(1)
+        initialInstance.mMessageManager.messageHandler!!.post { persistedLatch.countDown() }
+        Assert.assertTrue(persistedLatch.await(10, TimeUnit.SECONDS))
+        Assert.assertTrue(initialInstance.mDatabaseManager.hasMessagesForUpload())
+
+        initialInstance.mKitManager.reset()
+        initialInstance.mAppStateManager.shutdown()
+        initialInstance.mMessageManager.disable()
+        MParticle.setInstance(null)
+        MessageManager.destroy()
+
+        MParticle.start(MParticleOptions.builder(mContext).buildForInternalRestart())
+
+        val restarted = MParticle.getInstance()
+        Assert.assertNotNull(restarted)
+        Assert.assertEquals(
+            cachedCoreConfig,
+            credentialsPreferences.getString(ConfigManager.CONFIG_JSON, null),
+        )
+        Assert.assertEquals(
+            cachedKitConfig,
+            kitConfigPreferences.getString(ConfigManager.KIT_CONFIG_KEY, null),
+        )
+        Assert.assertEquals(
+            customEventsHost,
+            restarted!!
+                .mInternal
+                .configManager
+                .lastUploadSettings
+                ?.networkOptions
+                ?.eventsDomain
+                ?.url,
+        )
+        Assert.assertFalse(restarted.mDatabaseManager.hasMessagesForUpload())
+
+        val readyUploads = UploadService.getReadyUploads(restarted.mDatabaseManager.getDatabase())
+        val matchingUpload = readyUploads.firstOrNull { it.message?.contains("pending-restart-event") == true }
+        Assert.assertNotNull(matchingUpload)
+        val packagedSettings = matchingUpload!!.uploadSettings
+        Assert.assertNotNull(packagedSettings)
+        Assert.assertEquals("saved-api-key", packagedSettings!!.apiKey)
+
+        val apiClient = AccessUtils.getApiClient() as MParticleBaseClientImpl
+        val packagedUrl = apiClient.getUrl(MParticleBaseClientImpl.Endpoint.EVENTS, null, null, packagedSettings)
+        Assert.assertEquals(customEventsHost, packagedUrl.authority)
+
+        val restartDefaultUrl =
+            apiClient.getUrl(
+                MParticleBaseClientImpl.Endpoint.EVENTS,
+                null,
+                null,
+                restarted.mInternal.configManager.uploadSettings,
+            )
+        Assert.assertNotEquals(customEventsHost, restartDefaultUrl.authority)
+    }
+
+    @Test
+    @Throws(Exception::class)
+    fun testRejectedSwitchWorkspacePreservesInstanceAndNotifiesIdentityTaskFailure() {
+        mServer.setupConfigDeferred()
+        startMParticle(
+            MParticleOptions
+                .builder(mContext)
+                .credentials("workspace-a-key", "workspace-a-secret"),
+        )
+        val runningInstance = MParticle.getInstance()
+        Assert.assertNotNull(runningInstance)
+
+        val failureLatch = MPLatch(1)
+        val failureResponse = AtomicReference<IdentityHttpResponse?>()
+        val switchTask =
+            BaseIdentityTask().addFailureListener { response ->
+                failureResponse.set(response)
+                failureLatch.countDown()
+            }
+        val invalidSwitchOptions =
+            MParticleOptions
+                .builder(mProductionContext)
+                .environment(MParticle.Environment.Production)
+                .credentials("workspace-b-key", "")
+                .identifyTask(switchTask)
+                .build()
+
+        MParticle.switchWorkspace(invalidSwitchOptions)
+
+        Assert.assertTrue(failureLatch.await(10, TimeUnit.SECONDS))
+        Assert.assertSame(runningInstance, MParticle.getInstance())
+        Assert.assertTrue(switchTask.isComplete)
+        Assert.assertFalse(switchTask.isSuccessful)
+        Assert.assertNotNull(failureResponse.get())
+        Assert.assertTrue(
+            failureResponse
+                .get()!!
+                .errors
+                .any { it.message.contains("API key and secret are required") },
+        )
+    }
+
+    @Test
+    @Throws(Exception::class)
+    fun testRejectedStartNotifiesIdentityTaskFailure() {
+        clearStoredPreferences()
+        MParticle.setInstance(null)
+
+        val failureLatch = MPLatch(1)
+        val failureResponse = AtomicReference<IdentityHttpResponse?>()
+        val startTask =
+            BaseIdentityTask().addFailureListener { response ->
+                failureResponse.set(response)
+                failureLatch.countDown()
+            }
+        val invalidStartOptions =
+            MParticleOptions
+                .builder(mProductionContext)
+                .environment(MParticle.Environment.Production)
+                .credentials("workspace-a-key", "")
+                .identifyTask(startTask)
+                .build()
+
+        MParticle.start(invalidStartOptions)
+
+        Assert.assertTrue(failureLatch.await(10, TimeUnit.SECONDS))
+        Assert.assertNull(MParticle.getInstance())
+        Assert.assertTrue(startTask.isComplete)
+        Assert.assertFalse(startTask.isSuccessful)
+        Assert.assertNotNull(failureResponse.get())
+        Assert.assertTrue(
+            failureResponse
+                .get()!!
+                .errors
+                .any { it.message.contains("API key and secret are required") },
+        )
     }
 }

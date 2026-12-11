@@ -1,6 +1,7 @@
 package com.mparticle;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -9,6 +10,7 @@ import com.mparticle.identity.BaseIdentityTask;
 import com.mparticle.identity.IdentityApiRequest;
 import com.mparticle.identity.IdentityStateListener;
 import com.mparticle.internal.ConfigManager;
+import com.mparticle.internal.Constants;
 import com.mparticle.internal.Logger;
 import com.mparticle.internal.MPUtility;
 import com.mparticle.internal.PushRegistrationHelper;
@@ -62,6 +64,7 @@ public class MParticleOptions {
     private List<Integer> disabledKits = new ArrayList<>();
     private boolean collectCustomModulePreferences = true;
     private List<String> customModulePreferenceKeys = new ArrayList<>();
+    private boolean internalRestart = false;
 
     private MParticleOptions() {
     }
@@ -168,6 +171,7 @@ public class MParticleOptions {
         this.disabledKits = builder.disabledKits;
         this.collectCustomModulePreferences = builder.collectCustomModulePreferences;
         this.customModulePreferenceKeys = builder.customModulePreferenceKeys;
+        this.internalRestart = builder.internalRestart;
     }
 
     /**
@@ -478,6 +482,7 @@ public class MParticleOptions {
         private List<Integer> disabledKits = new ArrayList<>();
         private boolean collectCustomModulePreferences = true;
         private List<String> customModulePreferenceKeys = new ArrayList<>();
+        private boolean internalRestart = false;
 
         private Builder(Context context) {
             this.context = context;
@@ -939,8 +944,39 @@ public class MParticleOptions {
         MParticleOptions buildForInternalRestart() {
             // The host's own options are unknown here, so fail closed rather than read its preferences.
             collectCustomModulePreferences = false;
+            internalRestart = true;
             return new MParticleOptions(this);
         }
+    }
+
+    boolean isInternalRestart() {
+        return internalRestart;
+    }
+
+    boolean hasExplicitCredentials() {
+        return !MPUtility.isEmpty(getApiKey()) && !MPUtility.isEmpty(getApiSecret());
+    }
+
+    boolean hasResolvedCredentials(@Nullable Context context) {
+        String apiKey = getApiKey();
+        String apiSecret = getApiSecret();
+        if (apiKey != null || apiSecret != null) {
+            return !MPUtility.isEmpty(apiKey) && !MPUtility.isEmpty(apiSecret);
+        }
+        Context target = context != null ? context : getContext();
+        if (target == null) {
+            return false;
+        }
+        Context appContext = target.getApplicationContext();
+        if (appContext == null) {
+            return false;
+        }
+        SharedPreferences prefs = appContext.getSharedPreferences(ConfigManager.PREFERENCES_FILE, Context.MODE_PRIVATE);
+        if (prefs == null) {
+            return false;
+        }
+        return !MPUtility.isEmpty(prefs.getString(Constants.PrefKeys.API_KEY, null))
+                && !MPUtility.isEmpty(prefs.getString(Constants.PrefKeys.API_SECRET, null));
     }
 
     static class LocationTracking {
