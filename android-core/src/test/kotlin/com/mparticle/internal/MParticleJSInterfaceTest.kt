@@ -341,6 +341,47 @@ class MParticleJSInterfaceTest : MParticleJSInterface() {
     }
 
     @Test
+    @Suppress("DEPRECATION")
+    fun testSensitiveReadsFailClosed() {
+        val previousInstance = MParticle.getInstance()
+        val mockMp = Mockito.mock(MParticle::class.java)
+        val mockIdentity = Mockito.mock(IdentityApi::class.java)
+        val mockUser = Mockito.mock(MParticleUser::class.java)
+        val attributes: MutableMap<String, Any> = HashMap()
+        attributes["tier"] = "gold"
+        attributes["tags"] = listOf("alpha", "beta")
+        Mockito.`when`(mockUser.id).thenReturn(123456L)
+        Mockito.`when`(mockUser.userAttributes).thenReturn(attributes)
+        Mockito.`when`(mockIdentity.currentUser).thenReturn(mockUser)
+        Mockito.`when`(mockMp.Identity()).thenReturn(mockIdentity)
+        MParticle.setInstance(mockMp)
+        try {
+            Assert.assertEquals("0", jsInterfaceInstance.currentMpId)
+            Assert.assertEquals("[]", jsInterfaceInstance.allUserAttributes)
+            Assert.assertEquals("[]", jsInterfaceInstance.userAttributesLists)
+            Mockito.verify(mockIdentity, Mockito.never()).currentUser
+            Mockito.verify(mockUser, Mockito.never()).id
+            Mockito.verify(mockUser, Mockito.never()).userAttributes
+        } finally {
+            MParticle.setInstance(previousInstance)
+        }
+    }
+
+    @Test
+    @Suppress("DEPRECATION")
+    fun testSensitiveReadsFailClosedWithoutInstance() {
+        val previousInstance = MParticle.getInstance()
+        MParticle.setInstance(null)
+        try {
+            Assert.assertEquals("0", jsInterfaceInstance.currentMpId)
+            Assert.assertEquals("[]", jsInterfaceInstance.allUserAttributes)
+            Assert.assertEquals("[]", jsInterfaceInstance.userAttributesLists)
+        } finally {
+            MParticle.setInstance(previousInstance)
+        }
+    }
+
+    @Test
     fun testEventTypeParsing() {
         for (i in MParticle.EventType.values().indices) {
             Assert.assertEquals(

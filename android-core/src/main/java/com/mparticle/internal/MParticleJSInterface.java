@@ -111,14 +111,18 @@ public class MParticleJSInterface {
         });
     }
 
+    /**
+     * @deprecated Disabled because Android {@link WebView#addJavascriptInterface} cannot verify
+     * caller origin or frame identity; always returns {@code "0"}. Read the current MPID in native
+     * code via {@code MParticle.getInstance().Identity().getCurrentUser()} and pass values to
+     * trusted first-party WebView content through a host-origin-verified channel (for example,
+     * AndroidX {@code WebViewCompat.addWebMessageListener} with explicit {@code allowedOriginRules}).
+     */
+    @Deprecated
     @JavascriptInterface
     public String getCurrentMpId() {
-        MParticleUser user = MParticle.getInstance().Identity().getCurrentUser();
-        if (user != null) {
-            return String.valueOf(user.getId());
-        } else {
-            return String.valueOf(0);
-        }
+        Logger.warning("WebView bridge read of current MPID is disabled because caller origin cannot be verified.");
+        return String.valueOf(0);
     }
 
     @JavascriptInterface
@@ -406,57 +410,32 @@ public class MParticleJSInterface {
         }
     }
 
+    /**
+     * @deprecated Disabled because Android {@link WebView#addJavascriptInterface} cannot verify
+     * caller origin or frame identity; always returns {@code "[]"}. Read user attributes in native
+     * code via {@code MParticle.getInstance().Identity().getCurrentUser()} and pass values to
+     * trusted first-party WebView content through a host-origin-verified channel (for example,
+     * AndroidX {@code WebViewCompat.addWebMessageListener} with explicit {@code allowedOriginRules}).
+     */
+    @Deprecated
     @JavascriptInterface
     public String getUserAttributesLists() {
-        final Map<String, List> attributeMap = new HashMap<String, List>();
-        //TODO
-        //we need to implement an Asynchronous version of this method once we get a callback scheme in
-        //place across platforms
-        MParticleUser user = MParticle.getInstance().Identity().getCurrentUser();
-        if (user == null) {
-            return new JSONObject().toString();
-        }
-        for (Map.Entry<String, Object> entry : user.getUserAttributes().entrySet()) {
-            if (entry.getValue() instanceof List) {
-                attributeMap.put(entry.getKey(), (List) entry.getValue());
-            }
-        }
-        JSONArray jsonArray = new JSONArray();
-        for (Map.Entry<String, List> entry : attributeMap.entrySet()) {
-            try {
-                JSONObject jsonObject = new JSONObject();
-                jsonObject.put("key", entry.getKey());
-                JSONArray jsonArray1 = new JSONArray();
-                for (Object attribute : entry.getValue()) {
-                    jsonArray1.put(attribute);
-                }
-                jsonObject.put("value", jsonArray1.toString());
-                jsonArray.put(jsonObject);
-            } catch (JSONException jse) {
-                Logger.warning(jse.getMessage());
-            }
-        }
-        return jsonArray.toString();
+        Logger.warning("WebView bridge read of user attribute lists is disabled because caller origin cannot be verified.");
+        return new JSONArray().toString();
     }
 
+    /**
+     * @deprecated Disabled because Android {@link WebView#addJavascriptInterface} cannot verify
+     * caller origin or frame identity; always returns {@code "[]"}. Read user attributes in native
+     * code via {@code MParticle.getInstance().Identity().getCurrentUser()} and pass values to
+     * trusted first-party WebView content through a host-origin-verified channel (for example,
+     * AndroidX {@code WebViewCompat.addWebMessageListener} with explicit {@code allowedOriginRules}).
+     */
+    @Deprecated
     @JavascriptInterface
     public String getAllUserAttributes() {
-        //TODO
-        //we need to implement an Asynchronous version of this method once we get a callback scheme in
-        //place across platforms
-        Map<String, Object> attributeMap = MParticle.getInstance().Identity().getCurrentUser().getUserAttributes();
-        JSONArray jsonArray = new JSONArray();
-        for (Map.Entry<String, Object> entry : attributeMap.entrySet()) {
-            try {
-                JSONObject jsonObject = new JSONObject();
-                jsonObject.put("key", entry.getKey());
-                jsonObject.put("value", entry.getValue().toString());
-                jsonArray.put(jsonObject);
-            } catch (JSONException jse) {
-                Logger.warning(jse.getMessage());
-            }
-        }
-        return jsonArray.toString();
+        Logger.warning("WebView bridge read of user attributes is disabled because caller origin cannot be verified.");
+        return new JSONArray().toString();
     }
 
     EventType convertEventType(int eventType) {
