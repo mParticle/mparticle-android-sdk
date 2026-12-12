@@ -14,6 +14,7 @@ import com.mparticle.identity.IdentityHttpResponse
 import com.mparticle.identity.MParticleUser
 import com.mparticle.identity.TaskFailureListener
 import com.mparticle.identity.TaskSuccessListener
+import com.mparticle.internal.Logger
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
@@ -126,6 +127,26 @@ class RoktKitRequestHelperTest {
         }
     }
 
+    private data class CapturedLog(val level: MParticle.LogLevel, val message: String, val error: Throwable?)
+
+    private fun captureLogs(block: () -> Unit): List<CapturedLog> {
+        val previous = Logger.getLogHandler()
+        val logs = mutableListOf<CapturedLog>()
+        Logger.setLogHandler(
+            object : Logger.DefaultLogHandler() {
+                override fun log(priority: MParticle.LogLevel, error: Throwable?, messages: String) {
+                    logs.add(CapturedLog(priority, messages, error))
+                }
+            },
+        )
+        try {
+            block()
+        } finally {
+            Logger.setLogHandler(previous)
+        }
+        return logs
+    }
+
     @Test
     fun selectPlacements_keepsPaypalPayerIdOffTheUserAndSendsItToTheKit() {
         val saved = slot<Map<String, Any>>()
@@ -182,6 +203,56 @@ class RoktKitRequestHelperTest {
     }
 
     @Test
+    fun selectPlacements_identityDiagnosticsOmitEmailValues() {
+        val oldEmail = "previous@example.invalid"
+        val newEmail = "caller@example.invalid"
+        val identifiedEmail = "response@example.invalid"
+        val oldHash = "synthetic-stored-hash"
+        val newHash = "synthetic-caller-hash"
+        val identifiedHash = "synthetic-response-hash"
+        userIdentities[IdentityType.Email] = oldEmail
+        userIdentities[IdentityType.Other] = oldHash
+        val emailUser = identifiedUser(mutableMapOf())
+        every { emailUser.userIdentities } returns hashMapOf(IdentityType.Email to identifiedEmail)
+        val hashedEmailUser = identifiedUser(mutableMapOf())
+        every { hashedEmailUser.userIdentities } returns hashMapOf(IdentityType.Other to identifiedHash)
+
+        val logs = captureLogs {
+            selectPlacements(mapOf("email" to newEmail))
+            selectPlacements(mapOf("emailsha256" to newHash))
+            verifyPlacementRequested(times = 2)
+            completeIdentify(0, emailUser)
+            completeIdentify(1, hashedEmailUser)
+        }
+
+        assertEquals(newEmail, identifyRequests[0].userIdentities[IdentityType.Email])
+        assertEquals(newHash, identifyRequests[1].userIdentities[IdentityType.Other])
+        val warnings = logs.filter { it.level == MParticle.LogLevel.WARNING }
+            .map { it.message }
+            .filter { it.startsWith("The existing email") || it.startsWith("The existing hashed email") }
+        assertEquals(
+            listOf(
+                """
+                The existing email does not match the email passed to selectPlacements.
+                Sync the email identity to mParticle as soon as it is available.
+                Identifying the user in the background without delaying selectPlacements.
+                """.trimIndent(),
+                """
+                The existing hashed email does not match the hashed email passed to selectPlacements.
+                Sync the hashed email identity to mParticle as soon as it is available.
+                Identifying the user in the background without delaying selectPlacements.
+                """.trimIndent(),
+            ),
+            warnings,
+        )
+        val debugMessages = logs.filter { it.level == MParticle.LogLevel.DEBUG }.map { it.message }
+        val expectedDebug = "Updated email identity in the background based on selectPlacement's attributes."
+        assertEquals(listOf(expectedDebug, expectedDebug), debugMessages)
+        val identityValues = listOf(oldEmail, newEmail, identifiedEmail, oldHash, newHash, identifiedHash)
+        assertFalse(logs.any { (_, message, error) -> error != null || identityValues.any { it in message } })
+    }
+
+    @Test
     fun selectPlacements_whenHashedEmailTypeIsUnknown_doesNotIdentify() {
         every { kitConfiguration.hashedEmailUserIdentityType } returns "Unknown"
 
@@ -193,24 +264,55 @@ class RoktKitRequestHelperTest {
 
     @Test
     fun selectPlacements_whenIdentifyFails_placementIsUnaffected() {
-        selectPlacements(mapOf("email" to "new@example.com"))
-        failureListeners.single().onFailure(mockk<IdentityHttpResponse>(relaxed = true))
-        selectPlacements(mapOf("email" to "new@example.com"))
+        val email = "caller@example.invalid"
+        val logs = captureLogs {
+            selectPlacements(mapOf("email" to email))
+            failureListeners.single().onFailure(IdentityHttpResponse(400, email))
+            selectPlacements(mapOf("email" to email))
+        }
 
+        val errors = logs.filter { it.level == MParticle.LogLevel.ERROR }.map { it.message }
+        val expected = "Background email identity update from selectPlacement failed (HTTP status: 400)."
+        assertEquals(listOf(expected), errors)
+        assertFalse(logs.any { (_, message, error) -> error != null || email in message })
         assertEquals(2, identifyRequests.size)
         verifyPlacementRequested(times = 2)
     }
 
     @Test
-    fun selectPlacements_whenIdentifyThrows_stillRequestsPlacement() {
-        every { identityApi.identify(any()) } answers {
-            identifyRequests.add(firstArg())
-            throw IllegalStateException("identify unavailable")
+    fun selectPlacements_whenIdentifyFailsWithoutHttpStatus_logsGenericError() {
+        val email = "caller@example.invalid"
+        val logs = captureLogs {
+            selectPlacements(mapOf("email" to email))
+            failureListeners[0].onFailure(IdentityHttpResponse(IdentityApi.UNKNOWN_ERROR, email))
+            selectPlacements(mapOf("email" to email))
+            failureListeners[1].onFailure(null)
         }
 
-        selectPlacements(mapOf("email" to "new@example.com"))
-        selectPlacements(mapOf("email" to "new@example.com"))
+        val errors = logs.filter { it.level == MParticle.LogLevel.ERROR }.map { it.message }
+        val generic = "Background email identity update from selectPlacement failed."
+        assertEquals(listOf(generic, generic), errors)
+        assertFalse(logs.any { (_, message, error) -> error != null || email in message })
+        verifyPlacementRequested(times = 2)
+    }
 
+    @Test
+    fun selectPlacements_whenIdentifyThrows_stillRequestsPlacement() {
+        val email = "caller@example.invalid"
+        every { identityApi.identify(any()) } answers {
+            identifyRequests.add(firstArg())
+            throw IllegalStateException(email)
+        }
+
+        val logs = captureLogs {
+            selectPlacements(mapOf("email" to email))
+            selectPlacements(mapOf("email" to email))
+        }
+
+        val errors = logs.filter { it.level == MParticle.LogLevel.ERROR }.map { it.message }
+        val expected = "Failed to start the background email identity update from selectPlacement."
+        assertEquals(listOf(expected, expected), errors)
+        assertFalse(logs.any { (_, message, error) -> error != null || email in message })
         assertEquals(2, identifyRequests.size)
         verifyPlacementRequested(times = 2)
     }

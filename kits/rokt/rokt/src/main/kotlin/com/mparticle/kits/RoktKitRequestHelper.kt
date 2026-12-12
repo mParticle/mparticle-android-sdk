@@ -514,26 +514,20 @@ internal object RoktKitRequestHelper {
 
             if (emailMismatch || (hashedEmailMismatch && selectedIdentityType != null)) {
                 if (emailMismatch && existingEmail != null) {
-                    val emailMismatchMessage =
-                        "The existing email on the user ($existingEmail) does not match " +
-                            "the email passed to selectPlacements ($email). " +
-                            "Please make sure to sync the email identity to mParticle " +
-                            "as soon as it's available. " +
-                            "Identifying user with the provided email in the background; " +
-                            "selectPlacements continues without waiting."
                     Logger.warning(
-                        emailMismatchMessage,
+                        """
+                        The existing email does not match the email passed to selectPlacements.
+                        Sync the email identity to mParticle as soon as it is available.
+                        Identifying the user in the background without delaying selectPlacements.
+                        """.trimIndent(),
                     )
                 } else if (hashedEmailMismatch && existingHashedEmail != null) {
-                    val hashedEmailMismatchMessage =
-                        "The existing hashed email on the user ($existingHashedEmail) does not match " +
-                            "the hashed email passed to selectPlacements ($hashedEmail). " +
-                            "Please make sure to sync the hashed email identity to mParticle " +
-                            "as soon as it's available. " +
-                            "Identifying user with the provided hashed email in the background; " +
-                            "selectPlacements continues without waiting."
                     Logger.warning(
-                        hashedEmailMismatchMessage,
+                        """
+                        The existing hashed email does not match the hashed email passed to selectPlacements.
+                        Sync the hashed email identity to mParticle as soon as it is available.
+                        Identifying the user in the background without delaying selectPlacements.
+                        """.trimIndent(),
                     )
                 }
 
@@ -564,18 +558,21 @@ internal object RoktKitRequestHelper {
             var identifyTask: MParticleTask<IdentityApiResult>? = null
             MParticle.withoutRoktApiUsage { identifyTask = identityApi.identify(identityRequest) }
             task = identifyTask
-        } catch (e: Exception) {
-            Logger.error("Failed to sync email from selectPlacement to user in the background: ${e.message}")
+        } catch (_: Exception) {
+            Logger.error("Failed to start the background email identity update from selectPlacement.")
             return
         }
         task?.addFailureListener { result ->
-            Logger.error("Failed to sync email from selectPlacement to user in the background: ${result?.errors}")
+            val status = result?.httpCode
+            val message = if (status != null && status in 100..599) {
+                "Background email identity update from selectPlacement failed (HTTP status: $status)."
+            } else {
+                "Background email identity update from selectPlacement failed."
+            }
+            Logger.error(message)
         }
         task?.addSuccessListener { result ->
-            Logger.debug(
-                "Updated email identity in the background based on selectPlacement's attributes: " +
-                    result.user.userIdentities[MParticle.IdentityType.Email],
-            )
+            Logger.debug("Updated email identity in the background based on selectPlacement's attributes.")
             result?.user?.let { onIdentifiedUser?.invoke(it) }
         }
     }
