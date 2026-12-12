@@ -237,7 +237,7 @@ internal open class MParticleUserDelegate internal constructor(
             Logger.warning("incrementUserAttribute called with a null key. Ignoring...")
             return false
         }
-        Logger.debug("Incrementing user attribute: $key with value $value")
+        Logger.debug("Incrementing user attribute.")
         mMessageManager!!.incrementUserAttribute(key, value, userMpId)
         return true
     }

@@ -1,5 +1,6 @@
 package com.mparticle.identity
 
+import com.mparticle.MParticle
 import com.mparticle.MParticle.IdentityType
 import com.mparticle.MParticle.LogLevel
 import com.mparticle.internal.AppStateManager
@@ -14,6 +15,27 @@ import org.junit.Test
 import org.mockito.Mockito
 
 class MParticleUserDelegateTest {
+    @Test
+    fun incrementUserAttributeForwardsTheRequestAndLogsOnlyAGenericMessage() {
+        val messageManager = Mockito.mock(MessageManager::class.java)
+        val delegate = MParticleUserDelegate(null, null, messageManager, null)
+        val mpId = 1L
+        val key = "synthetic_counter"
+        val user = MParticleUserImpl.getInstance(null, mpId, delegate)
+
+        Mockito.mockStatic(Logger::class.java).use { logger ->
+            MParticle.withoutRoktApiUsage {
+                Assert.assertTrue(user.incrementUserAttribute(key, 5))
+            }
+            logger.verify {
+                Logger.debug(Mockito.matches("(?i)incrementing user attribute[.!?]?"))
+            }
+            logger.verifyNoMoreInteractions()
+        }
+
+        Mockito.verify(messageManager).incrementUserAttribute(key, 5, mpId)
+    }
+
     @Test
     fun setUserIdentitiesNull() {
         val mockDelegate =

@@ -18,6 +18,7 @@ import org.json.JSONObject
 import org.junit.Assert
 import org.junit.Before
 import org.junit.Test
+import org.mockito.ArgumentCaptor
 import org.mockito.Mockito
 
 class MessageHandlerTest {
@@ -87,5 +88,35 @@ class MessageHandlerTest {
         insertedAliasRequest.value?.remove(MessageKey.REQUEST_ID)
         TestingUtils.assertJsonEqual(aliasMessage, insertedAliasRequest.value)
         Mockito.verify(instance.Internal().kitManager, Mockito.never()).logRoktApiDiagnostic("UPLOAD")
+    }
+
+    @Test
+    fun testIncrementUserAttributeSendsWriteRequestAndLogsNoAttributeData() {
+        val key = "synthetic_counter"
+        val mpId = 1L
+        val change = MParticleDBManager.AttributionChange(key, "15", 10, false, false, 0L, mpId)
+        Mockito.`when`(mParticleDatabaseManager.getUserAttributeSingles(mpId)).thenReturn(mapOf(key to 10))
+        Mockito
+            .`when`(mParticleDatabaseManager.setUserAttribute(Mockito.any(MParticleDBManager.UserAttributeResponse::class.java)))
+            .thenReturn(listOf(change))
+        val message = Mockito.mock(Message::class.java)
+        message.what = MessageHandler.INCREMENT_USER_ATTRIBUTE
+        message.obj = MessageManager.IncrementUserAttributeMessage(key, mpId, 5)
+
+        Mockito.mockStatic(Logger::class.java).use { logger ->
+            handler.handleMessageImpl(message)
+
+            logger.verify {
+                Logger.info(Mockito.matches("(?i)incrementing user attribute[.!?]?"))
+            }
+            logger.verifyNoMoreInteractions()
+        }
+
+        val response = ArgumentCaptor.forClass(MParticleDBManager.UserAttributeResponse::class.java)
+        Mockito.verify(mParticleDatabaseManager).setUserAttribute(response.capture())
+        Assert.assertEquals(mpId, response.value.mpId)
+        Assert.assertEquals(mapOf(key to "15"), response.value.attributeSingles)
+        Mockito.verify(mMessageManager).logUserAttributeChangeMessage(key, "15", 10, false, false, 0L, mpId)
+        Mockito.verify(checkNotNull(MParticle.getInstance()).Internal().kitManager).incrementUserAttribute(key, 5, "15", mpId)
     }
 }

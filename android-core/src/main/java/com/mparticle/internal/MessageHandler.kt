@@ -277,7 +277,7 @@ open class MessageHandler : BaseHandler {
             newValue = message.incrementBy!!.toString()
         } else if (currentValue is Number) {
             newValue = MPUtility.addNumbers(currentValue, message.incrementBy).toString()
-            Logger.info("incrementing attribute: \"${message.key}\" from: $currentValue by: ${message.incrementBy} to: $newValue")
+            Logger.info("Incrementing user attribute.")
         }
         val wrapper = MParticleDBManager.UserAttributeResponse()
         // message.key may be null, and a HashMap takes a null key, so the map is filled through a nullable-key view.
