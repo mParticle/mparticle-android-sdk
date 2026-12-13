@@ -13,6 +13,7 @@ import com.mparticle.MParticle.IdentityType
 import com.mparticle.consent.ConsentState
 import com.mparticle.identity.MParticleUser
 import com.mparticle.internal.Logger
+import com.mparticle.internal.MPUtility
 import com.mparticle.kits.KitIntegration.IdentityListener
 import com.mparticle.kits.KitIntegration.UserAttributeListener
 import java.util.LinkedList
@@ -252,10 +253,10 @@ class ApptentiveKit :
     //endregion
 
     //region Helpers
-    private fun getApptentiveLogLevel(): LogLevel =
+    internal fun getApptentiveLogLevel(): LogLevel =
         when (Logger.getMinLogLevel()) {
-            MParticle.LogLevel.VERBOSE -> LogLevel.Verbose
-            MParticle.LogLevel.DEBUG -> LogLevel.Debug
+            MParticle.LogLevel.VERBOSE -> if (MPUtility.isDevEnv()) LogLevel.Verbose else LogLevel.Info
+            MParticle.LogLevel.DEBUG -> if (MPUtility.isDevEnv()) LogLevel.Debug else LogLevel.Info
             MParticle.LogLevel.INFO -> LogLevel.Info
             MParticle.LogLevel.WARNING -> LogLevel.Warning
             MParticle.LogLevel.ERROR -> LogLevel.Error

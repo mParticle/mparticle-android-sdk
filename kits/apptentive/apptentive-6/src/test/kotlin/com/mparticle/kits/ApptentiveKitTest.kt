@@ -1,20 +1,26 @@
 package com.mparticle.kits
 
 import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.content.IntentFilter
 import android.os.Build
 import apptentive.com.android.feedback.Apptentive
 import apptentive.com.android.feedback.ApptentiveActivityInfo
+import apptentive.com.android.feedback.ApptentiveConfiguration
 import apptentive.com.android.util.InternalUseOnly
+import apptentive.com.android.util.LogLevel
 import com.mparticle.MParticle
 import com.mparticle.MParticleOptions
 import com.mparticle.identity.IdentityApi
 import com.mparticle.identity.MParticleUser
+import com.mparticle.internal.Logger
+import com.mparticle.internal.MPUtility
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.mockkStatic
+import io.mockk.slot
 import io.mockk.unmockkAll
 import io.mockk.verify
 import org.junit.After
@@ -28,6 +34,7 @@ class ApptentiveKitTest {
 
     @After
     fun tearDown() {
+        Logger.setMinLogLevel(Logger.DEFAULT_MIN_LOG_LEVEL, false)
         MParticle.setInstance(null)
         unmockkAll()
     }
@@ -410,5 +417,119 @@ class ApptentiveKitTest {
 
         verify(exactly = 0) { Apptentive.setMParticleId("1001") }
         verify(exactly = 0) { Apptentive.removeCustomPersonData(any()) }
+    }
+
+    @OptIn(InternalUseOnly::class)
+    @Test
+    fun testGetApptentiveLogLevelClampsVerboseAndDebugToInfoInProduction() {
+        mockkStatic(MPUtility::class)
+        every { MPUtility.isDevEnv() } returns false
+        val apptentiveKit = kit
+
+        Logger.setMinLogLevel(Logger.DEFAULT_MIN_LOG_LEVEL, false)
+        Assert.assertEquals(LogLevel.Info, apptentiveKit.getApptentiveLogLevel())
+
+        Logger.setMinLogLevel(MParticle.LogLevel.VERBOSE, true)
+        Assert.assertEquals(LogLevel.Info, apptentiveKit.getApptentiveLogLevel())
+
+        Logger.setMinLogLevel(MParticle.LogLevel.DEBUG, true)
+        Assert.assertEquals(LogLevel.Info, apptentiveKit.getApptentiveLogLevel())
+
+        Logger.setMinLogLevel(MParticle.LogLevel.INFO, true)
+        Assert.assertEquals(LogLevel.Info, apptentiveKit.getApptentiveLogLevel())
+
+        Logger.setMinLogLevel(MParticle.LogLevel.WARNING, true)
+        Assert.assertEquals(LogLevel.Warning, apptentiveKit.getApptentiveLogLevel())
+
+        Logger.setMinLogLevel(MParticle.LogLevel.ERROR, true)
+        Assert.assertEquals(LogLevel.Error, apptentiveKit.getApptentiveLogLevel())
+
+        Logger.setMinLogLevel(MParticle.LogLevel.NONE, true)
+        Assert.assertEquals(LogLevel.Info, apptentiveKit.getApptentiveLogLevel())
+
+        Logger.setMinLogLevel(null, true)
+        Assert.assertEquals(LogLevel.Info, apptentiveKit.getApptentiveLogLevel())
+    }
+
+    @OptIn(InternalUseOnly::class)
+    @Test
+    fun testGetApptentiveLogLevelForwardsVerboseAndDebugInDevelopment() {
+        mockkStatic(MPUtility::class)
+        every { MPUtility.isDevEnv() } returns true
+        val apptentiveKit = kit
+
+        Logger.setMinLogLevel(Logger.DEFAULT_MIN_LOG_LEVEL, false)
+        Assert.assertEquals(LogLevel.Debug, apptentiveKit.getApptentiveLogLevel())
+
+        Logger.setMinLogLevel(MParticle.LogLevel.VERBOSE, true)
+        Assert.assertEquals(LogLevel.Verbose, apptentiveKit.getApptentiveLogLevel())
+
+        Logger.setMinLogLevel(MParticle.LogLevel.DEBUG, true)
+        Assert.assertEquals(LogLevel.Debug, apptentiveKit.getApptentiveLogLevel())
+
+        Logger.setMinLogLevel(MParticle.LogLevel.INFO, true)
+        Assert.assertEquals(LogLevel.Info, apptentiveKit.getApptentiveLogLevel())
+
+        Logger.setMinLogLevel(MParticle.LogLevel.WARNING, true)
+        Assert.assertEquals(LogLevel.Warning, apptentiveKit.getApptentiveLogLevel())
+
+        Logger.setMinLogLevel(MParticle.LogLevel.ERROR, true)
+        Assert.assertEquals(LogLevel.Error, apptentiveKit.getApptentiveLogLevel())
+
+        Logger.setMinLogLevel(MParticle.LogLevel.NONE, true)
+        Assert.assertEquals(LogLevel.Info, apptentiveKit.getApptentiveLogLevel())
+
+        Logger.setMinLogLevel(null, true)
+        Assert.assertEquals(LogLevel.Info, apptentiveKit.getApptentiveLogLevel())
+    }
+
+    @OptIn(InternalUseOnly::class)
+    @Test
+    fun testOnKitCreateClampsDefaultDebugLogLevelToInfoInProduction() {
+        mockkStatic(MPUtility::class)
+        mockkObject(Apptentive)
+        every { MPUtility.isDevEnv() } returns false
+        val configSlot = slot<ApptentiveConfiguration>()
+        every { Apptentive.register(any(), capture(configSlot), any()) } returns Unit
+
+        val application = mockk<Application>(relaxed = true)
+        val context = mockk<Context>(relaxed = true)
+        every { context.applicationContext } returns application
+        Logger.setMinLogLevel(Logger.DEFAULT_MIN_LOG_LEVEL, false)
+
+        val settings =
+            mapOf(
+                "apptentiveAppKey" to "example-key",
+                "apptentiveAppSignature" to "example-signature",
+            )
+        (kit as KitIntegration).onKitCreate(settings, context)
+
+        verify(exactly = 1) { Apptentive.register(application, any(), any()) }
+        Assert.assertEquals(LogLevel.Info, configSlot.captured.logLevel)
+    }
+
+    @OptIn(InternalUseOnly::class)
+    @Test
+    fun testOnKitCreateForwardsDebugLogLevelInDevelopment() {
+        mockkStatic(MPUtility::class)
+        mockkObject(Apptentive)
+        every { MPUtility.isDevEnv() } returns true
+        val configSlot = slot<ApptentiveConfiguration>()
+        every { Apptentive.register(any(), capture(configSlot), any()) } returns Unit
+
+        val application = mockk<Application>(relaxed = true)
+        val context = mockk<Context>(relaxed = true)
+        every { context.applicationContext } returns application
+        Logger.setMinLogLevel(Logger.DEFAULT_MIN_LOG_LEVEL, false)
+
+        val settings =
+            mapOf(
+                "apptentiveAppKey" to "example-key",
+                "apptentiveAppSignature" to "example-signature",
+            )
+        (kit as KitIntegration).onKitCreate(settings, context)
+
+        verify(exactly = 1) { Apptentive.register(application, any(), any()) }
+        Assert.assertEquals(LogLevel.Debug, configSlot.captured.logLevel)
     }
 }
