@@ -9,7 +9,6 @@ import com.mparticle.MParticle
 import com.mparticle.MParticle.IdentityType
 import com.mparticle.commerce.CommerceEvent
 import com.mparticle.identity.MParticleUser
-import com.mparticle.internal.Logger
 import com.mparticle.kits.KitIntegration.ApplicationStateListener
 import com.mparticle.consent.ConsentState
 import com.mparticle.kits.KitIntegration.ModifyIdentityListener
@@ -68,9 +67,6 @@ class BranchMetricsKit :
         getSettings()[branchAppKey]
             ?.let { Branch.getAutoInstance(getContext().applicationContext, it) }
         Branch.sessionBuilder(null).withCallback(this).init()
-        if (Logger.getMinLogLevel() != MParticle.LogLevel.NONE) {
-            Branch.enableLogging()
-        }
         val sendScreenEvents = settings[FORWARD_SCREEN_VIEWS]
         mSendScreenEvents =
             sendScreenEvents != null &&

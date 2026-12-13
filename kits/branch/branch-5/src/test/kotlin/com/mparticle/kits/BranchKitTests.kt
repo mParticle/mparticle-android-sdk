@@ -6,6 +6,10 @@ import io.branch.referral.util.BranchEvent
 import org.junit.Assert
 import org.junit.Test
 import org.mockito.Mockito
+import java.io.File
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import java.util.jar.JarFile
 
 class BranchKitTests {
     private val kit: KitIntegration
@@ -50,6 +54,60 @@ class BranchKitTests {
             }
         }
         Assert.fail("$className not found as a known integration.")
+    }
+
+    @Test
+    fun testKitDoesNotToggleBranchLogging() {
+        val kitClass = BranchMetricsKit::class.java
+        val classes = File(kitClass.protectionDomain.codeSource.location.toURI())
+        // Check all compiled kit classes so moving a vendor call into a helper does not hide it.
+        val classPaths =
+            if (classes.isDirectory) {
+                classes.walkTopDown().filter { it.isFile }.map { it.relativeTo(classes).invariantSeparatorsPath }.toList()
+            } else {
+                JarFile(classes).use { jar -> jar.entries().asSequence().map { it.name }.toList() }
+            }
+        val classNames = classPaths
+            .filter { it.endsWith(".class") && !it.startsWith("META-INF/") }
+            .map { it.removeSuffix(".class").replace('/', '.') }
+            .sorted()
+        Assert.assertTrue("Missing ${kitClass.name} in compiled kit", kitClass.name in classNames)
+
+        val invocation = """\s*\d+:\s+invoke(?:static|virtual|special|interface)\s+.*// (?:InterfaceMethod|Method) """
+        val methodHandle = """\s*#\d+\s+=\s+MethodHandle\s+\d+:#\d+\s+// REF_invoke\w+ """
+        val target = """io/branch/referral/(Branch(?:\${'$'}Companion)?|BranchLogger)\.(\w+):"""
+        val vendorReference = Regex("^(?:$invocation|$methodHandle)$target")
+        val loggingMethods = setOf("enableLogging", "disableLogging", "setLoggingEnabled")
+        val toggles = disassemble(classes, classNames).lineSequence()
+            .mapNotNull { line -> vendorReference.find(line)?.groupValues?.let { it[1] to it[2] } }
+            .filter { (_, method) -> method in loggingMethods }
+            .toSet()
+        Assert.assertTrue("Kit must not change Branch logging: $toggles", toggles.isEmpty())
+    }
+
+    private fun disassemble(classes: File, classNames: List<String>): String {
+        val bin = File(System.getProperty("java.home"), "bin")
+        val javap = File(bin, "javap").takeIf { it.isFile } ?: File(bin, "javap.exe")
+        Assert.assertTrue("javap not found in $bin; run this test with a JDK", javap.isFile)
+        val process =
+            ProcessBuilder(listOf(javap.path, "-v", "-p", "-classpath", classes.path) + classNames)
+                .redirectErrorStream(true)
+                .start()
+        // Drain the pipe while the process runs; verbose output can fill it before javap exits.
+        val output = FutureTask { process.inputStream.bufferedReader().use { it.readText() } }
+        try {
+            Thread(output, "branch-kit-javap-output").apply {
+                isDaemon = true
+                start()
+            }
+            Assert.assertTrue("javap did not finish", process.waitFor(30, TimeUnit.SECONDS))
+            val disassembly = output.get(5, TimeUnit.SECONDS)
+            Assert.assertEquals(disassembly, 0, process.exitValue())
+            return disassembly
+        } finally {
+            if (process.isAlive) process.destroyForcibly()
+            output.cancel(true)
+        }
     }
 
     /**
