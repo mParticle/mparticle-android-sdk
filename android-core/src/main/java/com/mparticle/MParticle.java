@@ -1104,6 +1104,9 @@ public class MParticle {
                 }
 
                 mConfigManager.setOptOut(optOutStatus);
+                if (optOutStatus && mConfigManager.getOptedOut()) {
+                    mAppStateManager.clearScreenViewIds();
+                }
 
                 Logger.debug("Set opt-out: " + optOutStatus);
             }

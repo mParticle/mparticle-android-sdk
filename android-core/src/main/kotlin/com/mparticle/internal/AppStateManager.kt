@@ -11,7 +11,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import androidx.annotation.NonNull
 import androidx.annotation.Nullable
 import androidx.annotation.RestrictTo
 import com.mparticle.MParticle
@@ -24,6 +23,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.lang.ref.WeakReference
+import java.util.IdentityHashMap
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -70,6 +70,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
 
     var mUnitTesting: Boolean = false
     internal var clockOverrideMs: (() -> Long)? = null
+    internal var overlayActivityPredicate: ((Activity) -> Boolean)? = null
     private var mMessageManager: MessageManager? = null
     open var launchUri: Uri? = null
         set
@@ -77,15 +78,29 @@ constructor(context: Context, unitTesting: Boolean = false) {
         private set
 
     @Volatile
-    private var currentScreenViewIdValue: String? = null
-
-    @Volatile
-    private var currentScreenViewActivityHash: Int? = null
-
-    @Volatile
     private var pendingScreenViewId: PendingScreenViewId? = null
 
-    private class PendingScreenViewId(val id: String, val activityHash: Int?, val mintedAtElapsedRealtimeMs: Long)
+    private val boundScreenViewIds: MutableList<BoundScreenViewId> = ArrayList()
+    private val lastPartnerActivityByTask: MutableMap<Int, WeakReference<Activity>> = HashMap()
+    private val lastResumedActivityByTask: MutableMap<Int, WeakReference<Activity>> = HashMap()
+    private var creatingActivity: WeakReference<Activity>? = null
+    private var startingActivity: WeakReference<Activity>? = null
+    private var pausedActivity: WeakReference<Activity>? = null
+    private var pendingPausedExplicitScreenViewId: BoundScreenViewId? = null
+    private val recreatedActivities: MutableList<WeakReference<Activity>> = ArrayList()
+    private val suppressedPlacementActivities: MutableList<WeakReference<Activity>> = ArrayList()
+    private val overlayPartnerBindings: MutableList<OverlayPartnerBinding> = ArrayList()
+
+    private class OverlayPartnerBinding(
+        val overlayRef: WeakReference<Activity>,
+        val partnerRef: WeakReference<Activity>,
+        val visitId: String?,
+        val isRecognizedOverlay: Boolean,
+    )
+
+    private class BoundScreenViewId(val id: String, val activityRef: WeakReference<Activity>)
+
+    private class PendingScreenViewId(val id: String, val activityRef: WeakReference<Activity>, val mintedAtElapsedRealtimeMs: Long)
 
     init {
         mUnitTesting = unitTesting
@@ -122,56 +137,390 @@ constructor(context: Context, unitTesting: Boolean = false) {
                     SystemClock.elapsedRealtime()
                 }
 
-    private fun currentActivityIdentityHash(): Int? = currentActivity?.get()?.let { System.identityHashCode(it) }
+    private fun isOverlayClassName(className: String): Boolean = className == "com.rokt.roktsdk.ui.overlay.RoktModalActivity" ||
+        className == "com.rokt.roktsdk.payment.paypal.PayPalRedirectActivity" ||
+        className == "com.rokt.payment.extension.RoktStripePaymentActivity" ||
+        className.startsWith("com.rokt.roktsdk.") ||
+        className.startsWith("com.rokt.payment.")
 
-    private fun isPendingScreenViewIdValid(pending: PendingScreenViewId, activityHash: Int?, nowMs: Long): Boolean {
+    internal fun isOverlayActivity(activity: Activity): Boolean {
+        overlayActivityPredicate?.let { return it(activity) }
+        return isOverlayClassName(activity.javaClass.name)
+    }
+
+    private fun isNestedOverlayFlowClassName(className: String): Boolean =
+        className.startsWith("com.stripe.android.") || className.startsWith("com.google.android.gms.wallet.")
+
+    private fun isLiveBoundOverlayClassNameForPartner(partner: Activity, className: String): Boolean {
+        val iterator = overlayPartnerBindings.iterator()
+        while (iterator.hasNext()) {
+            val binding = iterator.next()
+            val existingOverlay = binding.overlayRef.get()
+            val existingPartner = binding.partnerRef.get()
+            if (existingOverlay == null || existingPartner == null) {
+                iterator.remove()
+            } else if (existingPartner === partner && !existingOverlay.isFinishing) {
+                if (existingOverlay.javaClass.name == className || existingOverlay.componentName?.className == className) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun isNestedOverlayFlowActivity(activity: Activity, partner: Activity): Boolean {
+        if (isNestedOverlayFlowClassName(activity.javaClass.name)) {
+            return true
+        }
+        val componentClassName = activity.componentName?.className?.takeIf { it.isNotBlank() }
+        if (componentClassName != null && isNestedOverlayFlowClassName(componentClassName)) {
+            return true
+        }
+        val callerClassName = activity.callingActivity?.className?.takeIf { it.isNotBlank() } ?: return false
+        return isOverlayClassName(callerClassName) || isLiveBoundOverlayClassNameForPartner(partner, callerClassName)
+    }
+
+    private fun isPendingScreenViewIdValid(pending: PendingScreenViewId, activity: Activity, nowMs: Long): Boolean {
         val elapsedMs = nowMs - pending.mintedAtElapsedRealtimeMs
         if (elapsedMs < 0L || elapsedMs > PENDING_SCREEN_VIEW_ID_TTL_MS) {
             return false
         }
-        return pending.activityHash == null || pending.activityHash == activityHash
+        return pending.activityRef.get() === activity
     }
 
-    private fun clearScreenViewIds() {
+    private fun addWeakActivity(list: MutableList<WeakReference<Activity>>, activity: Activity) {
+        val iterator = list.iterator()
+        var present = false
+        while (iterator.hasNext()) {
+            val existing = iterator.next().get()
+            if (existing == null) {
+                iterator.remove()
+            } else if (existing === activity) {
+                present = true
+            }
+        }
+        if (!present) {
+            list.add(WeakReference(activity))
+        }
+    }
+
+    private fun containsWeakActivity(list: MutableList<WeakReference<Activity>>, activity: Activity): Boolean {
+        val iterator = list.iterator()
+        while (iterator.hasNext()) {
+            val existing = iterator.next().get()
+            if (existing == null) {
+                iterator.remove()
+            } else if (existing === activity) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun removeWeakActivity(list: MutableList<WeakReference<Activity>>, activity: Activity): Boolean {
+        val iterator = list.iterator()
+        var removed = false
+        while (iterator.hasNext()) {
+            val existing = iterator.next().get()
+            if (existing == null) {
+                iterator.remove()
+            } else if (existing === activity) {
+                iterator.remove()
+                removed = true
+            }
+        }
+        return removed
+    }
+
+    private fun bindOverlayToPartner(overlay: Activity, partner: Activity, inheritedVisitId: String? = null) {
+        val isRecognizedOverlay = isOverlayActivity(overlay)
+        val iterator = overlayPartnerBindings.iterator()
+        while (iterator.hasNext()) {
+            val binding = iterator.next()
+            val existingOverlay = binding.overlayRef.get()
+            if (existingOverlay == null) {
+                iterator.remove()
+            } else if (existingOverlay === overlay) {
+                return
+            }
+        }
+        val visitId = getBoundScreenViewId(partner) ?: inheritedVisitId
+        overlayPartnerBindings.add(
+            OverlayPartnerBinding(
+                WeakReference(overlay),
+                WeakReference(partner),
+                visitId,
+                isRecognizedOverlay,
+            ),
+        )
+    }
+
+    private fun lookupOverlayBinding(overlay: Activity): OverlayPartnerBinding? {
+        var matched: OverlayPartnerBinding? = null
+        val iterator = overlayPartnerBindings.iterator()
+        while (iterator.hasNext()) {
+            val binding = iterator.next()
+            val existingOverlay = binding.overlayRef.get()
+            if (existingOverlay == null) {
+                iterator.remove()
+            } else if (existingOverlay === overlay) {
+                matched = binding
+            }
+        }
+        if (matched != null && !matched.isRecognizedOverlay) {
+            val partner = matched.partnerRef.get()
+            if (partner == null || !hasLiveRecognizedOverlayBindingForPartner(partner)) {
+                removeOverlayBindingForOverlay(overlay)
+                return null
+            }
+        }
+        return matched
+    }
+
+    private fun hasLiveRecognizedOverlayBindingForPartner(partner: Activity): Boolean {
+        val iterator = overlayPartnerBindings.iterator()
+        while (iterator.hasNext()) {
+            val binding = iterator.next()
+            val existingOverlay = binding.overlayRef.get()
+            val existingPartner = binding.partnerRef.get()
+            if (existingOverlay == null || existingPartner == null) {
+                iterator.remove()
+            } else if (existingPartner === partner && binding.isRecognizedOverlay && !existingOverlay.isFinishing) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun pruneOrphanedInferredOverlayBindings() {
+        val partnersWithRecognizedOverlay = IdentityHashMap<Activity, Boolean>()
+        val iterator = overlayPartnerBindings.iterator()
+        while (iterator.hasNext()) {
+            val binding = iterator.next()
+            val existingOverlay = binding.overlayRef.get()
+            val existingPartner = binding.partnerRef.get()
+            if (existingOverlay == null || existingPartner == null) {
+                iterator.remove()
+            } else if (binding.isRecognizedOverlay && !existingOverlay.isFinishing) {
+                partnersWithRecognizedOverlay[existingPartner] = true
+            }
+        }
+        val pruneIterator = overlayPartnerBindings.iterator()
+        while (pruneIterator.hasNext()) {
+            val binding = pruneIterator.next()
+            if (!binding.isRecognizedOverlay) {
+                val existingPartner = binding.partnerRef.get()
+                if (existingPartner == null || !partnersWithRecognizedOverlay.containsKey(existingPartner)) {
+                    pruneIterator.remove()
+                }
+            }
+        }
+    }
+
+    private fun removeOverlayBindingForOverlay(overlay: Activity) {
+        var removedRecognizedOverlay = false
+        val iterator = overlayPartnerBindings.iterator()
+        while (iterator.hasNext()) {
+            val binding = iterator.next()
+            val existingOverlay = binding.overlayRef.get()
+            if (existingOverlay == null || existingOverlay === overlay) {
+                if (binding.isRecognizedOverlay) {
+                    removedRecognizedOverlay = true
+                }
+                iterator.remove()
+            }
+        }
+        if (removedRecognizedOverlay) {
+            pruneOrphanedInferredOverlayBindings()
+        }
+    }
+
+    private fun removeOverlayBindings(activity: Activity) {
+        var removedRecognizedOverlay = false
+        val iterator = overlayPartnerBindings.iterator()
+        while (iterator.hasNext()) {
+            val binding = iterator.next()
+            val existingOverlay = binding.overlayRef.get()
+            val existingPartner = binding.partnerRef.get()
+            if (existingOverlay == null || existingOverlay === activity || existingPartner == null || existingPartner === activity) {
+                if (binding.isRecognizedOverlay) {
+                    removedRecognizedOverlay = true
+                }
+                iterator.remove()
+            }
+        }
+        if (removedRecognizedOverlay) {
+            pruneOrphanedInferredOverlayBindings()
+        }
+    }
+
+    private fun putBoundScreenViewId(activity: Activity, id: String) {
+        val iterator = boundScreenViewIds.iterator()
+        while (iterator.hasNext()) {
+            val existing = iterator.next().activityRef.get()
+            if (existing == null || existing === activity) {
+                iterator.remove()
+            }
+        }
+        boundScreenViewIds.add(BoundScreenViewId(id, WeakReference(activity)))
+    }
+
+    private fun getBoundScreenViewId(activity: Activity): String? {
+        val iterator = boundScreenViewIds.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            val existing = entry.activityRef.get()
+            if (existing == null) {
+                iterator.remove()
+            } else if (existing === activity) {
+                return entry.id
+            }
+        }
+        return null
+    }
+
+    private fun removeBoundScreenViewId(activity: Activity) {
+        val iterator = boundScreenViewIds.iterator()
+        while (iterator.hasNext()) {
+            val existing = iterator.next().activityRef.get()
+            if (existing == null || existing === activity) {
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun isOverlayOrNestedOverlay(activity: Activity): Boolean = isOverlayActivity(activity) || lookupOverlayBinding(activity) != null
+
+    private fun removeLastPartnerActivity(activity: Activity) {
+        val iterator = lastPartnerActivityByTask.entries.iterator()
+        while (iterator.hasNext()) {
+            val existing = iterator.next().value.get()
+            if (existing == null || existing === activity) {
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun removeLastResumedActivity(activity: Activity) {
+        val iterator = lastResumedActivityByTask.entries.iterator()
+        while (iterator.hasNext()) {
+            val existing = iterator.next().value.get()
+            if (existing == null || existing === activity) {
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun isScreenViewIdBlockedByConfig(): Boolean = mConfigManager?.isEnabled == false || mConfigManager?.optedOut == true
+
+    @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+    fun clearScreenViewIds() {
         synchronized(this) {
-            currentScreenViewIdValue = null
-            currentScreenViewActivityHash = null
+            boundScreenViewIds.clear()
             pendingScreenViewId = null
+            pendingPausedExplicitScreenViewId = null
+            overlayPartnerBindings.clear()
+        }
+    }
+
+    @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+    fun clearAllScreenViewState() {
+        synchronized(this) {
+            boundScreenViewIds.clear()
+            pendingScreenViewId = null
+            lastPartnerActivityByTask.clear()
+            lastResumedActivityByTask.clear()
+            creatingActivity = null
+            startingActivity = null
+            pausedActivity = null
+            pendingPausedExplicitScreenViewId = null
+            recreatedActivities.clear()
+            suppressedPlacementActivities.clear()
+            overlayPartnerBindings.clear()
         }
     }
 
     private fun clearScreenViewIdsOnSessionStart() {
         synchronized(this) {
             val nowMs = time
-            val activityHash = currentActivityIdentityHash()
+            val activeActivity = currentActivity?.get()
             val pending = pendingScreenViewId
-            if (pending != null && isPendingScreenViewIdValid(pending, activityHash, nowMs)) {
-                if (currentScreenViewIdValue != pending.id) {
-                    currentScreenViewIdValue = null
-                    currentScreenViewActivityHash = null
+            if (pending != null && activeActivity != null && isPendingScreenViewIdValid(pending, activeActivity, nowMs)) {
+                val activeBound = getBoundScreenViewId(activeActivity)
+                boundScreenViewIds.clear()
+                if (activeBound == pending.id) {
+                    boundScreenViewIds.add(BoundScreenViewId(pending.id, WeakReference(activeActivity)))
                 }
             } else {
-                currentScreenViewIdValue = null
-                currentScreenViewActivityHash = null
+                boundScreenViewIds.clear()
                 pendingScreenViewId = null
             }
         }
     }
 
-    // Binds pre-resume IDs to this Activity; an ID bound to another Activity survives so it returns after an overlay closes.
     private fun reconcileScreenViewIdsOnActivityResumed(activity: Activity?) {
-        val resumedActivityHash = activity?.let { System.identityHashCode(it) } ?: return
+        if (activity == null) {
+            return
+        }
         synchronized(this) {
+            if (creatingActivity?.get() === activity) {
+                creatingActivity = null
+            }
+            if (startingActivity?.get() === activity) {
+                startingActivity = null
+            }
+            pausedActivity = null
+            val pendingPausedExplicit = pendingPausedExplicitScreenViewId
+            pendingPausedExplicitScreenViewId = null
+            if (pendingPausedExplicit != null && pendingPausedExplicit.activityRef.get() === activity && !isOverlayActivity(activity)) {
+                removeOverlayBindingForOverlay(activity)
+                if (pendingScreenViewId?.activityRef?.get() === activity) {
+                    pendingScreenViewId = null
+                }
+                removeWeakActivity(suppressedPlacementActivities, activity)
+                removeWeakActivity(recreatedActivities, activity)
+                putBoundScreenViewId(activity, pendingPausedExplicit.id)
+            }
+            val nowMs = time
             val pending = pendingScreenViewId
             if (pending != null) {
-                if (!isPendingScreenViewIdValid(pending, resumedActivityHash, time)) {
+                val elapsedMs = nowMs - pending.mintedAtElapsedRealtimeMs
+                if (elapsedMs < 0L || elapsedMs > PENDING_SCREEN_VIEW_ID_TTL_MS || pending.activityRef.get() == null) {
                     pendingScreenViewId = null
-                } else if (pending.activityHash == null) {
-                    pendingScreenViewId = PendingScreenViewId(pending.id, resumedActivityHash, pending.mintedAtElapsedRealtimeMs)
                 }
             }
-            if (currentScreenViewIdValue != null && currentScreenViewActivityHash == null) {
-                currentScreenViewActivityHash = resumedActivityHash
+            val previousPartner = lastPartnerActivityByTask[activity.taskId]?.get()
+            val previousResumed = lastResumedActivityByTask[activity.taskId]?.get()
+            val previousResumedOverlayBinding = previousResumed?.let { lookupOverlayBinding(it) }
+            val overlayPartner = previousResumedOverlayBinding?.partnerRef?.get() ?: previousPartner
+            val resumedFromOverlay =
+                overlayPartner != null &&
+                    hasLiveRecognizedOverlayBindingForPartner(overlayPartner) &&
+                    activity !== overlayPartner &&
+                    activity !== previousPartner &&
+                    previousResumed !== overlayPartner &&
+                    isNestedOverlayFlowActivity(activity, overlayPartner) &&
+                    getBoundScreenViewId(activity) == null &&
+                    !containsWeakActivity(suppressedPlacementActivities, activity)
+            lastResumedActivityByTask[activity.taskId] = WeakReference(activity)
+            if (isOverlayActivity(activity) || lookupOverlayBinding(activity) != null || resumedFromOverlay) {
+                if (overlayPartner != null) {
+                    bindOverlayToPartner(activity, overlayPartner, previousResumedOverlayBinding?.visitId)
+                }
+                return
+            }
+            if (previousPartner != null && previousPartner !== activity) {
+                removeBoundScreenViewId(previousPartner)
+                removeWeakActivity(suppressedPlacementActivities, previousPartner)
+            }
+            lastPartnerActivityByTask[activity.taskId] = WeakReference(activity)
+            val isRecreated = removeWeakActivity(recreatedActivities, activity)
+            if (isRecreated) {
+                addWeakActivity(suppressedPlacementActivities, activity)
+            }
+            val currentPending = pendingScreenViewId
+            if (currentPending != null && currentPending.activityRef.get() !== activity) {
+                pendingScreenViewId = null
             }
         }
     }
@@ -181,78 +530,171 @@ constructor(context: Context, unitTesting: Boolean = false) {
      *
      * Supported ordering:
      * - Multi-Activity apps: placements called before or after `MParticle.logScreen` on the same
-     *   Activity instance share one `screen_view_id` within the 2,000 ms pending window.
-     * - Single-Activity apps (Fragment or Compose navigation): the app-facing contract is to call
-     *   `MParticle.logScreen` on screen entry before `selectPlacements` ([reservePendingScreenViewId]
-     *   is an internal library-group hook for SDK navigation integrations).
-     * - Configuration changes (rotation, theme, locale): recreating an Activity gives it a new
-     *   instance identity that no longer matches the previous ID, so apps that re-request placements
-     *   after recreation must also re-log the screen.
+     *   resumed Activity instance share one `screen_view_id` within the 2,000 ms pending window.
+     * - Single-Activity apps (Fragment or Compose navigation): every destination shares the
+     *   Activity's binding, so the app-facing contract is to call `MParticle.logScreen` on every
+     *   destination entry, including back navigation, before `selectPlacements`
+     *   ([reservePendingScreenViewId] is an internal library-group hook for SDK navigation
+     *   integrations).
+     * - Early calls before an Activity is resumed and Activity recreations (rotation, theme, locale):
+     *   unbound calls omit SDK-inferred IDs, and recreated Activity instances never inherit the
+     *   previous instance's ID or mint a placement-only replacement until a positively identified
+     *   screen entry occurs.
      */
     @Nullable
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
-    open fun getCurrentScreenViewId(): String? = currentScreenViewIdValue
+    open fun getCurrentScreenViewId(): String? = synchronized(this) {
+        val activeActivity = currentActivity?.get() ?: return null
+        getBoundScreenViewId(activeActivity)
+    }
 
-    @NonNull
+    @Nullable
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
-    open fun reservePendingScreenViewId(): String = synchronized(this) {
+    open fun reservePendingScreenViewId(): String? = synchronized(this) {
+        if (isScreenViewIdBlockedByConfig()) {
+            return null
+        }
+        val activeActivity = currentActivity?.get() ?: return null
+        if (isOverlayActivity(activeActivity)) {
+            return null
+        }
+        removeOverlayBindingForOverlay(activeActivity)
+        val previousPartner = lastPartnerActivityByTask[activeActivity.taskId]?.get()
+        if (previousPartner != null && previousPartner !== activeActivity) {
+            removeBoundScreenViewId(previousPartner)
+            removeWeakActivity(suppressedPlacementActivities, previousPartner)
+        }
         val nowMs = time
-        val activityHash = currentActivityIdentityHash()
+        lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
+        removeWeakActivity(suppressedPlacementActivities, activeActivity)
+        removeWeakActivity(recreatedActivities, activeActivity)
         val existing = pendingScreenViewId
-        if (existing != null && isPendingScreenViewIdValid(existing, activityHash, nowMs)) {
+        if (existing != null && isPendingScreenViewIdValid(existing, activeActivity, nowMs)) {
             return existing.id
         }
         val minted = UUID.randomUUID().toString()
-        pendingScreenViewId = PendingScreenViewId(minted, activityHash, nowMs)
-        currentScreenViewIdValue = null
-        currentScreenViewActivityHash = null
+        pendingScreenViewId = PendingScreenViewId(minted, WeakReference(activeActivity), nowMs)
+        removeBoundScreenViewId(activeActivity)
         minted
     }
 
-    @NonNull
+    @Nullable
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
     @JvmOverloads
-    open fun mintOrAdoptScreenViewId(callerScreenViewId: String? = null): String = synchronized(this) {
+    open fun mintOrAdoptScreenViewId(callerScreenViewId: String? = null): String? = synchronized(this) {
+        if (isScreenViewIdBlockedByConfig()) {
+            return null
+        }
         val nowMs = time
-        val activityHash = currentActivityIdentityHash()
+        val nonBlankCallerId = callerScreenViewId?.takeIf { it.isNotBlank() && it.length <= Constants.LIMIT_ATTR_VALUE }
+        val activeActivity = currentActivity?.get()
+        if (activeActivity == null) {
+            val earlyActivity = startingActivity?.get() ?: creatingActivity?.get()
+            if (earlyActivity != null) {
+                if (!isOverlayActivity(earlyActivity)) {
+                    if (pendingScreenViewId?.activityRef?.get() === earlyActivity) {
+                        pendingScreenViewId = null
+                    }
+                    if (nonBlankCallerId != null) {
+                        removeWeakActivity(suppressedPlacementActivities, earlyActivity)
+                        removeWeakActivity(recreatedActivities, earlyActivity)
+                        putBoundScreenViewId(earlyActivity, nonBlankCallerId)
+                    } else {
+                        addWeakActivity(suppressedPlacementActivities, earlyActivity)
+                        removeBoundScreenViewId(earlyActivity)
+                    }
+                }
+            } else {
+                val transitioningActivity = pausedActivity?.get()
+                if (transitioningActivity != null && !transitioningActivity.isFinishing && !isOverlayActivity(transitioningActivity)) {
+                    if (pendingScreenViewId?.activityRef?.get() === transitioningActivity) {
+                        pendingScreenViewId = null
+                    }
+                    if (nonBlankCallerId != null) {
+                        pendingPausedExplicitScreenViewId = BoundScreenViewId(nonBlankCallerId, WeakReference(transitioningActivity))
+                    } else {
+                        if (pendingPausedExplicitScreenViewId?.activityRef?.get() === transitioningActivity) {
+                            pendingPausedExplicitScreenViewId = null
+                        }
+                        addWeakActivity(suppressedPlacementActivities, transitioningActivity)
+                        removeBoundScreenViewId(transitioningActivity)
+                    }
+                }
+            }
+            return nonBlankCallerId
+        }
+        if (isOverlayActivity(activeActivity)) {
+            return nonBlankCallerId
+        }
+        removeOverlayBindingForOverlay(activeActivity)
+        val previousPartner = lastPartnerActivityByTask[activeActivity.taskId]?.get()
+        if (previousPartner != null && previousPartner !== activeActivity) {
+            removeBoundScreenViewId(previousPartner)
+            removeWeakActivity(suppressedPlacementActivities, previousPartner)
+        }
         val pending = pendingScreenViewId
         pendingScreenViewId = null
-        val nonBlankCallerId = callerScreenViewId?.takeIf { it.isNotBlank() && it.length <= Constants.LIMIT_ATTR_VALUE }
+        lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
+        removeWeakActivity(suppressedPlacementActivities, activeActivity)
+        removeWeakActivity(recreatedActivities, activeActivity)
         val resolved =
             if (nonBlankCallerId != null) {
                 nonBlankCallerId
-            } else if (pending != null && isPendingScreenViewIdValid(pending, activityHash, nowMs)) {
+            } else if (pending != null && isPendingScreenViewIdValid(pending, activeActivity, nowMs)) {
                 pending.id
             } else {
                 UUID.randomUUID().toString()
             }
-        currentScreenViewIdValue = resolved
-        currentScreenViewActivityHash = activityHash
+        putBoundScreenViewId(activeActivity, resolved)
         resolved
     }
 
-    @NonNull
+    /**
+     * Returns the active Activity's `screen_view_id` for placement correlation, minting one if none
+     * is bound yet. In single-Activity apps (Fragment or Compose navigation), every destination
+     * shares the Activity's binding; call `MParticle.logScreen` on every destination entry,
+     * including back navigation, before requesting placements.
+     */
+    @Nullable
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
-    open fun getOrCreateScreenViewIdForPlacement(): String = synchronized(this) {
+    open fun getOrCreateScreenViewIdForPlacement(): String? = synchronized(this) {
+        if (isScreenViewIdBlockedByConfig()) {
+            return null
+        }
         val nowMs = time
-        val activityHash = currentActivityIdentityHash()
+        val activeActivity = currentActivity?.get() ?: return null
+        if (isOverlayOrNestedOverlay(activeActivity)) {
+            return lookupOverlayBinding(activeActivity)?.visitId
+        }
+        if (containsWeakActivity(suppressedPlacementActivities, activeActivity)) {
+            return null
+        }
+        if (removeWeakActivity(recreatedActivities, activeActivity)) {
+            addWeakActivity(suppressedPlacementActivities, activeActivity)
+            return null
+        }
+        val previousPartner = lastPartnerActivityByTask[activeActivity.taskId]?.get()
+        if (previousPartner != null && previousPartner !== activeActivity) {
+            removeBoundScreenViewId(previousPartner)
+            removeWeakActivity(suppressedPlacementActivities, previousPartner)
+        }
         val pending = pendingScreenViewId
         if (pending != null) {
-            if (isPendingScreenViewIdValid(pending, activityHash, nowMs)) {
-                currentScreenViewIdValue = pending.id
-                currentScreenViewActivityHash = activityHash ?: pending.activityHash
+            if (isPendingScreenViewIdValid(pending, activeActivity, nowMs)) {
+                lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
+                putBoundScreenViewId(activeActivity, pending.id)
                 return pending.id
             }
             pendingScreenViewId = null
         }
-        val current = currentScreenViewIdValue
-        if (current != null && currentScreenViewActivityHash == activityHash) {
-            return current
+        getBoundScreenViewId(activeActivity)?.let {
+            lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
+            return it
         }
         val minted = UUID.randomUUID().toString()
-        pendingScreenViewId = PendingScreenViewId(minted, activityHash, nowMs)
-        currentScreenViewIdValue = minted
-        currentScreenViewActivityHash = activityHash
+        lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
+        pendingScreenViewId = PendingScreenViewId(minted, WeakReference(activeActivity), nowMs)
+        putBoundScreenViewId(activeActivity, minted)
         minted
     }
 
@@ -351,9 +793,18 @@ constructor(context: Context, unitTesting: Boolean = false) {
         try {
             mPreferences.edit().putBoolean(Constants.PrefKeys.CRASHED_IN_FOREGROUND, false).apply()
             mLastStoppedTime = AtomicLong(time)
-            if (currentActivity != null && activity === currentActivity?.get()) {
+            val wasCurrent = currentActivity != null && activity === currentActivity?.get()
+            if (wasCurrent) {
                 currentActivity?.clear()
                 currentActivity = null
+            }
+            synchronized(this) {
+                if (wasCurrent) {
+                    pausedActivity = WeakReference(activity)
+                }
+                if (activity.isFinishing) {
+                    removeOverlayBindingForOverlay(activity)
+                }
             }
 
             delayedBackgroundCheckHandler.postDelayed(
@@ -485,24 +936,63 @@ constructor(context: Context, unitTesting: Boolean = false) {
     }
 
     fun onActivityCreated(activity: Activity?, savedInstanceState: Bundle?) {
+        if (activity != null) {
+            synchronized(this) {
+                creatingActivity = WeakReference(activity)
+                startingActivity = null
+                pausedActivity = null
+                pendingPausedExplicitScreenViewId = null
+                if (savedInstanceState != null) {
+                    addWeakActivity(recreatedActivities, activity)
+                    if (isOverlayActivity(activity)) {
+                        val previousPartner = lastPartnerActivityByTask[activity.taskId]?.get()
+                        if (previousPartner != null && previousPartner !== activity) {
+                            bindOverlayToPartner(activity, previousPartner)
+                        }
+                    }
+                }
+            }
+        }
         val instance = MParticle.getInstance()
         instance?.Internal()?.kitManager?.onActivityCreated(activity, savedInstanceState)
     }
 
     fun onActivityStarted(activity: Activity?) {
+        if (activity != null) {
+            synchronized(this) {
+                startingActivity = WeakReference(activity)
+                creatingActivity = null
+                pausedActivity = null
+                pendingPausedExplicitScreenViewId = null
+            }
+        }
         val instance = MParticle.getInstance()
         instance?.Internal()?.kitManager?.onActivityStarted(activity)
     }
 
     fun onActivityStopped(activity: Activity?) {
+        if (activity != null) {
+            synchronized(this) {
+                if (pausedActivity?.get() === activity) {
+                    pausedActivity = null
+                }
+                if (pendingPausedExplicitScreenViewId?.activityRef?.get() === activity) {
+                    pendingPausedExplicitScreenViewId = null
+                }
+            }
+        }
         val instance = MParticle.getInstance()
         instance?.Internal()?.kitManager?.onActivityStopped(activity)
     }
 
     private fun logBackgrounded() {
-        clearScreenViewIds()
         val instance = MParticle.getInstance()
         if (instance != null) {
+            synchronized(this) {
+                pendingScreenViewId = null
+                pausedActivity = null
+                pendingPausedExplicitScreenViewId = null
+            }
             logStateTransition(Constants.StateTransitionType.STATE_TRANS_BG, currentActivityName)
             instance.Internal().kitManager.onApplicationBackground()
             currentActivityName = null
@@ -526,7 +1016,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
         lifecycleCallbacks?.let { (mContext as Application).unregisterActivityLifecycleCallbacks(it) }
         lifecycleCallbacks = null
         delayedBackgroundCheckHandler.removeCallbacksAndMessages(null)
-        clearScreenViewIds()
+        clearAllScreenViewState()
         mInitialized = false
     }
 
@@ -571,6 +1061,31 @@ constructor(context: Context, unitTesting: Boolean = false) {
     }
 
     fun onActivityDestroyed(activity: Activity?) {
+        if (activity != null) {
+            synchronized(this) {
+                if (creatingActivity?.get() === activity) {
+                    creatingActivity = null
+                }
+                if (startingActivity?.get() === activity) {
+                    startingActivity = null
+                }
+                if (pausedActivity?.get() === activity) {
+                    pausedActivity = null
+                }
+                if (pendingPausedExplicitScreenViewId?.activityRef?.get() === activity) {
+                    pendingPausedExplicitScreenViewId = null
+                }
+                removeWeakActivity(recreatedActivities, activity)
+                removeWeakActivity(suppressedPlacementActivities, activity)
+                removeOverlayBindings(activity)
+                removeLastPartnerActivity(activity)
+                removeLastResumedActivity(activity)
+                removeBoundScreenViewId(activity)
+                if (pendingScreenViewId?.activityRef?.get() === activity) {
+                    pendingScreenViewId = null
+                }
+            }
+        }
         val instance = MParticle.getInstance()
         instance?.Internal()?.kitManager?.onActivityDestroyed(activity)
     }
