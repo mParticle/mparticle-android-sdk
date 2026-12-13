@@ -61,14 +61,6 @@ subprojects {
                 // a device; the next stage of the pilot takes them.
                 excludeTestsMatching 'com.mparticle.startup.StartupTest'
                 excludeTestsMatching 'com.mparticle.LegacyStartupTest'
-                if (robolectricSdk == '35') {
-                    // API 28 runs everything, as the emulator jobs do; API 35 runs a sample: the database, commerce,
-                    // kit-base and Firebase-detection cases, with the unit tests in those packages.
-                    includeTestsMatching 'com.mparticle.internal.database.*'
-                    includeTestsMatching 'com.mparticle.commerce.CommerceApiTest'
-                    includeTestsMatching 'com.mparticle.kits.*'
-                    includeTestsMatching 'com.mparticle.MPUtilityVariantTest'
-                }
             }
         }
     }

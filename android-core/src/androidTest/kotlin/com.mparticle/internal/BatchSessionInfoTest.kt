@@ -7,6 +7,7 @@ import com.mparticle.MParticle
 import com.mparticle.MParticleOptions
 import com.mparticle.networking.Matcher
 import com.mparticle.testutils.BaseCleanStartedEachTest
+import com.mparticle.testutils.MPLatch
 import org.junit.Test
 import org.junit.runner.RunWith
 import kotlin.test.assertEquals
@@ -35,13 +36,13 @@ class BatchSessionInfoTest : BaseCleanStartedEachTest() {
         }
 
         AccessUtils.awaitMessageHandler()
-        MParticle.getInstance()?.Internal()?.apply {
-            val sessionId = appStateManager.fetchSession().mSessionID
-            appStateManager.endSession()
-            appStateManager.ensureActiveSession()
-            InstallReferrerHelper.setInstallReferrer(mContext, "222")
-            assertNotEquals(sessionId, appStateManager.fetchSession().mSessionID)
-        }
+        val internal = requireNotNull(MParticle.getInstance()?.Internal())
+        val firstSessionId = internal.appStateManager.fetchSession().mSessionID
+        internal.appStateManager.endSession()
+        internal.appStateManager.ensureActiveSession()
+        InstallReferrerHelper.setInstallReferrer(mContext, "222")
+        val secondSessionId = internal.appStateManager.fetchSession().mSessionID
+        assertNotEquals(firstSessionId, secondSessionId)
 
         var messageCount = 0
         MParticle.getInstance()?.upload()
@@ -63,17 +64,53 @@ class BatchSessionInfoTest : BaseCleanStartedEachTest() {
             },
         )
 
-        MParticle.getInstance()?.apply {
-            logEvent(MPEvent.Builder("1").build())
-            upload()
-        }
+        val secondSessionEventName = "second_session_event"
+        val secondSessionLatch = MPLatch(1)
         mServer.waitForVerify(
             Matcher(mServer.Endpoints().getEventsUrl()).bodyMatch {
                 val version =
                     it.getJSONObject("ai").getString(Constants.MessageKey.INSTALL_REFERRER)
-                assertEquals("222", version)
-                true
+                val messages = it.optJSONArray("msgs")
+                var hasSecondSessionEvent = false
+                var hasFirstSessionMessage = false
+                if (messages != null) {
+                    for (i in 0 until messages.length()) {
+                        val message = messages.getJSONObject(i)
+                        val type = message.optString(Constants.MessageKey.TYPE)
+                        val msgSessionId =
+                            if (type == Constants.MessageType.SESSION_START) {
+                                message.optString(Constants.MessageKey.ID)
+                            } else {
+                                message.optString(Constants.MessageKey.SESSION_ID)
+                            }
+                        if (msgSessionId == firstSessionId) {
+                            hasFirstSessionMessage = true
+                        }
+                        if (type == Constants.MessageType.EVENT &&
+                            message.optString(Constants.MessageKey.NAME) == secondSessionEventName &&
+                            msgSessionId == secondSessionId
+                        ) {
+                            hasSecondSessionEvent = true
+                        }
+                    }
+                }
+                if (hasSecondSessionEvent) {
+                    assertEquals("222", version)
+                    true
+                } else {
+                    if (hasFirstSessionMessage) {
+                        assertEquals("111", version)
+                    }
+                    MParticle.getInstance()?.upload()
+                    false
+                }
             },
+            secondSessionLatch,
         )
+        MParticle.getInstance()?.apply {
+            logEvent(MPEvent.Builder(secondSessionEventName).build())
+            upload()
+        }
+        secondSessionLatch.await()
     }
 }

@@ -95,8 +95,8 @@ JDK 17 — `gradle.properties` sets `JAVA_VERSION` and every CI job installs Zul
 - Instrumented tests — `./gradlew :android-core:cAT :android-kit-base:cAT --stacktrace`, needs an
   API 28 emulator
 - Instrumented tests on the JVM (Robolectric pilot, no emulator) —
-  `./gradlew -Probolectric=28 :android-core:testDebugUnitTest :android-kit-base:testDebugUnitTest :testutils:testDebugUnitTest`;
-  `-Probolectric=35` runs a sample. `gradle/robolectric/robolectric.gradle` says what it runs and skips.
+  `./gradlew -Probolectric=28 :android-core:testDebugUnitTest :android-kit-base:testDebugUnitTest :testutils:testDebugUnitTest`
+  (or `-Probolectric=35` for API 35). `gradle/robolectric/robolectric.gradle` says what it runs and skips.
 - Kit unit tests — `./gradlew -p kits testRelease -c ../settings-kits.gradle -Pmparticle.kit.mparticleFromMavenLocalOnly=true`
 - Everything trunk gates — `trunk check`
 
