@@ -39,15 +39,18 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
             val resolved = resolveRoktKit()
             if (resolved != null) {
                 val (kitIntegration, roktListener) = resolved
+                val attributesCopy = HashMap(attributes)
+                val capturedScreenViewId = captureScreenViewId(attributesCopy, kitIntegration.configuration)
                 RoktKitRequestHelper.selectPlacements(
                     kitIntegration = kitIntegration,
                     roktListener = roktListener,
                     viewName = identifier,
-                    attributes = HashMap(attributes),
+                    attributes = attributesCopy,
                     placeHolders = embeddedViews,
                     fontTypefaces = fontTypefaces,
                     config = config,
                     options = buildPlacementOptions(),
+                    capturedScreenViewId = capturedScreenViewId,
                 )
             } else {
                 Logger.warning("Rokt Kit is not available. Make sure the Rokt Kit is included in your app.")
@@ -111,12 +114,15 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
             val resolved = resolveRoktKit()
             if (resolved != null) {
                 val (kitIntegration, roktListener) = resolved
+                val attributesCopy = HashMap(attributes)
+                val capturedScreenViewId = captureScreenViewId(attributesCopy, kitIntegration.configuration)
                 RoktKitRequestHelper.selectShoppableAds(
                     kitIntegration = kitIntegration,
                     roktListener = roktListener,
                     viewName = identifier,
-                    attributes = HashMap(attributes),
+                    attributes = attributesCopy,
                     config = config,
+                    capturedScreenViewId = capturedScreenViewId,
                 )
             } else {
                 Logger.warning("Rokt Kit is not available. Make sure the Rokt Kit is included in your app.")
@@ -165,6 +171,7 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
     fun clearSession() {
         MParticle.logRoktApiUsage("ROKT_CLEAR_SESSION")
         if (isEnabled()) {
+            RoktKit.bumpRoktSessionGeneration()
             resolveRoktKit()?.second?.clearSession()
         }
     }
@@ -185,6 +192,9 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
     fun setSession(session: RoktSession) {
         MParticle.logRoktApiUsage("ROKT_SET_SESSION")
         if (isEnabled()) {
+            if (session.sessionId.trim().isNotEmpty() && session.sessionToken.trim().isNotEmpty()) {
+                RoktKit.bumpRoktSessionGeneration()
+            }
             resolveRoktKit()?.second?.setSession(session)
         }
     }
@@ -218,6 +228,9 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
     fun setSessionId(sessionId: String) {
         MParticle.logRoktApiUsage("ROKT_SET_SESSION_ID")
         if (isEnabled()) {
+            if (sessionId.isNotEmpty()) {
+                RoktKit.bumpRoktSessionGeneration()
+            }
             resolveRoktKit()?.second?.setSessionId(sessionId)
         }
     }
@@ -273,4 +286,83 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
         jointSdkSelectPlacements = System.currentTimeMillis(),
         dynamicPerformanceMarkers = mapOf(),
     )
+
+    private fun captureScreenViewId(
+        attributes: Map<String, String>,
+        kitConfiguration: KitConfiguration?,
+    ): ScreenViewIdSnapshot {
+        val instance = MParticle.getInstance()
+        val roktSessionGeneration = RoktKit.currentRoktSessionGeneration()
+        val coreSessionStartGeneration = RoktKit.currentCoreSessionStartGeneration()
+        val coreSessionEndGeneration = RoktKit.currentCoreSessionEndGeneration()
+        val sessionUuid = try {
+            instance?.currentSession?.sessionUUID
+        } catch (_: Throwable) {
+            return ScreenViewIdSnapshot(
+                value = null,
+                instance = instance,
+                sessionUuid = null,
+                roktSessionGeneration = roktSessionGeneration,
+                coreSessionStartGeneration = coreSessionStartGeneration,
+                coreSessionEndGeneration = coreSessionEndGeneration,
+            )
+        }
+        if (!RoktKit.isAttributeAllowed(RoktKit.SCREEN_VIEW_ID, kitConfiguration)) {
+            return ScreenViewIdSnapshot(
+                value = null,
+                instance = instance,
+                sessionUuid = sessionUuid,
+                roktSessionGeneration = roktSessionGeneration,
+                coreSessionStartGeneration = coreSessionStartGeneration,
+                coreSessionEndGeneration = coreSessionEndGeneration,
+            )
+        }
+        if (hasEffectiveCallerScreenViewId(attributes, kitConfiguration)) {
+            return ScreenViewIdSnapshot(
+                value = null,
+                instance = instance,
+                sessionUuid = sessionUuid,
+                roktSessionGeneration = roktSessionGeneration,
+                coreSessionStartGeneration = coreSessionStartGeneration,
+                coreSessionEndGeneration = coreSessionEndGeneration,
+            )
+        }
+        val value = try {
+            instance
+                ?.Internal()
+                ?.appStateManager
+                ?.getOrCreateScreenViewIdForPlacement()
+                ?.takeIf { it.isNotBlank() }
+        } catch (_: Throwable) {
+            null
+        }
+        return ScreenViewIdSnapshot(
+            value = value,
+            instance = instance,
+            sessionUuid = sessionUuid,
+            roktSessionGeneration = roktSessionGeneration,
+            coreSessionStartGeneration = coreSessionStartGeneration,
+            coreSessionEndGeneration = coreSessionEndGeneration,
+        )
+    }
+
+    private fun hasEffectiveCallerScreenViewId(
+        attributes: Map<String, String>,
+        kitConfiguration: KitConfiguration?,
+    ): Boolean {
+        val mappings = placementAttributeMappings(kitConfiguration, warnIfInvalid = false)
+        if (mappings.isEmpty()) {
+            return !attributes[RoktKit.SCREEN_VIEW_ID].isNullOrBlank()
+        }
+        val mapped = attributes.toMutableMap()
+        for ((mapFrom, mapTo) in mappings) {
+            if (mapped.containsKey(mapFrom)) {
+                val value = mapped.remove(mapFrom)
+                if (value != null) {
+                    mapped[mapTo] = value
+                }
+            }
+        }
+        return !mapped[RoktKit.SCREEN_VIEW_ID].isNullOrBlank()
+    }
 }

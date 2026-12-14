@@ -116,6 +116,7 @@ internal object RoktKitRequestHelper {
         fontTypefaces: Map<String, WeakReference<Typeface>>?,
         config: RoktConfig?,
         options: PlacementOptions?,
+        capturedScreenViewId: ScreenViewIdSnapshot? = null,
     ) {
         val mutableAttributes = attributes.toMutableMap()
         val instance = MParticle.getInstance()
@@ -137,15 +138,17 @@ internal object RoktKitRequestHelper {
             callerAttributes = attributes,
         ) {
             prepareAttributes(mutableAttributes, user, kitConfig) { finalAttributes ->
-                roktListener.selectPlacements(
-                    viewName,
-                    finalAttributes,
-                    placeHolders?.toMutableMap(),
-                    fontTypefaces?.toMutableMap(),
-                    FilteredMParticleUser.getInstance(user?.id ?: 0L, kitIntegration),
-                    config,
-                    options,
-                )
+                RoktKit.withCapturedScreenViewId(capturedScreenViewId) {
+                    roktListener.selectPlacements(
+                        viewName,
+                        finalAttributes,
+                        placeHolders?.toMutableMap(),
+                        fontTypefaces?.toMutableMap(),
+                        FilteredMParticleUser.getInstance(user?.id ?: 0L, kitIntegration),
+                        config,
+                        options,
+                    )
+                }
             }
         }
     }
@@ -192,6 +195,7 @@ internal object RoktKitRequestHelper {
         viewName: String,
         attributes: Map<String, String>,
         config: RoktConfig?,
+        capturedScreenViewId: ScreenViewIdSnapshot? = null,
     ) {
         val mutableAttributes = attributes.toMutableMap()
         val instance = MParticle.getInstance()
@@ -213,12 +217,14 @@ internal object RoktKitRequestHelper {
             callerAttributes = attributes,
         ) {
             prepareAttributes(mutableAttributes, user, kitConfig) { finalAttributes ->
-                roktListener.selectShoppableAds(
-                    viewName,
-                    finalAttributes,
-                    FilteredMParticleUser.getInstance(user?.id ?: 0L, kitIntegration),
-                    config,
-                )
+                RoktKit.withCapturedScreenViewId(capturedScreenViewId) {
+                    roktListener.selectShoppableAds(
+                        viewName,
+                        finalAttributes,
+                        FilteredMParticleUser.getInstance(user?.id ?: 0L, kitIntegration),
+                        config,
+                    )
+                }
             }
         }
     }

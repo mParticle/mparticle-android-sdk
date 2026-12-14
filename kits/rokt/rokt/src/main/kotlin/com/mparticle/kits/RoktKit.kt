@@ -19,6 +19,7 @@ import com.mparticle.internal.Logger
 import com.mparticle.kits.KitIntegration.CommerceListener
 import com.mparticle.kits.KitIntegration.IdentityListener
 import com.mparticle.kits.KitIntegration.RoktListener
+import com.mparticle.kits.KitIntegration.SessionListener
 import com.mparticle.kits.KitIntegration.UserAttributeListener
 import com.mparticle.rokt.RoktApiDiagnosticsForwarder
 import com.mparticle.rokt.RoktSession
@@ -42,6 +43,7 @@ import kotlinx.coroutines.launch
 import java.lang.ref.WeakReference
 import java.math.BigDecimal
 import java.net.URL
+import java.util.concurrent.atomic.AtomicLong
 import com.rokt.roktsdk.RoktSession as NativeRoktSession
 
 const val ROKT_ATTRIBUTE_SANDBOX_MODE: String = "sandbox"
@@ -223,6 +225,7 @@ class RoktKit :
     KitIntegration(),
     CommerceListener,
     IdentityListener,
+    SessionListener,
     UserAttributeListener,
     RoktListener,
     RoktKitBridge,
@@ -296,10 +299,12 @@ class RoktKit :
     override fun setOptOut(optedOut: Boolean): List<ReportingMessage> = emptyList()
 
     public override fun reset() {
+        bumpRoktSessionGeneration()
         super.reset()
     }
 
     public override fun onKitDestroy() {
+        bumpRoktSessionGeneration()
         kitManager?.runOnMainThread {
             try {
                 Rokt.close()
@@ -529,7 +534,17 @@ class RoktKit :
                 finalAttributes[SCREEN_VIEW_ID] = callerScreenViewId
             } else {
                 finalAttributes.remove(SCREEN_VIEW_ID)
-                resolveScreenViewId()?.takeIf { it.isNotBlank() }?.let { screenViewId ->
+                val capturedScreenViewId = currentCapturedScreenViewId()
+                val resolvedScreenViewId = if (capturedScreenViewId != null) {
+                    if (isScreenViewIdSnapshotValid(capturedScreenViewId)) {
+                        capturedScreenViewId.value
+                    } else {
+                        null
+                    }
+                } else {
+                    resolveScreenViewId()
+                }
+                resolvedScreenViewId?.takeIf { it.isNotBlank() }?.let { screenViewId ->
                     finalAttributes[SCREEN_VIEW_ID] = screenViewId
                 }
             }
@@ -553,9 +568,55 @@ class RoktKit :
         else -> value.toString()
     }
 
-    private fun isAttributeAllowed(key: String, kitConfiguration: KitConfiguration?): Boolean {
-        val filters = kitConfiguration?.mUserAttributeFilters ?: return true
-        return filters.get(KitUtils.hashForFiltering(key), true)
+    private fun isScreenViewIdSnapshotValid(snapshot: ScreenViewIdSnapshot): Boolean {
+        if (roktSessionGeneration.get() != snapshot.roktSessionGeneration) {
+            return false
+        }
+        if (coreSessionEndGeneration.get() != snapshot.coreSessionEndGeneration) {
+            return false
+        }
+        val liveInstance = MParticle.getInstance()
+        if (snapshot.instance != null && liveInstance !== snapshot.instance) {
+            return false
+        }
+        val optedOut = try {
+            liveInstance?.optOut == true
+        } catch (_: Throwable) {
+            return false
+        }
+        if (optedOut) {
+            return false
+        }
+        val isDisabled = try {
+            kitManager?.isEnabled == false
+        } catch (_: Throwable) {
+            return false
+        }
+        if (isDisabled) {
+            return false
+        }
+        val liveSessionUuid = try {
+            liveInstance?.currentSession?.sessionUUID
+        } catch (_: Throwable) {
+            return false
+        }
+        val sessionStarted = coreSessionStartGeneration.get() != snapshot.coreSessionStartGeneration
+        if (sessionStarted) {
+            if (snapshot.sessionUuid != null) {
+                return false
+            }
+            val preservedScreenViewId = try {
+                liveInstance?.Internal()?.appStateManager?.getCurrentScreenViewId()
+            } catch (_: Throwable) {
+                return false
+            }
+            if (snapshot.value == null || preservedScreenViewId != snapshot.value) {
+                return false
+            }
+        } else if (liveSessionUuid != null && snapshot.sessionUuid != null && liveSessionUuid != snapshot.sessionUuid) {
+            return false
+        }
+        return true
     }
 
     private fun filterAttributes(
@@ -579,6 +640,16 @@ class RoktKit :
         }
         userAttributes.putAll(extractedPrivacy)
         return userAttributes
+    }
+
+    override fun onSessionStart(): List<ReportingMessage> {
+        coreSessionStartGeneration.incrementAndGet()
+        return emptyList()
+    }
+
+    override fun onSessionEnd(): List<ReportingMessage> {
+        coreSessionEndGeneration.incrementAndGet()
+        return emptyList()
     }
 
     override fun events(identifier: String): Flow<RoktEvent> = Rokt.events(identifier)
@@ -628,6 +699,7 @@ class RoktKit :
     }
 
     override fun clearSession() {
+        bumpRoktSessionGeneration()
         Rokt.clearSession()
     }
 
@@ -643,6 +715,7 @@ class RoktKit :
         if (sessionId.isEmpty() || sessionToken.isEmpty()) {
             return
         }
+        bumpRoktSessionGeneration()
         Rokt.setSession(
             NativeRoktSession(
                 sessionId = sessionId,
@@ -675,6 +748,9 @@ class RoktKit :
      */
     @Deprecated("Use setSession to set session id and session token.")
     override fun setSessionId(sessionId: String) {
+        if (sessionId.isNotEmpty()) {
+            bumpRoktSessionGeneration()
+        }
         Rokt.setSessionId(sessionId)
     }
 
@@ -826,6 +902,45 @@ class RoktKit :
             if (instance === kit) {
                 instance = null
             }
+        }
+
+        private val roktSessionGeneration = AtomicLong(0L)
+        private val coreSessionStartGeneration = AtomicLong(0L)
+        private val coreSessionEndGeneration = AtomicLong(0L)
+        private val capturedScreenViewIdStack = ThreadLocal<ArrayDeque<ScreenViewIdSnapshot>>()
+
+        internal fun currentRoktSessionGeneration(): Long = roktSessionGeneration.get()
+
+        internal fun bumpRoktSessionGeneration(): Long = roktSessionGeneration.incrementAndGet()
+
+        internal fun currentCoreSessionStartGeneration(): Long = coreSessionStartGeneration.get()
+
+        internal fun currentCoreSessionEndGeneration(): Long = coreSessionEndGeneration.get()
+
+        internal fun <T> withCapturedScreenViewId(snapshot: ScreenViewIdSnapshot?, block: () -> T): T {
+            if (snapshot == null) {
+                return block()
+            }
+            val stack = capturedScreenViewIdStack.get() ?: ArrayDeque<ScreenViewIdSnapshot>().also {
+                capturedScreenViewIdStack.set(it)
+            }
+            stack.addLast(snapshot)
+            return try {
+                block()
+            } finally {
+                stack.removeLastOrNull()
+                if (stack.isEmpty()) {
+                    capturedScreenViewIdStack.remove()
+                }
+            }
+        }
+
+        internal fun currentCapturedScreenViewId(): ScreenViewIdSnapshot? =
+            capturedScreenViewIdStack.get()?.lastOrNull()
+
+        internal fun isAttributeAllowed(key: String, kitConfiguration: KitConfiguration?): Boolean {
+            val filters = kitConfiguration?.mUserAttributeFilters ?: return true
+            return filters.get(KitUtils.hashForFiltering(key), true)
         }
 
         const val NAME = "Rokt"

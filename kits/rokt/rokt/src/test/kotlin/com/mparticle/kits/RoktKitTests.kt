@@ -60,10 +60,12 @@ class RoktKitTests {
     private lateinit var roktKit: RoktKit
     private val settings = HashMap<String, String>()
     private lateinit var kitManager: TestKitManager
+    private var coreCallbacksEnabled: Boolean = true
 
     @Before
     @Throws(Exception::class)
     fun setUp() {
+        coreCallbacksEnabled = true
         settings["application_id"] = TEST_APPLICATION_ID
         every { context.applicationContext } returns context
         roktKit = RoktKit()
@@ -1967,7 +1969,7 @@ class RoktKitTests {
 
         override fun getUserBucket(): Int = 0
 
-        override fun isEnabled(): Boolean = false
+        override fun isEnabled(): Boolean = coreCallbacksEnabled
 
         override fun setIntegrationAttributes(kitId: Int, integrationAttributes: Map<String, String>) {}
 
@@ -2653,5 +2655,364 @@ class RoktKitTests {
         assertEquals("sv-core-uuid-123", capturedAttributes[1]["screen_view_id"])
         assertFalse(capturedAttributes[2].containsKey("screen_view_id"))
         unmockkObject(Rokt)
+    }
+
+    @Test
+    fun selectPlacements_usesCapturedScreenViewIdInsteadOfLaterScreenId() {
+        val capturedAttributes = slot<Map<String, String>>()
+        mockkObject(Rokt)
+        every {
+            Rokt.selectPlacements(
+                any<String>(),
+                capture(capturedAttributes),
+                any(),
+                any(),
+                any(),
+                any(),
+                any(),
+            )
+        } just runs
+
+        try {
+            stubAppStateManagerScreenViewId("sv-next-screen-999")
+            val snapshot = ScreenViewIdSnapshot(
+                value = "sv-origin-screen-111",
+                instance = MParticle.getInstance(),
+                sessionUuid = null,
+                roktSessionGeneration = RoktKit.currentRoktSessionGeneration(),
+            )
+
+            RoktKit.withCapturedScreenViewId(snapshot) {
+                roktKit.selectPlacements(
+                    viewName = "checkout_view",
+                    attributes = mapOf("cart_value" to "42.00"),
+                    placeHolders = null,
+                    fontTypefaces = null,
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                    placementOptions = null,
+                )
+            }
+
+            assertEquals("sv-origin-screen-111", capturedAttributes.captured["screen_view_id"])
+        } finally {
+            unmockkObject(Rokt)
+        }
+    }
+
+    @Test
+    fun selectPlacements_whenCapturedScreenViewIdIsNull_doesNotFallbackToLaterScreenId() {
+        val capturedAttributes = slot<Map<String, String>>()
+        mockkObject(Rokt)
+        every {
+            Rokt.selectPlacements(
+                any<String>(),
+                capture(capturedAttributes),
+                any(),
+                any(),
+                any(),
+                any(),
+                any(),
+            )
+        } just runs
+
+        try {
+            stubAppStateManagerScreenViewId("sv-next-screen-999")
+            val snapshot = ScreenViewIdSnapshot(
+                value = null,
+                instance = MParticle.getInstance(),
+                sessionUuid = null,
+                roktSessionGeneration = RoktKit.currentRoktSessionGeneration(),
+            )
+
+            RoktKit.withCapturedScreenViewId(snapshot) {
+                roktKit.selectPlacements(
+                    viewName = "checkout_view",
+                    attributes = mapOf("cart_value" to "42.00"),
+                    placeHolders = null,
+                    fontTypefaces = null,
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                    placementOptions = null,
+                )
+            }
+
+            assertFalse(capturedAttributes.captured.containsKey("screen_view_id"))
+        } finally {
+            unmockkObject(Rokt)
+        }
+    }
+
+    @Test
+    fun selectPlacements_whenOptedOutOrClearSessionOrSessionChanges_omitsCapturedScreenViewId() {
+        val capturedAttributes = mutableListOf<Map<String, String>>()
+        mockkObject(Rokt)
+        every {
+            Rokt.selectPlacements(
+                any<String>(),
+                capture(capturedAttributes),
+                any(),
+                any(),
+                any(),
+                any(),
+                any(),
+            )
+        } just runs
+
+        try {
+            val instance = MParticle.getInstance()!!
+
+            // 1. Opt-out after capture drops captured core ID.
+            val optOutSnapshot = ScreenViewIdSnapshot(
+                value = "sv-origin-1",
+                instance = instance,
+                sessionUuid = null,
+                roktSessionGeneration = RoktKit.currentRoktSessionGeneration(),
+            )
+            Mockito.`when`(instance.optOut).thenReturn(true)
+            RoktKit.withCapturedScreenViewId(optOutSnapshot) {
+                roktKit.selectPlacements(
+                    viewName = "checkout_view",
+                    attributes = mapOf("cart_value" to "42.00"),
+                    placeHolders = null,
+                    fontTypefaces = null,
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                    placementOptions = null,
+                )
+            }
+
+            // 2. Opt-out read throwing fails closed.
+            Mockito.doThrow(RuntimeException("boom")).`when`(instance).optOut
+            RoktKit.withCapturedScreenViewId(optOutSnapshot) {
+                roktKit.selectPlacements(
+                    viewName = "checkout_view",
+                    attributes = mapOf("cart_value" to "42.00"),
+                    placeHolders = null,
+                    fontTypefaces = null,
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                    placementOptions = null,
+                )
+            }
+
+            // 2b. SDK disabled after capture drops captured core ID.
+            Mockito.doReturn(false).`when`(instance).optOut
+            coreCallbacksEnabled = false
+            RoktKit.withCapturedScreenViewId(optOutSnapshot) {
+                roktKit.selectPlacements(
+                    viewName = "checkout_view",
+                    attributes = mapOf("cart_value" to "42.00"),
+                    placeHolders = null,
+                    fontTypefaces = null,
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                    placementOptions = null,
+                )
+            }
+            coreCallbacksEnabled = true
+
+            // 3. clearSession between customers drops captured core ID.
+            every { Rokt.clearSession() } just runs
+            val preClearSnapshot = ScreenViewIdSnapshot(
+                value = "sv-origin-2",
+                instance = instance,
+                sessionUuid = null,
+                roktSessionGeneration = RoktKit.currentRoktSessionGeneration(),
+            )
+            roktKit.clearSession()
+            RoktKit.withCapturedScreenViewId(preClearSnapshot) {
+                roktKit.selectPlacements(
+                    viewName = "checkout_view",
+                    attributes = mapOf("cart_value" to "42.00"),
+                    placeHolders = null,
+                    fontTypefaces = null,
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                    placementOptions = null,
+                )
+            }
+
+            // 4. Ended core session (onSessionEnd) drops captured core ID;
+            // new core session (null -> SESSION-2 via onSessionStart, and SESSION-1 -> SESSION-2)
+            // drops captured core ID while keeping explicit caller ID.
+            stubAppStateManagerScreenViewId("sv-later-screen")
+            val endedSessionSnapshot = ScreenViewIdSnapshot(
+                value = "sv-origin-ended",
+                instance = instance,
+                sessionUuid = "SESSION-1",
+                roktSessionGeneration = RoktKit.currentRoktSessionGeneration(),
+            )
+            roktKit.onSessionEnd()
+            Mockito.`when`(instance.currentSession).thenReturn(null)
+            RoktKit.withCapturedScreenViewId(endedSessionSnapshot) {
+                roktKit.selectPlacements(
+                    viewName = "checkout_view",
+                    attributes = mapOf("cart_value" to "42.00"),
+                    placeHolders = null,
+                    fontTypefaces = null,
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                    placementOptions = null,
+                )
+            }
+
+            val preSessionSnapshot = ScreenViewIdSnapshot(
+                value = "sv-origin-3",
+                instance = instance,
+                sessionUuid = null,
+                roktSessionGeneration = RoktKit.currentRoktSessionGeneration(),
+            )
+            val activeToActiveSnapshot = ScreenViewIdSnapshot(
+                value = "sv-origin-4",
+                instance = instance,
+                sessionUuid = "SESSION-1",
+                roktSessionGeneration = RoktKit.currentRoktSessionGeneration(),
+            )
+            val newSession = mock(com.mparticle.Session::class.java)
+            Mockito.`when`(newSession.sessionUUID).thenReturn("SESSION-2")
+            Mockito.`when`(instance.currentSession).thenReturn(newSession)
+            roktKit.onSessionStart()
+            RoktKit.withCapturedScreenViewId(preSessionSnapshot) {
+                roktKit.selectPlacements(
+                    viewName = "checkout_view",
+                    attributes = mapOf("cart_value" to "42.00"),
+                    placeHolders = null,
+                    fontTypefaces = null,
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                    placementOptions = null,
+                )
+                roktKit.selectPlacements(
+                    viewName = "checkout_view",
+                    attributes = mapOf("screen_view_id" to "caller-sv-999", "cart_value" to "42.00"),
+                    placeHolders = null,
+                    fontTypefaces = null,
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                    placementOptions = null,
+                )
+            }
+            RoktKit.withCapturedScreenViewId(activeToActiveSnapshot) {
+                roktKit.selectPlacements(
+                    viewName = "checkout_view",
+                    attributes = mapOf("cart_value" to "42.00"),
+                    placeHolders = null,
+                    fontTypefaces = null,
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                    placementOptions = null,
+                )
+            }
+
+            assertEquals(8, capturedAttributes.size)
+            assertFalse(capturedAttributes[0].containsKey("screen_view_id"))
+            assertFalse(capturedAttributes[1].containsKey("screen_view_id"))
+            assertFalse(capturedAttributes[2].containsKey("screen_view_id"))
+            assertFalse(capturedAttributes[3].containsKey("screen_view_id"))
+            assertFalse(capturedAttributes[4].containsKey("screen_view_id"))
+            assertFalse(capturedAttributes[5].containsKey("screen_view_id"))
+            assertEquals("caller-sv-999", capturedAttributes[6]["screen_view_id"])
+            assertFalse(capturedAttributes[7].containsKey("screen_view_id"))
+        } finally {
+            coreCallbacksEnabled = true
+            unmockkObject(Rokt)
+        }
+    }
+
+    @Test
+    fun selectPlacementsAndShoppableAds_duringIdleForegroundSession_preservesOverlayAndNavigatedScreenViewId() {
+        val capturedViewNames = mutableListOf<String>()
+        val capturedAttributes = mutableListOf<Map<String, String>>()
+        mockkObject(Rokt)
+        every {
+            Rokt.selectPlacements(
+                capture(capturedViewNames),
+                capture(capturedAttributes),
+                any(),
+                any(),
+                any(),
+                any(),
+                any(),
+            )
+        } just runs
+
+        try {
+            val instance = MParticle.getInstance()!!
+            val mockAppStateManager = stubAppStateManagerScreenViewId("sv-later-screen")
+            // Public currentSession is null during foreground inactivity, then revived on attribute write
+            // without ending or starting a new core session (no onSessionEnd / onSessionStart).
+            Mockito.`when`(instance.currentSession).thenReturn(null)
+            val overlaySnapshot = ScreenViewIdSnapshot(
+                value = "sv-overlay-visit-1",
+                instance = instance,
+                sessionUuid = null,
+                roktSessionGeneration = RoktKit.currentRoktSessionGeneration(),
+            )
+            val navigatedSnapshot = ScreenViewIdSnapshot(
+                value = "sv-origin-screen-1",
+                instance = instance,
+                sessionUuid = null,
+                roktSessionGeneration = RoktKit.currentRoktSessionGeneration(),
+            )
+
+            val revivedPublicSession = mock(com.mparticle.Session::class.java)
+            Mockito.`when`(revivedPublicSession.sessionUUID).thenReturn("SESSION-IDLE-1")
+            Mockito.`when`(instance.currentSession).thenReturn(revivedPublicSession)
+
+            // 1. Overlay Activity: getCurrentScreenViewId() returns null because overlays are not in boundScreenViewIds.
+            Mockito.`when`(mockAppStateManager.getCurrentScreenViewId()).thenReturn(null)
+            RoktKit.withCapturedScreenViewId(overlaySnapshot) {
+                roktKit.selectPlacements(
+                    viewName = "overlay_view",
+                    attributes = mapOf("cart_value" to "42.00"),
+                    placeHolders = null,
+                    fontTypefaces = null,
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                    placementOptions = null,
+                )
+                roktKit.selectShoppableAds(
+                    viewName = "overlay_shoppable",
+                    attributes = mapOf("cart_value" to "42.00"),
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                )
+            }
+
+            // 2. Navigation before async callback completion: getCurrentScreenViewId() returns the next screen's ID.
+            Mockito.`when`(mockAppStateManager.getCurrentScreenViewId()).thenReturn("sv-next-screen-2")
+            RoktKit.withCapturedScreenViewId(navigatedSnapshot) {
+                roktKit.selectPlacements(
+                    viewName = "origin_view",
+                    attributes = mapOf("cart_value" to "42.00"),
+                    placeHolders = null,
+                    fontTypefaces = null,
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                    placementOptions = null,
+                )
+                roktKit.selectShoppableAds(
+                    viewName = "origin_shoppable",
+                    attributes = mapOf("cart_value" to "42.00"),
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                )
+            }
+
+            assertEquals(
+                listOf("overlay_view", "overlay_shoppable", "origin_view", "origin_shoppable"),
+                capturedViewNames,
+            )
+            assertEquals(4, capturedAttributes.size)
+            assertEquals("sv-overlay-visit-1", capturedAttributes[0]["screen_view_id"])
+            assertEquals("sv-overlay-visit-1", capturedAttributes[1]["screen_view_id"])
+            assertEquals("shoppable", capturedAttributes[1]["adsExperience"])
+            assertEquals("sv-origin-screen-1", capturedAttributes[2]["screen_view_id"])
+            assertEquals("sv-origin-screen-1", capturedAttributes[3]["screen_view_id"])
+            assertEquals("shoppable", capturedAttributes[3]["adsExperience"])
+        } finally {
+            unmockkObject(Rokt)
+        }
     }
 }

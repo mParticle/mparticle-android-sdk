@@ -1,6 +1,7 @@
 package com.mparticle.kits
 
 import android.graphics.Typeface
+import com.mparticle.MParticle
 import com.mparticle.rokt.RoktSession
 import com.rokt.roktsdk.PlacementOptions
 import com.rokt.roktsdk.RoktConfig
@@ -8,6 +9,15 @@ import com.rokt.roktsdk.RoktEvent
 import com.rokt.roktsdk.payment.PaymentExtension
 import kotlinx.coroutines.flow.Flow
 import java.lang.ref.WeakReference
+
+internal data class ScreenViewIdSnapshot(
+    val value: String?,
+    val instance: MParticle?,
+    val sessionUuid: String?,
+    val roktSessionGeneration: Long,
+    val coreSessionStartGeneration: Long = RoktKit.currentCoreSessionStartGeneration(),
+    val coreSessionEndGeneration: Long = RoktKit.currentCoreSessionEndGeneration(),
+)
 
 internal interface RoktKitBridge {
     fun selectPlacements(

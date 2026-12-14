@@ -4,8 +4,12 @@ import android.graphics.Typeface
 import android.os.Looper
 import android.os.SystemClock
 import com.mparticle.MParticle
+import com.mparticle.Session
+import com.mparticle.TypedUserAttributeListener
+import com.mparticle.UserAttributeListenerType
 import com.mparticle.identity.IdentityApi
 import com.mparticle.identity.MParticleUser
+import com.mparticle.internal.AppStateManager
 import com.mparticle.internal.KitManager
 import com.rokt.roktsdk.PlacementOptions
 import com.rokt.roktsdk.RoktConfig
@@ -475,5 +479,237 @@ class RoktTest {
         `when`(kitManager.getKitInstance(MParticle.ServiceProviders.ROKT)).thenReturn(roktKit)
 
         return RoktFacadeFixture(mParticle, roktListener)
+    }
+
+    @Test
+    fun testSelectPlacements_capturesScreenViewIdAtEntryBeforeAttributePrep() {
+        val mainLooper = org.mockito.Mockito.mock(Looper::class.java)
+        org.powermock.api.mockito.PowerMockito.mockStatic(Looper::class.java)
+        `when`(Looper.getMainLooper()).thenReturn(mainLooper)
+        `when`(Looper.myLooper()).thenReturn(mainLooper)
+
+        val internal = org.mockito.Mockito.mock(MParticle.Internal::class.java)
+        val appStateManager = org.mockito.Mockito.mock(AppStateManager::class.java)
+        val session = org.mockito.Mockito.mock(Session::class.java)
+        `when`(mParticle.Internal()).thenReturn(internal)
+        `when`(internal.appStateManager).thenReturn(appStateManager)
+        `when`(mParticle.currentSession).thenReturn(session)
+        `when`(session.sessionUUID).thenReturn("SESSION-1")
+        `when`(appStateManager.getOrCreateScreenViewIdForPlacement()).thenReturn("sv-screen-1")
+        var pendingListener: TypedUserAttributeListener? = null
+        `when`(mParticleUser.getUserAttributes(any()))
+            .thenAnswer { invocation ->
+                val listener = invocation.getArgument<UserAttributeListenerType>(0)
+                if (listener is TypedUserAttributeListener) {
+                    pendingListener = listener
+                }
+                null
+            }
+        var observedSnapshot: ScreenViewIdSnapshot? = null
+        org.mockito.Mockito.doAnswer {
+            observedSnapshot = RoktKit.currentCapturedScreenViewId()
+            null
+        }.`when`(roktListener).selectPlacements(any(), any(), any(), any(), any(), any(), any())
+
+        rokt.selectPlacements(
+            identifier = "checkout",
+            attributes = mapOf("cart_value" to "42.00"),
+        )
+
+        // Simulate navigation after selectPlacements returns, before async profile read completes.
+        `when`(appStateManager.getOrCreateScreenViewIdForPlacement()).thenReturn("sv-screen-2")
+        assertNull(observedSnapshot)
+        pendingListener!!.onUserAttributesReceived(emptyMap(), emptyMap(), 1L)
+
+        assertEquals("sv-screen-1", observedSnapshot?.value)
+        assertEquals(mParticle, observedSnapshot?.instance)
+        assertEquals("SESSION-1", observedSnapshot?.sessionUuid)
+        assertNull(RoktKit.currentCapturedScreenViewId())
+    }
+
+    @Test
+    fun testSelectShoppableAds_capturesScreenViewIdAtEntryBeforeAttributePrep() {
+        val mainLooper = org.mockito.Mockito.mock(Looper::class.java)
+        org.powermock.api.mockito.PowerMockito.mockStatic(Looper::class.java)
+        `when`(Looper.getMainLooper()).thenReturn(mainLooper)
+        `when`(Looper.myLooper()).thenReturn(mainLooper)
+
+        val internal = org.mockito.Mockito.mock(MParticle.Internal::class.java)
+        val appStateManager = org.mockito.Mockito.mock(AppStateManager::class.java)
+        `when`(mParticle.Internal()).thenReturn(internal)
+        `when`(internal.appStateManager).thenReturn(appStateManager)
+        `when`(appStateManager.getOrCreateScreenViewIdForPlacement()).thenReturn("sv-shoppable-1")
+        var pendingListener: TypedUserAttributeListener? = null
+        `when`(mParticleUser.getUserAttributes(any()))
+            .thenAnswer { invocation ->
+                val listener = invocation.getArgument<UserAttributeListenerType>(0)
+                if (listener is TypedUserAttributeListener) {
+                    pendingListener = listener
+                }
+                null
+            }
+        var observedSnapshot: ScreenViewIdSnapshot? = null
+        org.mockito.Mockito.doAnswer {
+            observedSnapshot = RoktKit.currentCapturedScreenViewId()
+            null
+        }.`when`(roktListener).selectShoppableAds(any(), any(), any(), any())
+
+        rokt.selectShoppableAds(
+            identifier = "shoppable",
+            attributes = mapOf("cart_value" to "10.00"),
+        )
+
+        `when`(appStateManager.getOrCreateScreenViewIdForPlacement()).thenReturn("sv-shoppable-2")
+        assertNull(observedSnapshot)
+        pendingListener!!.onUserAttributesReceived(emptyMap(), emptyMap(), 1L)
+
+        assertEquals("sv-shoppable-1", observedSnapshot?.value)
+        assertNull(RoktKit.currentCapturedScreenViewId())
+    }
+
+    @Test
+    fun testSelectPlacements_whenCallerSuppliesScreenViewId_doesNotMintCoreScreenViewId() {
+        val internal = org.mockito.Mockito.mock(MParticle.Internal::class.java)
+        val appStateManager = org.mockito.Mockito.mock(AppStateManager::class.java)
+        `when`(mParticle.Internal()).thenReturn(internal)
+        `when`(internal.appStateManager).thenReturn(appStateManager)
+
+        rokt.selectPlacements(
+            identifier = "checkout",
+            attributes = mapOf("screen_view_id" to "caller-explicit-id"),
+        )
+
+        verify(appStateManager, never()).getOrCreateScreenViewIdForPlacement()
+    }
+
+    @Test
+    fun testSelectPlacements_whenMappingRenamesCallerScreenViewId_capturesCoreScreenViewId() {
+        val internal = org.mockito.Mockito.mock(MParticle.Internal::class.java)
+        val appStateManager = org.mockito.Mockito.mock(AppStateManager::class.java)
+        val kitConfig = org.mockito.Mockito.mock(KitConfiguration::class.java)
+        val mapping = org.json.JSONArray()
+            .put(org.json.JSONObject().put("map", "screen_view_id").put("value", "custom_screen_id"))
+        `when`(roktKit.configuration).thenReturn(kitConfig)
+        `when`(kitConfig.placementAttributesMapping).thenReturn(mapping)
+        `when`(mParticle.Internal()).thenReturn(internal)
+        `when`(internal.appStateManager).thenReturn(appStateManager)
+        `when`(appStateManager.getOrCreateScreenViewIdForPlacement()).thenReturn("sv-core-after-rename")
+        var observedSnapshot: ScreenViewIdSnapshot? = null
+        org.mockito.Mockito.doAnswer {
+            observedSnapshot = RoktKit.currentCapturedScreenViewId()
+            null
+        }.`when`(roktListener).selectPlacements(any(), any(), any(), any(), any(), any(), any())
+
+        rokt.selectPlacements(
+            identifier = "checkout",
+            attributes = mapOf("screen_view_id" to "caller-renamed-id"),
+        )
+
+        assertEquals("sv-core-after-rename", observedSnapshot?.value)
+    }
+
+    @Test
+    fun testSelectPlacements_duringIdleForegroundSession_capturesScreenViewIdAndCoreSessionGenerations() {
+        val mainLooper = org.mockito.Mockito.mock(Looper::class.java)
+        org.powermock.api.mockito.PowerMockito.mockStatic(Looper::class.java)
+        `when`(Looper.getMainLooper()).thenReturn(mainLooper)
+        `when`(Looper.myLooper()).thenReturn(mainLooper)
+
+        val internal = org.mockito.Mockito.mock(MParticle.Internal::class.java)
+        val appStateManager = org.mockito.Mockito.mock(AppStateManager::class.java)
+        `when`(mParticle.Internal()).thenReturn(internal)
+        `when`(internal.appStateManager).thenReturn(appStateManager)
+        `when`(mParticle.currentSession).thenReturn(null)
+        `when`(appStateManager.getOrCreateScreenViewIdForPlacement()).thenReturn("sv-idle-screen-1")
+        var pendingListener: TypedUserAttributeListener? = null
+        `when`(mParticleUser.getUserAttributes(any()))
+            .thenAnswer { invocation ->
+                val listener = invocation.getArgument<UserAttributeListenerType>(0)
+                if (listener is TypedUserAttributeListener) {
+                    pendingListener = listener
+                }
+                null
+            }
+        var observedSnapshot: ScreenViewIdSnapshot? = null
+        org.mockito.Mockito.doAnswer {
+            observedSnapshot = RoktKit.currentCapturedScreenViewId()
+            null
+        }.`when`(roktListener).selectPlacements(any(), any(), any(), any(), any(), any(), any())
+
+        val startGenAtEntry = RoktKit.currentCoreSessionStartGeneration()
+        val endGenAtEntry = RoktKit.currentCoreSessionEndGeneration()
+        rokt.selectPlacements(
+            identifier = "checkout",
+            attributes = mapOf("cart_value" to "42.00"),
+        )
+
+        `when`(appStateManager.getOrCreateScreenViewIdForPlacement()).thenReturn("sv-idle-screen-2")
+        pendingListener!!.onUserAttributesReceived(emptyMap(), emptyMap(), 1L)
+
+        assertEquals("sv-idle-screen-1", observedSnapshot?.value)
+        assertNull(observedSnapshot?.sessionUuid)
+        assertEquals(startGenAtEntry, observedSnapshot?.coreSessionStartGeneration)
+        assertEquals(endGenAtEntry, observedSnapshot?.coreSessionEndGeneration)
+        assertNull(RoktKit.currentCapturedScreenViewId())
+    }
+
+    @Test
+    fun testSelectPlacements_caseInsensitiveTreeMapMixedCaseScreenViewId_capturesCoreScreenViewId() {
+        val internal = org.mockito.Mockito.mock(MParticle.Internal::class.java)
+        val appStateManager = org.mockito.Mockito.mock(AppStateManager::class.java)
+        `when`(mParticle.Internal()).thenReturn(internal)
+        `when`(internal.appStateManager).thenReturn(appStateManager)
+        `when`(appStateManager.getOrCreateScreenViewIdForPlacement()).thenReturn("sv-core-fallback")
+        var observedSnapshot: ScreenViewIdSnapshot? = null
+        var dispatchedAttributes: Map<String, String>? = null
+        org.mockito.Mockito.doAnswer { invocation ->
+            observedSnapshot = RoktKit.currentCapturedScreenViewId()
+            @Suppress("UNCHECKED_CAST")
+            dispatchedAttributes = invocation.getArgument<Map<String, String>>(1)
+            null
+        }.`when`(roktListener).selectPlacements(any(), any(), any(), any(), any(), any(), any())
+
+        val callerAttributes = java.util.TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER).apply {
+            put("Screen_View_Id", "caller-mixed-case")
+        }
+
+        rokt.selectPlacements(
+            identifier = "checkout",
+            attributes = callerAttributes,
+        )
+
+        assertEquals("sv-core-fallback", observedSnapshot?.value)
+        assertEquals("caller-mixed-case", dispatchedAttributes?.get("Screen_View_Id"))
+        assertNull(dispatchedAttributes?.get("screen_view_id"))
+    }
+
+    @Test
+    fun testSelectShoppableAds_caseInsensitiveTreeMapMixedCaseScreenViewId_capturesCoreScreenViewId() {
+        val internal = org.mockito.Mockito.mock(MParticle.Internal::class.java)
+        val appStateManager = org.mockito.Mockito.mock(AppStateManager::class.java)
+        `when`(mParticle.Internal()).thenReturn(internal)
+        `when`(internal.appStateManager).thenReturn(appStateManager)
+        `when`(appStateManager.getOrCreateScreenViewIdForPlacement()).thenReturn("sv-shoppable-fallback")
+        var observedSnapshot: ScreenViewIdSnapshot? = null
+        var dispatchedAttributes: Map<String, String>? = null
+        org.mockito.Mockito.doAnswer { invocation ->
+            observedSnapshot = RoktKit.currentCapturedScreenViewId()
+            @Suppress("UNCHECKED_CAST")
+            dispatchedAttributes = invocation.getArgument<Map<String, String>>(1)
+            null
+        }.`when`(roktListener).selectShoppableAds(any(), any(), any(), any())
+
+        val callerAttributes = java.util.TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER).apply {
+            put("Screen_View_Id", "caller-mixed-case")
+        }
+
+        rokt.selectShoppableAds(
+            identifier = "shoppable",
+            attributes = callerAttributes,
+        )
+
+        assertEquals("sv-shoppable-fallback", observedSnapshot?.value)
+        assertEquals("caller-mixed-case", dispatchedAttributes?.get("Screen_View_Id"))
+        assertNull(dispatchedAttributes?.get("screen_view_id"))
     }
 }
