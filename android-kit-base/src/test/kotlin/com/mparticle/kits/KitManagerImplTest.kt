@@ -16,6 +16,7 @@ import com.mparticle.consent.GDPRConsent
 import com.mparticle.identity.IdentityApi
 import com.mparticle.identity.MParticleUser
 import com.mparticle.internal.CoreCallbacks
+import com.mparticle.internal.Logger
 import com.mparticle.internal.ReportingManager
 import com.mparticle.internal.SideloadedKit
 import com.mparticle.kits.KitIntegration.ModifyIdentityListener
@@ -894,6 +895,52 @@ class KitManagerImplTest {
         val knownKitsSize = knownIntegrations.size
         val filteredKnownKitsSize = filteredKnownIntegrations.size
         Assert.assertEquals(knownKitsSize, filteredKnownKitsSize)
+    }
+
+    @Test
+    fun testKitIntegrationFactoryRejectsSideloadedKitBelowMinimumId() {
+        val lowIdKit =
+            object : MPSideloadedKit(64) {
+                override fun getName(): String = "LowIdSideloadedKit"
+            }
+        val validSideloadedKit = object : MPSideloadedKit(1000042) {}
+        val options = mock(MParticleOptions::class.java)
+        `when`(options.disabledKits).thenReturn(emptyList())
+        `when`(options.sideloadedKits).thenReturn(listOf(lowIdKit, validSideloadedKit))
+
+        val warnings = mutableListOf<String>()
+        val previousLogHandler = Logger.getLogHandler()
+        Logger.setLogHandler(
+            object : Logger.AbstractLogHandler() {
+                override fun isADBLoggable(tag: String?, logLevel: Int): Boolean = true
+
+                override fun verbose(error: Throwable?, message: String?) {}
+
+                override fun info(error: Throwable?, message: String?) {}
+
+                override fun debug(error: Throwable?, message: String?) {}
+
+                override fun warning(error: Throwable?, message: String?) {
+                    if (message != null) {
+                        warnings.add(message)
+                    }
+                }
+
+                override fun error(error: Throwable?, message: String?) {}
+            },
+        )
+        val factory =
+            try {
+                KitIntegrationFactory(options)
+            } finally {
+                Logger.setLogHandler(previousLogHandler)
+            }
+
+        Assert.assertFalse(factory.getSupportedKits().contains(64))
+        Assert.assertTrue(factory.getSupportedKits().contains(1000042))
+        Assert.assertTrue(
+            warnings.any { it.contains("LowIdSideloadedKit") && it.contains("64") && it.contains("1000000") },
+        )
     }
 
     @Test

@@ -120,6 +120,7 @@ public class ConfigManager {
     private List<SideloadedKit> sideloadedKits = new ArrayList<>();
     private boolean mCollectCustomModulePreferences = true;
     private List<String> mCustomModulePreferenceKeys = new ArrayList<>();
+    private boolean mHasUnappliedKitConfig;
 
     private ConfigManager() {
         super();
@@ -208,21 +209,118 @@ public class ConfigManager {
         }
     }
 
+    private static final String SIDELOADED_KIT_CONFIG_KEY = "sideloaded_kit_config";
+    private static final String SIDELOADED_KIT_CONFIG_APP_RELEASE_KEY = "sideloaded_kit_config_app_release";
+
+    @Nullable
+    private String getCurrentAppReleaseKey() {
+        if (mContext == null) {
+            return null;
+        }
+        try {
+            PackageManager packageManager = mContext.getPackageManager();
+            String packageName = mContext.getPackageName();
+            if (packageManager == null || MPUtility.isEmpty(packageName)) {
+                return null;
+            }
+            PackageInfo packageInfo = packageManager.getPackageInfo(packageName, 0);
+            if (packageInfo == null) {
+                return null;
+            }
+            long longVersionCode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+                    ? packageInfo.getLongVersionCode()
+                    : packageInfo.versionCode;
+            String versionName = packageInfo.versionName != null ? packageInfo.versionName : "";
+            return packageInfo.versionCode + ":" + longVersionCode + ":" + packageInfo.lastUpdateTime + ":" + versionName;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    @Nullable
+    private JSONArray getTrustedSideloadedConfigArray() {
+        SharedPreferences prefs = getKitConfigPreferences();
+        String trustedConfig = prefs.getString(SIDELOADED_KIT_CONFIG_KEY, null);
+        if (MPUtility.isEmpty(trustedConfig)) {
+            return null;
+        }
+        String currentRelease = getCurrentAppReleaseKey();
+        if (MPUtility.isEmpty(currentRelease)) {
+            return null;
+        }
+        String savedRelease = prefs.getString(SIDELOADED_KIT_CONFIG_APP_RELEASE_KEY, null);
+        if (!currentRelease.equals(savedRelease)) {
+            prefs.edit()
+                    .remove(SIDELOADED_KIT_CONFIG_KEY)
+                    .remove(SIDELOADED_KIT_CONFIG_APP_RELEASE_KEY)
+                    .apply();
+            return null;
+        }
+        try {
+            return new JSONArray(trustedConfig);
+        } catch (Exception jse) {
+            prefs.edit()
+                    .remove(SIDELOADED_KIT_CONFIG_KEY)
+                    .remove(SIDELOADED_KIT_CONFIG_APP_RELEASE_KEY)
+                    .apply();
+            return null;
+        }
+    }
+
+    private void saveTrustedSideloadedConfig(@Nullable JSONArray trustedSideloadedConfig) {
+        if (trustedSideloadedConfig != null && trustedSideloadedConfig.length() > 0) {
+            String currentRelease = getCurrentAppReleaseKey();
+            if (MPUtility.isEmpty(currentRelease)) {
+                return;
+            }
+            getKitConfigPreferences()
+                    .edit()
+                    .putString(SIDELOADED_KIT_CONFIG_KEY, trustedSideloadedConfig.toString())
+                    .putString(SIDELOADED_KIT_CONFIG_APP_RELEASE_KEY, currentRelease)
+                    .apply();
+        } else {
+            getKitConfigPreferences()
+                    .edit()
+                    .remove(SIDELOADED_KIT_CONFIG_KEY)
+                    .remove(SIDELOADED_KIT_CONFIG_APP_RELEASE_KEY)
+                    .apply();
+        }
+    }
+
     /**
      * This called on startup. The only thing that's completely necessary is that we fire up kits.
      */
     @Nullable
     @WorkerThread
     public JSONArray getLatestKitConfiguration() {
-        String oldConfig = getKitConfigPreferences().getString(KIT_CONFIG_KEY, null);
-        if (!MPUtility.isEmpty(oldConfig)) {
-            try {
-                return new JSONArray(oldConfig);
-            } catch (Exception jse) {
+        synchronized (this) {
+            String oldConfig = getKitConfigPreferences().getString(KIT_CONFIG_KEY, null);
+            if (!MPUtility.isEmpty(oldConfig)) {
+                try {
+                    JSONArray cachedKitConfig = new JSONArray(oldConfig);
+                    JSONArray trustedOut = new JSONArray();
+                    JSONArray combined = SideloadedKitsUtils.INSTANCE.combineConfig(
+                            cachedKitConfig,
+                            sideloadedKits,
+                            getTrustedSideloadedConfigArray(),
+                            trustedOut
+                    );
+                    String combinedJson = combined.toString();
+                    if (!combinedJson.equals(oldConfig)) {
+                        getKitConfigPreferences()
+                                .edit()
+                                .putString(KIT_CONFIG_KEY, combinedJson)
+                                .apply();
+                        mHasUnappliedKitConfig = true;
+                    }
+                    saveTrustedSideloadedConfig(trustedOut);
+                    return combined;
+                } catch (Exception jse) {
 
+                }
             }
+            return null;
         }
-        return null;
     }
 
     public MParticleOptions.DataplanOptions getDataplanOptions() {
@@ -349,8 +447,24 @@ public class ConfigManager {
     }
 
     void saveConfigJson(JSONObject coreConfig, JSONArray kitConfig, String etag, String lastModified, Long timestamp) throws JSONException {
+        JSONArray trustedOut = coreConfig != null ? new JSONArray() : null;
+        JSONArray combinedKitConfig = coreConfig != null
+                ? SideloadedKitsUtils.INSTANCE.combineConfig(kitConfig, sideloadedKits, getTrustedSideloadedConfigArray(), trustedOut)
+                : null;
+        saveCombinedConfigJson(coreConfig, kitConfig, combinedKitConfig, trustedOut, etag, lastModified, timestamp);
+    }
+
+    private void saveCombinedConfigJson(
+            JSONObject coreConfig,
+            JSONArray rawKitConfig,
+            JSONArray combinedKitConfig,
+            JSONArray trustedSideloadedConfig,
+            String etag,
+            String lastModified,
+            Long timestamp
+    ) throws JSONException {
         if (coreConfig != null) {
-            String kitConfigString = kitConfig != null ? kitConfig.toString() : null;
+            String kitConfigString = rawKitConfig != null ? rawKitConfig.toString() : null;
             String sanitizedEtag = sanitizeHeaderValue(etag);
             String sanitizedLastModified = sanitizeHeaderValue(lastModified);
             Logger.debug("Updating core config to:\n" + coreConfig);
@@ -363,8 +477,12 @@ public class ConfigManager {
                     .apply();
             getKitConfigPreferences()
                     .edit()
-                    .putString(KIT_CONFIG_KEY, SideloadedKitsUtils.INSTANCE.combineConfig(kitConfig, sideloadedKits).toString())
+                    .putString(KIT_CONFIG_KEY, combinedKitConfig.toString())
                     .apply();
+            synchronized (this) {
+                mHasUnappliedKitConfig = true;
+            }
+            saveTrustedSideloadedConfig(trustedSideloadedConfig);
         } else {
             Logger.debug("clearing current configurations");
             clearConfig();
@@ -372,16 +490,21 @@ public class ConfigManager {
     }
 
     public void clearConfig() {
-        sPreferences.edit()
-                .remove(CONFIG_JSON)
-                .remove(CONFIG_JSON_TIMESTAMP)
-                .remove(Constants.PrefKeys.ETAG)
-                .remove(Constants.PrefKeys.IF_MODIFIED)
-                .apply();
-        getKitConfigPreferences()
-                .edit()
-                .remove(KIT_CONFIG_KEY)
-                .apply();
+        synchronized (this) {
+            sPreferences.edit()
+                    .remove(CONFIG_JSON)
+                    .remove(CONFIG_JSON_TIMESTAMP)
+                    .remove(Constants.PrefKeys.ETAG)
+                    .remove(Constants.PrefKeys.IF_MODIFIED)
+                    .apply();
+            getKitConfigPreferences()
+                    .edit()
+                    .remove(KIT_CONFIG_KEY)
+                    .remove(SIDELOADED_KIT_CONFIG_KEY)
+                    .remove(SIDELOADED_KIT_CONFIG_APP_RELEASE_KEY)
+                    .apply();
+            mHasUnappliedKitConfig = false;
+        }
     }
 
     public synchronized void updateConfig(JSONObject responseJSON) throws JSONException {
@@ -393,12 +516,28 @@ public class ConfigManager {
             String config = getKitConfigPreferences().getString(KIT_CONFIG_KEY, "");
             if (!config.isEmpty()) {
                 JSONArray kitConfig = new JSONArray(config);
-                JSONArray combined = SideloadedKitsUtils.INSTANCE.combineConfig(kitConfig, sideloadedKits);
+                JSONArray trustedOut = new JSONArray();
+                JSONArray combined = SideloadedKitsUtils.INSTANCE.combineConfig(
+                        kitConfig,
+                        sideloadedKits,
+                        getTrustedSideloadedConfigArray(),
+                        trustedOut
+                );
+                String combinedJson = combined.toString();
+                boolean changed = !combinedJson.equals(config) || mHasUnappliedKitConfig;
                 getKitConfigPreferences()
                         .edit()
-                        .putString(KIT_CONFIG_KEY, combined.toString())
+                        .putString(KIT_CONFIG_KEY, combinedJson)
                         .apply();
-                onConfigLoaded(ConfigType.KIT, kitConfig != combined);
+                saveTrustedSideloadedConfig(trustedOut);
+                if (changed && MParticle.getInstance() != null) {
+                    updateKitConfig(combined);
+                } else {
+                    if (changed) {
+                        mHasUnappliedKitConfig = true;
+                    }
+                    onConfigLoaded(ConfigType.KIT, kitConfig != combined);
+                }
             }
         } catch (JSONException e) {
             Logger.error(e);
@@ -412,20 +551,28 @@ public class ConfigManager {
             responseJSON = new JSONObject();
         }
         JSONArray kitConfig = responseJSON.has(KEY_EMBEDDED_KITS) ? (JSONArray) responseJSON.remove(KEY_EMBEDDED_KITS) : null;
-        saveConfigJson(responseJSON, kitConfig, etag, lastModified, System.currentTimeMillis());
+        JSONArray trustedOut = new JSONArray();
+        JSONArray combinedKitConfig = SideloadedKitsUtils.INSTANCE.combineConfig(
+                kitConfig,
+                sideloadedKits,
+                getTrustedSideloadedConfigArray(),
+                trustedOut
+        );
+        saveCombinedConfigJson(responseJSON, kitConfig, combinedKitConfig, trustedOut, etag, lastModified, System.currentTimeMillis());
         updateCoreConfig(responseJSON, true);
-        updateKitConfig(kitConfig);
+        updateKitConfig(combinedKitConfig);
     }
 
     public synchronized void reloadCoreConfig(JSONObject responseJSON) throws JSONException {
         updateCoreConfig(responseJSON, false);
     }
 
-    private synchronized void updateKitConfig(@Nullable JSONArray kitConfigs) {
+    private synchronized void updateKitConfig(@Nullable JSONArray combinedKitConfigs) {
         MParticle instance = MParticle.getInstance();
         if (instance != null) {
+            mHasUnappliedKitConfig = false;
             instance.Internal().getKitManager()
-                    .updateKits(kitConfigs)
+                    .updateKits(combinedKitConfigs)
                     .onKitsLoaded(() -> onConfigLoaded(ConfigType.KIT, true));
         }
     }

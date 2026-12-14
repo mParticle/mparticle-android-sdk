@@ -99,13 +99,39 @@ public class KitIntegrationFactory {
     private void loadSideloadedIntegrations(MParticleOptions options) {
         sideloadedKitMap.clear();
         for (SideloadedKit entry : options.getSideloadedKits()) {
-            if (entry instanceof MPSideloadedKit && !supportedKits.containsKey(((MPSideloadedKit) entry).getConfiguration().getKitId())) {
-                int kitId = ((MPSideloadedKit) entry).getConfiguration().getKitId();
-                supportedKits.put(kitId, entry.getClass());
-                sideloadedKitMap.put(kitId, (MPSideloadedKit) entry);
-                Logger.debug(((MPSideloadedKit) entry).getName() + " detected with kit id " + kitId);
+            if (entry instanceof MPSideloadedKit) {
+                MPSideloadedKit sideloadedKit = (MPSideloadedKit) entry;
+                KitConfiguration config = sideloadedKit.getConfiguration();
+                if (config != null) {
+                    int kitId = config.getKitId();
+                    if (kitId < MPSideloadedKit.MIN_SIDELOADED_KIT) {
+                        Logger.warning(
+                                "Skipping sideloaded kit " + safeKitName(sideloadedKit) +
+                                        " with id " + kitId +
+                                        ": sideloaded kit IDs must be >= " + MPSideloadedKit.MIN_SIDELOADED_KIT + "."
+                        );
+                        continue;
+                    }
+                    if (!supportedKits.containsKey(kitId)) {
+                        supportedKits.put(kitId, entry.getClass());
+                        sideloadedKitMap.put(kitId, sideloadedKit);
+                        Logger.debug(sideloadedKit.getName() + " detected with kit id " + kitId);
+                    }
+                }
             }
         }
+    }
+
+    private static String safeKitName(MPSideloadedKit sideloadedKit) {
+        try {
+            String name = sideloadedKit.getName();
+            if (name != null && !name.trim().isEmpty()) {
+                return name;
+            }
+        } catch (Exception ignored) {
+        }
+        String simpleName = sideloadedKit.getClass().getSimpleName();
+        return (simpleName != null && !simpleName.isEmpty()) ? simpleName : "unknown";
     }
 
     private void loadIntegrations(MParticleOptions options) {

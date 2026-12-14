@@ -22,6 +22,8 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedList;
@@ -30,6 +32,8 @@ import java.util.Map;
 
 public class KitConfiguration {
 
+    private final static BigDecimal MIN_INT_BD = BigDecimal.valueOf(Integer.MIN_VALUE);
+    private final static BigDecimal MAX_INT_BD = BigDecimal.valueOf(Integer.MAX_VALUE);
     private final static int ENTITY_PRODUCT = 1;
     private final static int ENTITY_PROMOTION = 2;
     private final static String FILTERED_PRODUCT_VALUE = "Unknown";
@@ -125,22 +129,58 @@ public class KitConfiguration {
         Map<String, JSONObject> sideloadedFiltersMap = sideloadedFilters.getFilters();
         if (sideloadedFiltersMap.containsKey(KEY_ATTRIBUTE_VALUE_FILTERING)) {
             JSONObject avfShouldIncludeMatchesJSONObject = sideloadedFiltersMap.get(KEY_ATTRIBUTE_VALUE_FILTERING);
-            if (avfShouldIncludeMatchesJSONObject.has(KEY_ATTRIBUTE_VALUE_FILTERING_SHOULD_INCLUDE_MATCHES)) {
-                try {
-                    this.avfShouldIncludeMatches = avfShouldIncludeMatchesJSONObject.getBoolean(KEY_ATTRIBUTE_VALUE_FILTERING_SHOULD_INCLUDE_MATCHES);
-                } catch (JSONException e) {
-                }
-            }
-            if (avfShouldIncludeMatchesJSONObject.has(KEY_ATTRIBUTE_VALUE_FILTERING_ATTRIBUTE)) {
-                try {
-                    this.avfHashedAttribute = avfShouldIncludeMatchesJSONObject.getInt(KEY_ATTRIBUTE_VALUE_FILTERING_ATTRIBUTE);
-                } catch (JSONException e) {
-                }
-            }
-            if (avfShouldIncludeMatchesJSONObject.has(KEY_ATTRIBUTE_VALUE_FILTERING_VALUE)) {
-                try {
-                    this.avfHashedValue = avfShouldIncludeMatchesJSONObject.getInt(KEY_ATTRIBUTE_VALUE_FILTERING_VALUE);
-                } catch (JSONException e) {
+            if (avfShouldIncludeMatchesJSONObject != null) {
+                boolean hasInclude = avfShouldIncludeMatchesJSONObject.has(KEY_ATTRIBUTE_VALUE_FILTERING_SHOULD_INCLUDE_MATCHES);
+                boolean hasAttribute = avfShouldIncludeMatchesJSONObject.has(KEY_ATTRIBUTE_VALUE_FILTERING_ATTRIBUTE);
+                boolean hasValue = avfShouldIncludeMatchesJSONObject.has(KEY_ATTRIBUTE_VALUE_FILTERING_VALUE);
+                if (hasInclude && hasAttribute && hasValue) {
+                    Boolean shouldIncludeMatches = extractExactBoolean(avfShouldIncludeMatchesJSONObject, KEY_ATTRIBUTE_VALUE_FILTERING_SHOULD_INCLUDE_MATCHES);
+                    Integer hashedAttribute = extractExactInt(avfShouldIncludeMatchesJSONObject, KEY_ATTRIBUTE_VALUE_FILTERING_ATTRIBUTE);
+                    Integer hashedValue = extractExactInt(avfShouldIncludeMatchesJSONObject, KEY_ATTRIBUTE_VALUE_FILTERING_VALUE);
+                    if (shouldIncludeMatches != null && hashedAttribute != null && hashedValue != null) {
+                        this.avfShouldIncludeMatches = shouldIncludeMatches;
+                        this.avfHashedAttribute = hashedAttribute;
+                        this.avfHashedValue = hashedValue;
+                        this.avfIsActive = true;
+                    } else {
+                        Logger.error("Issue when parsing sideloaded attribute value filtering configuration.");
+                    }
+                } else if (this.avfIsActive && (hasInclude || hasAttribute || hasValue)) {
+                    boolean valid = true;
+                    boolean shouldIncludeMatches = this.avfShouldIncludeMatches;
+                    int hashedAttribute = this.avfHashedAttribute;
+                    int hashedValue = this.avfHashedValue;
+                    if (hasInclude) {
+                        Boolean parsedInclude = extractExactBoolean(avfShouldIncludeMatchesJSONObject, KEY_ATTRIBUTE_VALUE_FILTERING_SHOULD_INCLUDE_MATCHES);
+                        if (parsedInclude != null) {
+                            shouldIncludeMatches = parsedInclude;
+                        } else {
+                            valid = false;
+                        }
+                    }
+                    if (valid && hasAttribute) {
+                        Integer parsedAttribute = extractExactInt(avfShouldIncludeMatchesJSONObject, KEY_ATTRIBUTE_VALUE_FILTERING_ATTRIBUTE);
+                        if (parsedAttribute != null) {
+                            hashedAttribute = parsedAttribute;
+                        } else {
+                            valid = false;
+                        }
+                    }
+                    if (valid && hasValue) {
+                        Integer parsedValue = extractExactInt(avfShouldIncludeMatchesJSONObject, KEY_ATTRIBUTE_VALUE_FILTERING_VALUE);
+                        if (parsedValue != null) {
+                            hashedValue = parsedValue;
+                        } else {
+                            valid = false;
+                        }
+                    }
+                    if (valid) {
+                        this.avfShouldIncludeMatches = shouldIncludeMatches;
+                        this.avfHashedAttribute = hashedAttribute;
+                        this.avfHashedValue = hashedValue;
+                    } else {
+                        Logger.error("Issue when parsing sideloaded attribute value filtering configuration.");
+                    }
                 }
             }
         }
@@ -200,6 +240,30 @@ public class KitConfiguration {
                 JSONObject userIdentityFilterSparseArray = sideloadedFiltersMap.get(KEY_USER_IDENTITY_FILTER);
                 if (userIdentityFilterSparseArray != null && userIdentityFilterSparseArray.length() > 0) {
                     this.mUserIdentityFilters = convertToSparseArray(userIdentityFilterSparseArray);
+                }
+            } catch (Exception e) {
+            }
+        }
+
+        if (sideloadedFiltersMap.containsKey(KEY_USER_ATTRIBUTE_FILTER)) {
+            try {
+                JSONObject userAttributeFilterSparseArray = sideloadedFiltersMap.get(KEY_USER_ATTRIBUTE_FILTER);
+                if (userAttributeFilterSparseArray != null && userAttributeFilterSparseArray.length() > 0) {
+                    SparseBooleanArray parsedUserAttributeFilters = parseStrictFilterOverlay(userAttributeFilterSparseArray);
+                    if (parsedUserAttributeFilters != null) {
+                        SparseBooleanArray merged = newSparseBooleanArray();
+                        if (this.mUserAttributeFilters != null) {
+                            for (int i = 0; i < this.mUserAttributeFilters.size(); i++) {
+                                int existingKey = this.mUserAttributeFilters.keyAt(i);
+                                merged.put(existingKey, this.mUserAttributeFilters.get(existingKey));
+                            }
+                        }
+                        for (int i = 0; i < parsedUserAttributeFilters.size(); i++) {
+                            int overlayKey = parsedUserAttributeFilters.keyAt(i);
+                            merged.put(overlayKey, parsedUserAttributeFilters.get(overlayKey));
+                        }
+                        this.mUserAttributeFilters = merged;
+                    }
                 }
             } catch (Exception e) {
             }
@@ -276,44 +340,172 @@ public class KitConfiguration {
         return result;
     }
 
+    private SparseBooleanArray parseStrictFilterOverlay(JSONObject json) {
+        SparseBooleanArray parsed = newSparseBooleanArray();
+        for (Iterator<String> iterator = json.keys(); iterator.hasNext(); ) {
+            String key = iterator.next();
+            int parsedKey;
+            try {
+                parsedKey = Integer.parseInt(key);
+            } catch (NumberFormatException e) {
+                Logger.error("Issue while parsing sideloaded user attribute filter configuration.");
+                return null;
+            }
+            Boolean boolVal = extractExactBoolean(json, key);
+            if (boolVal != null) {
+                parsed.put(parsedKey, boolVal);
+            } else {
+                Integer intVal = extractExactInt(json, key);
+                if (intVal != null && (intVal == 0 || intVal == 1)) {
+                    parsed.put(parsedKey, intVal == 1);
+                } else {
+                    Logger.error("Issue while parsing sideloaded user attribute filter configuration.");
+                    return null;
+                }
+            }
+        }
+        if (parsed.size() != json.length()) {
+            return null;
+        }
+        return parsed;
+    }
+
+    private static Boolean extractExactBoolean(JSONObject json, String key) {
+        Object raw = json.opt(key);
+        if (raw instanceof Boolean) {
+            return (Boolean) raw;
+        }
+        if (raw instanceof String) {
+            String str = (String) raw;
+            if ("true".equalsIgnoreCase(str)) {
+                return Boolean.TRUE;
+            }
+            if ("false".equalsIgnoreCase(str)) {
+                return Boolean.FALSE;
+            }
+        }
+        return null;
+    }
+
+    private static Integer extractExactInt(JSONObject json, String key) {
+        Object raw = json.opt(key);
+        if (raw instanceof Integer) {
+            return (Integer) raw;
+        }
+        if (raw instanceof Byte || raw instanceof Short) {
+            return ((Number) raw).intValue();
+        }
+        if (raw instanceof Long) {
+            long longVal = ((Long) raw).longValue();
+            return (longVal >= Integer.MIN_VALUE && longVal <= Integer.MAX_VALUE) ? (int) longVal : null;
+        }
+        if (raw instanceof BigInteger) {
+            return parseExactInt(new BigDecimal((BigInteger) raw));
+        }
+        if (raw instanceof BigDecimal) {
+            return parseExactInt((BigDecimal) raw);
+        }
+        if (raw instanceof Number) {
+            double doubleVal = ((Number) raw).doubleValue();
+            if (Double.isNaN(doubleVal) || Double.isInfinite(doubleVal)) {
+                return null;
+            }
+            return parseExactInt(BigDecimal.valueOf(doubleVal));
+        }
+        if (raw instanceof String) {
+            String trimmed = ((String) raw).trim();
+            if (trimmed.isEmpty() || !isAsciiNumericString(trimmed)) {
+                return null;
+            }
+            try {
+                return Integer.parseInt(trimmed);
+            } catch (NumberFormatException e) {
+                try {
+                    return parseExactInt(new BigDecimal(trimmed));
+                } catch (NumberFormatException ignored) {
+                    return null;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean isAsciiNumericString(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            boolean valid = (ch >= '0' && ch <= '9')
+                    || ch == '+'
+                    || ch == '-'
+                    || ch == '.'
+                    || ch == 'e'
+                    || ch == 'E';
+            if (!valid) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static Integer parseExactInt(BigDecimal value) {
+        if (value.signum() == 0) {
+            return 0;
+        }
+        if (value.compareTo(MIN_INT_BD) < 0 || value.compareTo(MAX_INT_BD) > 0) {
+            return null;
+        }
+        try {
+            if (value.stripTrailingZeros().scale() > 0) {
+                return null;
+            }
+            return value.intValueExact();
+        } catch (ArithmeticException ignored) {
+            return null;
+        }
+    }
+
     private JSONObject getKeyFilters() throws JSONException {
         JSONObject keyFilters = new JSONObject();
-        JSONObject typeFilters = convertSparseArrayToJsonObject(this.mTypeFilters);
+        JSONObject typeFilters = convertSparseArrayToIntJsonObject(this.mTypeFilters);
         if (typeFilters != null) {
             keyFilters.put(KEY_EVENT_TYPES_FILTER, typeFilters);
         }
 
-        JSONObject mNameFilters = convertSparseArrayToJsonObject(this.mNameFilters);
+        JSONObject mNameFilters = convertSparseArrayToIntJsonObject(this.mNameFilters);
         if (mNameFilters != null) {
             keyFilters.put(KEY_EVENT_NAMES_FILTER, mNameFilters);
         }
 
-        JSONObject mAttributeFilters = convertSparseArrayToJsonObject(this.mAttributeFilters);
+        JSONObject mAttributeFilters = convertSparseArrayToIntJsonObject(this.mAttributeFilters);
         if (mAttributeFilters != null) {
             keyFilters.put(KEY_EVENT_ATTRIBUTES_FILTER, mAttributeFilters);
         }
 
-        JSONObject mScreenNameFilters = convertSparseArrayToJsonObject(this.mScreenNameFilters);
+        JSONObject mScreenNameFilters = convertSparseArrayToIntJsonObject(this.mScreenNameFilters);
         if (mScreenNameFilters != null) {
             keyFilters.put(KEY_SCREEN_NAME_FILTER, mScreenNameFilters);
         }
 
-        JSONObject mScreenAttributeFilters = convertSparseArrayToJsonObject(this.mScreenAttributeFilters);
+        JSONObject mScreenAttributeFilters = convertSparseArrayToIntJsonObject(this.mScreenAttributeFilters);
         if (mScreenAttributeFilters != null) {
             keyFilters.put(KEY_SCREEN_ATTRIBUTES_FILTER, mScreenAttributeFilters);
         }
 
-        JSONObject mUserIdentityFilters = convertSparseArrayToJsonObject(this.mUserIdentityFilters);
+        JSONObject mUserIdentityFilters = convertSparseArrayToIntJsonObject(this.mUserIdentityFilters);
         if (mUserIdentityFilters != null) {
             keyFilters.put(KEY_USER_IDENTITY_FILTER, mUserIdentityFilters);
         }
 
-        JSONObject mCommerceAttributeFilters = convertSparseArrayToJsonObject(this.mCommerceAttributeFilters);
+        JSONObject mUserAttributeFilters = convertSparseArrayToIntJsonObject(this.mUserAttributeFilters);
+        if (mUserAttributeFilters != null) {
+            keyFilters.put(KEY_USER_ATTRIBUTE_FILTER, mUserAttributeFilters);
+        }
+
+        JSONObject mCommerceAttributeFilters = convertSparseArrayToIntJsonObject(this.mCommerceAttributeFilters);
         if (mCommerceAttributeFilters != null) {
             keyFilters.put(KEY_COMMERCE_ATTRIBUTE_FILTER, mCommerceAttributeFilters);
         }
 
-        JSONObject mCommerceEntityFilters = convertSparseArrayToJsonObject(this.mCommerceEntityFilters);
+        JSONObject mCommerceEntityFilters = convertSparseArrayToIntJsonObject(this.mCommerceEntityFilters);
         if (mCommerceEntityFilters != null) {
             keyFilters.put(KEY_COMMERCE_ENTITY_FILTERS, mCommerceEntityFilters);
         }
@@ -335,7 +527,7 @@ public class KitConfiguration {
         if (this.mCommerceEntityAttributeFilters != null && !this.mCommerceEntityAttributeFilters.isEmpty()) {
             JSONObject entityFilter = new JSONObject();
             for (Map.Entry<Integer, SparseBooleanArray> entity : this.mCommerceEntityAttributeFilters.entrySet()) {
-                JSONObject convertedObj = convertSparseArrayToJsonObject(entity.getValue());
+                JSONObject convertedObj = convertSparseArrayToIntJsonObject(entity.getValue());
                 entityFilter.put(Integer.toString(entity.getKey()), convertedObj);
             }
             keyFilters.put(KEY_COMMERCE_ENTITY_ATTRIBUTE_FILTERS, entityFilter);
@@ -356,11 +548,22 @@ public class KitConfiguration {
 
     private JSONArray getCustomMapping() {
         JSONArray array = new JSONArray();
-        for (CustomMapping mapping : this.customMappingList) {
-            JSONObject rawJson = mapping.rawJsonProjection;
-            if (rawJson != null) {
-                array.put(rawJson);
+        if (this.customMappingList != null) {
+            for (CustomMapping mapping : this.customMappingList) {
+                JSONObject rawJson = mapping.rawJsonProjection;
+                if (rawJson != null) {
+                    array.put(rawJson);
+                }
             }
+        }
+        if (this.defaultCustomMapping != null && this.defaultCustomMapping.rawJsonProjection != null) {
+            array.put(this.defaultCustomMapping.rawJsonProjection);
+        }
+        if (this.defaultScreenCustomMapping != null && this.defaultScreenCustomMapping.rawJsonProjection != null) {
+            array.put(this.defaultScreenCustomMapping.rawJsonProjection);
+        }
+        if (this.defaultCommerceCustomMapping != null && this.defaultCommerceCustomMapping.rawJsonProjection != null) {
+            array.put(this.defaultCommerceCustomMapping.rawJsonProjection);
         }
         return array;
     }
@@ -398,7 +601,7 @@ public class KitConfiguration {
             }
 
             if (!this.settings.isEmpty()) {
-                object.put(KEY_PROPERTIES, this.settings.toString());
+                object.put(KEY_PROPERTIES, new JSONObject(this.settings));
             }
 
             JSONObject keyFilters = getKeyFilters();
@@ -443,6 +646,22 @@ public class KitConfiguration {
         return obj;
     }
 
+    private static JSONObject convertSparseArrayToIntJsonObject(SparseBooleanArray array) throws JSONException {
+        if (array == null || array.size() == 0) {
+            return null;
+        }
+        JSONObject object = new JSONObject();
+        for (int i = 0; i < array.size(); i++) {
+            int key = array.keyAt(i);
+            try {
+                object.put(Integer.toString(key), array.get(key) ? 1 : 0);
+            } catch (JSONException jse) {
+                Logger.error("Issue while parsing kit configuration: " + jse.getMessage());
+            }
+        }
+        return object;
+    }
+
     public static JSONObject convertSparseArrayToJsonObject(SparseBooleanArray array) throws JSONException {
         if (array == null || array.size() == 0) {
             return null;
@@ -466,16 +685,26 @@ public class KitConfiguration {
     public KitConfiguration parseConfiguration(JSONObject json) throws JSONException {
         kitId = json.optInt(KEY_ID);
         if (json.has(KEY_ATTRIBUTE_VALUE_FILTERING)) {
-            avfIsActive = true;
+            avfIsActive = false;
             try {
                 JSONObject avfJson = json.getJSONObject(KEY_ATTRIBUTE_VALUE_FILTERING);
-                avfShouldIncludeMatches = avfJson.getBoolean(KEY_ATTRIBUTE_VALUE_FILTERING_SHOULD_INCLUDE_MATCHES);
-                avfHashedAttribute = avfJson.getInt(KEY_ATTRIBUTE_VALUE_FILTERING_ATTRIBUTE);
-                avfHashedValue = avfJson.getInt(KEY_ATTRIBUTE_VALUE_FILTERING_VALUE);
+                Boolean shouldIncludeMatches = extractExactBoolean(avfJson, KEY_ATTRIBUTE_VALUE_FILTERING_SHOULD_INCLUDE_MATCHES);
+                Integer hashedAttribute = extractExactInt(avfJson, KEY_ATTRIBUTE_VALUE_FILTERING_ATTRIBUTE);
+                Integer hashedValue = extractExactInt(avfJson, KEY_ATTRIBUTE_VALUE_FILTERING_VALUE);
+                if (shouldIncludeMatches != null && hashedAttribute != null && hashedValue != null) {
+                    avfShouldIncludeMatches = shouldIncludeMatches;
+                    avfHashedAttribute = hashedAttribute;
+                    avfHashedValue = hashedValue;
+                    avfIsActive = true;
+                } else {
+                    Logger.error("Issue when parsing attribute value filtering configuration.");
+                }
             } catch (JSONException jse) {
                 Logger.error("Issue when parsing attribute value filtering configuration: " + jse.getMessage());
                 avfIsActive = false;
             }
+        } else {
+            avfIsActive = false;
         }
         if (json.has(KEY_PROPERTIES)) {
             JSONObject propJson = json.getJSONObject(KEY_PROPERTIES);
@@ -571,6 +800,8 @@ public class KitConfiguration {
         }
         customMappingList = new LinkedList<CustomMapping>();
         defaultCustomMapping = null;
+        defaultScreenCustomMapping = null;
+        defaultCommerceCustomMapping = null;
         if (json.has(KEY_PROJECTIONS)) {
             JSONArray projections = json.getJSONArray(KEY_PROJECTIONS);
             for (int i = 0; i < projections.length(); i++) {
@@ -954,15 +1185,24 @@ public class KitConfiguration {
         return userBucket >= lowBracket && userBucket < highBracket;
     }
 
+    SparseBooleanArray newSparseBooleanArray() {
+        return new SparseBooleanArray();
+    }
+
     protected SparseBooleanArray convertToSparseArray(JSONObject json) {
-        SparseBooleanArray map = new SparseBooleanArray();
+        SparseBooleanArray map = newSparseBooleanArray();
         if (json == null) {
             return map;
         }
         for (Iterator<String> iterator = json.keys(); iterator.hasNext(); ) {
             try {
                 String key = iterator.next();
-                map.put(Integer.parseInt(key), json.getInt(key) == 1);
+                Object value = json.get(key);
+                if (value instanceof Boolean) {
+                    map.put(Integer.parseInt(key), (Boolean) value);
+                } else {
+                    map.put(Integer.parseInt(key), json.getInt(key) == 1);
+                }
             } catch (JSONException jse) {
                 Logger.error("Issue while parsing kit configuration: " + jse.getMessage());
             } catch (Exception e) {

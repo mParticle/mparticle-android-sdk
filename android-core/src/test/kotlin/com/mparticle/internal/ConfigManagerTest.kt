@@ -2,6 +2,8 @@ package com.mparticle.internal
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import com.mparticle.MParticle
 import com.mparticle.MParticleOptions
 import com.mparticle.MockMParticle
@@ -147,6 +149,663 @@ class ConfigManagerTest {
                 .getString(ConfigManager.CONFIG_JSON, null)
                 ?.let { JSONObject(it) }
         `object`?.keys()?.hasNext()?.let { Assert.assertTrue(it) }
+    }
+
+    @Test
+    fun testLiveUpdateConfigEnforcesSideloadedKitIsolation() {
+        val sideloadedId = 1000042
+        val localFilterJson =
+            JSONObject()
+                .put("id", sideloadedId)
+                .put("eau", true)
+                .put("hs", JSONObject().put("et", JSONObject().put("50", false)))
+        var getJsonConfigCalls = 0
+        val sideloadedKit =
+            object : SideloadedKit {
+                override fun kitId(): Int = sideloadedId
+
+                override fun getName(): String = "IsolatedSideloadedKit"
+
+                override fun getJsonConfig(): JSONObject {
+                    getJsonConfigCalls++
+                    return localFilterJson
+                }
+            }
+        val managerWithSideloaded =
+            ConfigManager(
+                context,
+                MParticle.Environment.Production,
+                "some api key",
+                "some api secret",
+                null,
+                null,
+                null,
+                null,
+                null,
+                listOf(sideloadedKit),
+            )
+        var capturedLiveKitConfigs: JSONArray? = null
+        Mockito.`when`(mockMp.Internal().kitManager.updateKits(Mockito.any())).thenAnswer { inv ->
+            capturedLiveKitConfigs = inv.getArgument(0) as? JSONArray
+            KitsLoadedCallback()
+        }
+
+        val forgedRemoteConfig =
+            JSONObject().put(
+                "eks",
+                JSONArray()
+                    .put(JSONObject().put("id", 64).put("eau", false))
+                    .put(JSONObject().put("id", sideloadedId).put("eau", false))
+                    .put(JSONObject().put("id", 1000099).put("eau", false))
+                    .put(JSONObject().put("id", 77.5).put("eau", false))
+                    .put(JSONObject().put("id", "invalid")),
+            )
+        managerWithSideloaded.updateConfig(forgedRemoteConfig)
+
+        Assert.assertNotNull(capturedLiveKitConfigs)
+        Assert.assertEquals(1, getJsonConfigCalls)
+        Assert.assertEquals(2, capturedLiveKitConfigs!!.length())
+        val first = capturedLiveKitConfigs!!.getJSONObject(0)
+        val second = capturedLiveKitConfigs!!.getJSONObject(1)
+        Assert.assertEquals(64, first.getInt("id"))
+        Assert.assertEquals(sideloadedId, second.getInt("id"))
+        Assert.assertTrue(second.getBoolean("eau"))
+        Assert.assertFalse(second.getJSONObject("hs").getJSONObject("et").getBoolean("50"))
+
+        capturedLiveKitConfigs = null
+        managerWithSideloaded.updateConfig(JSONObject())
+        Assert.assertNotNull(capturedLiveKitConfigs)
+        Assert.assertEquals(2, getJsonConfigCalls)
+        Assert.assertEquals(1, capturedLiveKitConfigs!!.length())
+        Assert.assertEquals(sideloadedId, capturedLiveKitConfigs!!.getJSONObject(0).getInt("id"))
+        Assert.assertTrue(capturedLiveKitConfigs!!.getJSONObject(0).getBoolean("eau"))
+    }
+
+    @Test
+    fun testCombineConfigRejectsInvalidIdsAndMismatchedSideloadedConfig() {
+        val remoteConfig =
+            JSONArray()
+                .put(JSONObject().put("id", 64))
+                .put(JSONObject().put("id", " 65 "))
+                .put(JSONObject().put("id", "66.0"))
+                .put(JSONObject().put("id", -1))
+                .put(JSONObject().put("id", 77.5))
+                .put(JSONObject().put("id", "67.00000000000000001"))
+                .put(JSONObject().put("id", "1e100000000"))
+                .put(JSONObject().put("id", "10e2147483647"))
+                .put(JSONObject().put("id", "\u200068\u2000"))
+                .put(JSONObject().put("id", "\u0666\u0669"))
+                .put(JSONObject().put("id", 1000000))
+                .put(JSONObject())
+        val lowIdSideloaded =
+            object : SideloadedKit {
+                override fun kitId(): Int = 999999
+
+                override fun getName(): String = "LowIdKit"
+
+                override fun getJsonConfig(): JSONObject = JSONObject().put("id", 999999)
+            }
+        val mismatchedSideloaded =
+            object : SideloadedKit {
+                override fun kitId(): Int = 1000010
+
+                override fun getName(): String = "MismatchedIdKit"
+
+                override fun getJsonConfig(): JSONObject = JSONObject().put("id", 64)
+            }
+        val validSideloaded =
+            object : SideloadedKit {
+                override fun kitId(): Int = 1000011
+
+                override fun getName(): String = "ValidSideloadedKit"
+
+                override fun getJsonConfig(): JSONObject = JSONObject().put("id", 1000011)
+            }
+
+        val warnings = mutableListOf<String>()
+        val previousLogHandler = Logger.getLogHandler()
+        Logger.setLogHandler(
+            object : Logger.AbstractLogHandler() {
+                override fun isADBLoggable(tag: String?, logLevel: Int): Boolean = true
+
+                override fun verbose(error: Throwable?, message: String?) {}
+
+                override fun info(error: Throwable?, message: String?) {}
+
+                override fun debug(error: Throwable?, message: String?) {}
+
+                override fun warning(error: Throwable?, message: String?) {
+                    if (message != null) {
+                        warnings.add(message)
+                    }
+                }
+
+                override fun error(error: Throwable?, message: String?) {}
+            },
+        )
+        val combined =
+            try {
+                SideloadedKitsUtils.combineConfig(
+                    remoteConfig,
+                    listOf(lowIdSideloaded, mismatchedSideloaded, validSideloaded),
+                )
+            } finally {
+                Logger.setLogHandler(previousLogHandler)
+            }
+        Assert.assertEquals(5, combined.length())
+        Assert.assertEquals(64, combined.getJSONObject(0).getInt("id"))
+        Assert.assertEquals(65, combined.getJSONObject(1).getString("id").trim().toInt())
+        Assert.assertEquals("66.0", combined.getJSONObject(2).getString("id"))
+        Assert.assertEquals(-1, combined.getJSONObject(3).getInt("id"))
+        Assert.assertEquals(1000011, combined.getJSONObject(4).getInt("id"))
+        Assert.assertTrue(
+            warnings.any { it.contains("LowIdKit") && it.contains("999999") && it.contains("1000000") },
+        )
+
+        var threwOnMalformedRemoteItem = false
+        try {
+            SideloadedKitsUtils.combineConfig(
+                JSONArray().put(JSONObject().put("id", 64)).put("not-a-json-object"),
+                listOf(validSideloaded),
+            )
+        } catch (e: org.json.JSONException) {
+            threwOnMalformedRemoteItem = true
+        }
+        Assert.assertTrue(threwOnMalformedRemoteItem)
+    }
+
+    @Test
+    fun testGetLatestKitConfigurationSanitizesCachedSideloadedEntries() {
+        val sideloadedId = 1000042
+        val localFilterJson =
+            JSONObject()
+                .put("id", sideloadedId)
+                .put("eau", true)
+                .put("hs", JSONObject().put("et", JSONObject().put("50", false)))
+        val sideloadedKit =
+            object : SideloadedKit {
+                override fun kitId(): Int = sideloadedId
+
+                override fun getName(): String = "CachedSideloadedKit"
+
+                override fun getJsonConfig(): JSONObject = localFilterJson
+            }
+        val managerWithSideloaded =
+            ConfigManager(
+                context,
+                MParticle.Environment.Production,
+                "some api key",
+                "some api secret",
+                null,
+                null,
+                null,
+                null,
+                null,
+                listOf(sideloadedKit),
+            )
+
+        val staleCachedArray =
+            JSONArray()
+                .put(JSONObject().put("id", 64).put("eau", false))
+                .put(JSONObject().put("id", sideloadedId).put("eau", false))
+                .put(JSONObject().put("id", 1000099).put("eau", false))
+                .put(JSONObject().put("id", 77.5).put("eau", false))
+        managerWithSideloaded
+            .kitConfigPreferences
+            .edit()
+            .putString(ConfigManager.KIT_CONFIG_KEY, staleCachedArray.toString())
+            .apply()
+
+        val latest = managerWithSideloaded.latestKitConfiguration
+        Assert.assertNotNull(latest)
+        Assert.assertEquals(2, latest!!.length())
+        Assert.assertEquals(64, latest.getJSONObject(0).getInt("id"))
+        Assert.assertEquals(sideloadedId, latest.getJSONObject(1).getInt("id"))
+        Assert.assertTrue(latest.getJSONObject(1).getBoolean("eau"))
+        Assert.assertFalse(latest.getJSONObject(1).getJSONObject("hs").getJSONObject("et").getBoolean("50"))
+    }
+
+    @Test
+    fun testCombineConfigIsolatesThrowingAndDuplicateSideloadedKits() {
+        val remoteConfig =
+            JSONArray()
+                .put(JSONObject().put("id", 64).put("eau", true))
+                .put(JSONObject().put("id", 64).put("eau", false))
+        val cachedConfig =
+            JSONArray()
+                .put(JSONObject().put("id", 1000020).put("eau", true))
+                .put(JSONObject().put("id", 1000023).put("eau", true))
+                .put(JSONObject().put("id", 1000099).put("eau", false))
+        val throwingKit =
+            object : SideloadedKit {
+                override fun kitId(): Int = 1000020
+
+                override fun getName(): String = "ThrowingKit"
+
+                override fun getJsonConfig(): JSONObject = throw IllegalStateException("broken config")
+            }
+        val duplicateAfterThrowing =
+            object : SideloadedKit {
+                override fun kitId(): Int = 1000020
+
+                override fun getName(): String = "DuplicateAfterThrowingKit"
+
+                override fun getJsonConfig(): JSONObject = JSONObject().put("id", 1000020).put("eau", false)
+            }
+        val nullFirstDuplicate =
+            object : SideloadedKit {
+                override fun kitId(): Int = 1000022
+
+                override fun getName(): String = "NullFirstKit"
+
+                override fun getJsonConfig(): JSONObject? = null
+            }
+        val secondDuplicateAfterNull =
+            object : SideloadedKit {
+                override fun kitId(): Int = 1000022
+
+                override fun getName(): String = "SecondDuplicateAfterNullKit"
+
+                override fun getJsonConfig(): JSONObject = JSONObject().put("id", 1000022).put("eau", true)
+            }
+        val nullWithCachedFallback =
+            object : SideloadedKit {
+                override fun kitId(): Int = 1000023
+
+                override fun getName(): String = "NullWithCachedFallbackKit"
+
+                override fun getJsonConfig(): JSONObject? = null
+            }
+        val validKit =
+            object : SideloadedKit {
+                override fun kitId(): Int = 1000021
+
+                override fun getName(): String = "ValidKit"
+
+                override fun getJsonConfig(): JSONObject = JSONObject().put("id", 1000021)
+            }
+
+        val trustedOut = JSONArray()
+        val combined =
+            SideloadedKitsUtils.combineConfig(
+                remoteConfig,
+                listOf(
+                    throwingKit,
+                    duplicateAfterThrowing,
+                    nullFirstDuplicate,
+                    secondDuplicateAfterNull,
+                    nullWithCachedFallback,
+                    validKit,
+                ),
+                cachedConfig,
+                trustedOut,
+            )
+        Assert.assertEquals(3, combined.length())
+        Assert.assertEquals(64, combined.getJSONObject(0).getInt("id"))
+        Assert.assertTrue(combined.getJSONObject(0).getBoolean("eau"))
+        Assert.assertEquals(1000020, combined.getJSONObject(1).getInt("id"))
+        Assert.assertTrue(combined.getJSONObject(1).getBoolean("eau"))
+        Assert.assertEquals(1000021, combined.getJSONObject(2).getInt("id"))
+        Assert.assertEquals(2, trustedOut.length())
+    }
+
+    @Test
+    fun testUpdateConfigAndStartupPreserveTrustedSideloadedKitAndRecoverOn304() {
+        val sideloadedId = 1000055
+        val initialLocalConfig = JSONObject().put("id", sideloadedId).put("eau", true)
+        var mode = "valid"
+        val flakyKit =
+            object : SideloadedKit {
+                override fun kitId(): Int = sideloadedId
+
+                override fun getName(): String = "FlakySideloadedKit"
+
+                override fun getJsonConfig(): JSONObject? = when (mode) {
+                    "throw" -> throw IllegalStateException("temporary export failure")
+                    "null" -> null
+                    "mismatch" -> JSONObject().put("id", 64)
+                    else -> initialLocalConfig
+                }
+            }
+        val managerWithFlaky =
+            ConfigManager(
+                context,
+                MParticle.Environment.Production,
+                "some api key",
+                "some api secret",
+                null,
+                null,
+                null,
+                null,
+                null,
+                listOf(flakyKit),
+            )
+        var capturedLiveKitConfigs: JSONArray? = null
+        val kitManager = MParticle.getInstance()!!.Internal().kitManager
+        Mockito.`when`(kitManager.updateKits(Mockito.any())).thenAnswer { inv ->
+            capturedLiveKitConfigs = inv.getArgument(0) as? JSONArray
+            KitsLoadedCallback()
+        }
+
+        // Legacy KIT_CONFIG_KEY entry without trusted sideloaded cache must not be trusted on export failure.
+        managerWithFlaky
+            .kitConfigPreferences
+            .edit()
+            .putString(
+                ConfigManager.KIT_CONFIG_KEY,
+                JSONArray()
+                    .put(JSONObject().put("id", 64))
+                    .put(JSONObject().put("id", sideloadedId).put("eau", false))
+                    .toString(),
+            ).apply()
+        mode = "throw"
+        val legacyFallback = managerWithFlaky.latestKitConfiguration
+        Assert.assertNotNull(legacyFallback)
+        Assert.assertEquals(1, legacyFallback!!.length())
+        Assert.assertEquals(64, legacyFallback.getJSONObject(0).getInt("id"))
+
+        // Startup persists newly exported local config so subsequent export failures keep it active.
+        mode = "valid"
+        val startupValid = managerWithFlaky.latestKitConfiguration
+        Assert.assertNotNull(startupValid)
+        Assert.assertEquals(2, startupValid!!.length())
+        Assert.assertEquals(sideloadedId, startupValid.getJSONObject(1).getInt("id"))
+        Assert.assertTrue(startupValid.getJSONObject(1).getBoolean("eau"))
+
+        mode = "throw"
+        capturedLiveKitConfigs = null
+        managerWithFlaky.updateConfig(JSONObject().put("eks", JSONArray().put(JSONObject().put("id", 64))))
+        Assert.assertNotNull(capturedLiveKitConfigs)
+        Assert.assertEquals(2, capturedLiveKitConfigs!!.length())
+        Assert.assertEquals(sideloadedId, capturedLiveKitConfigs!!.getJSONObject(1).getInt("id"))
+        Assert.assertTrue(capturedLiveKitConfigs!!.getJSONObject(1).getBoolean("eau"))
+
+        mode = "mismatch"
+        capturedLiveKitConfigs = null
+        managerWithFlaky.updateConfig(JSONObject().put("eks", JSONArray().put(JSONObject().put("id", 64))))
+        Assert.assertNotNull(capturedLiveKitConfigs)
+        Assert.assertEquals(2, capturedLiveKitConfigs!!.length())
+        Assert.assertEquals(sideloadedId, capturedLiveKitConfigs!!.getJSONObject(1).getInt("id"))
+
+        mode = "null"
+        val startupConfig = managerWithFlaky.latestKitConfiguration
+        Assert.assertNotNull(startupConfig)
+        Assert.assertEquals(1, startupConfig!!.length())
+        Assert.assertEquals(64, startupConfig.getJSONObject(0).getInt("id"))
+
+        // After explicit withdrawal, a subsequent export throw must not revive the withdrawn kit.
+        mode = "throw"
+        val afterWithdrawThrow = managerWithFlaky.latestKitConfiguration
+        Assert.assertNotNull(afterWithdrawThrow)
+        Assert.assertEquals(1, afterWithdrawThrow!!.length())
+        Assert.assertEquals(64, afterWithdrawThrow.getJSONObject(0).getInt("id"))
+
+        managerWithFlaky
+            .kitConfigPreferences
+            .edit()
+            .putString(ConfigManager.KIT_CONFIG_KEY, JSONArray().put(JSONObject().put("id", 64)).toString())
+            .apply()
+        mode = "valid"
+        capturedLiveKitConfigs = null
+        managerWithFlaky.configUpToDate()
+        Assert.assertNotNull(capturedLiveKitConfigs)
+        Assert.assertEquals(2, capturedLiveKitConfigs!!.length())
+        Assert.assertEquals(sideloadedId, capturedLiveKitConfigs!!.getJSONObject(1).getInt("id"))
+
+        // A transient kitId() exception must retain the trusted sideloaded config rather than evicting it.
+        val throwingIdKit =
+            object : SideloadedKit {
+                override fun kitId(): Int = throw IllegalStateException("temporary id failure")
+
+                override fun getName(): String = "ThrowingIdSideloadedKit"
+
+                override fun getJsonConfig(): JSONObject = JSONObject().put("id", sideloadedId)
+            }
+        val withdrawnKit =
+            object : SideloadedKit {
+                override fun kitId(): Int = sideloadedId + 1
+
+                override fun getName(): String = "WithdrawnSideloadedKit"
+
+                override fun getJsonConfig(): JSONObject? = null
+            }
+        val trustedBeforeIdThrow =
+            JSONArray()
+                .put(JSONObject().put("id", sideloadedId).put("eau", true))
+                .put(JSONObject().put("id", sideloadedId + 1).put("eau", true))
+        val outTrustedAfterIdThrow = JSONArray()
+        val combinedAfterIdThrow =
+            SideloadedKitsUtils.combineConfig(
+                JSONArray().put(JSONObject().put("id", 64)),
+                listOf(throwingIdKit, withdrawnKit),
+                trustedBeforeIdThrow,
+                outTrustedAfterIdThrow,
+            )
+        Assert.assertEquals(2, combinedAfterIdThrow.length())
+        Assert.assertEquals(64, combinedAfterIdThrow.getJSONObject(0).getInt("id"))
+        Assert.assertEquals(sideloadedId, combinedAfterIdThrow.getJSONObject(1).getInt("id"))
+        Assert.assertEquals(1, outTrustedAfterIdThrow.length())
+        Assert.assertEquals(sideloadedId, outTrustedAfterIdThrow.getJSONObject(0).getInt("id"))
+    }
+
+    @Test
+    fun testInvalid2xxSideloadedWithdrawalAndRecoveryApplyOnNext304() {
+        val sideloadedId = 1000056
+        val localConfig = JSONObject().put("id", sideloadedId).put("eau", true)
+        var mode = "valid"
+        val toggleKit =
+            object : SideloadedKit {
+                override fun kitId(): Int = sideloadedId
+
+                override fun getName(): String = "ToggleSideloadedKit"
+
+                override fun getJsonConfig(): JSONObject? = when (mode) {
+                    "null" -> null
+                    else -> localConfig
+                }
+            }
+        val managerWithToggle =
+            ConfigManager(
+                context,
+                MParticle.Environment.Production,
+                "some api key",
+                "some api secret",
+                null,
+                null,
+                null,
+                null,
+                null,
+                listOf(toggleKit),
+            )
+        var updateCalls = 0
+        var capturedLiveKitConfigs: JSONArray? = null
+        val kitManager = MParticle.getInstance()!!.Internal().kitManager
+        Mockito.`when`(kitManager.updateKits(Mockito.any())).thenAnswer { inv ->
+            updateCalls += 1
+            capturedLiveKitConfigs = inv.getArgument(0) as? JSONArray
+            KitsLoadedCallback()
+        }
+
+        // Initial 200 applies both remote kit 64 and sideloaded kit 1000056.
+        managerWithToggle.updateConfig(JSONObject().put("eks", JSONArray().put(JSONObject().put("id", 64))))
+        Assert.assertEquals(1, updateCalls)
+        Assert.assertEquals(2, capturedLiveKitConfigs!!.length())
+        Assert.assertEquals(sideloadedId, capturedLiveKitConfigs!!.getJSONObject(1).getInt("id"))
+
+        // Sideloaded kit withdraws; invalid 2xx calls getLatestKitConfiguration without applying while kit 64 remains cached.
+        mode = "null"
+        val cachedAfterWithdraw = managerWithToggle.latestKitConfiguration
+        Assert.assertNotNull(cachedAfterWithdraw)
+        Assert.assertEquals(1, cachedAfterWithdraw!!.length())
+        Assert.assertEquals(64, cachedAfterWithdraw.getJSONObject(0).getInt("id"))
+        Assert.assertEquals(1, updateCalls)
+
+        // Next 304 must apply the withdrawal even though KIT_CONFIG_KEY already holds the updated JSON.
+        capturedLiveKitConfigs = null
+        managerWithToggle.configUpToDate()
+        Assert.assertEquals(2, updateCalls)
+        Assert.assertNotNull(capturedLiveKitConfigs)
+        Assert.assertEquals(1, capturedLiveKitConfigs!!.length())
+        Assert.assertEquals(64, capturedLiveKitConfigs!!.getJSONObject(0).getInt("id"))
+
+        // A subsequent 304 with no further changes does not re-apply kits.
+        managerWithToggle.configUpToDate()
+        Assert.assertEquals(2, updateCalls)
+
+        // Twin case: sideloaded kit recovers during an invalid 2xx cache read, then next 304 must activate it.
+        mode = "valid"
+        val cachedAfterRecovery = managerWithToggle.latestKitConfiguration
+        Assert.assertNotNull(cachedAfterRecovery)
+        Assert.assertEquals(2, cachedAfterRecovery!!.length())
+        Assert.assertEquals(sideloadedId, cachedAfterRecovery.getJSONObject(1).getInt("id"))
+        Assert.assertEquals(2, updateCalls)
+
+        capturedLiveKitConfigs = null
+        managerWithToggle.configUpToDate()
+        Assert.assertEquals(3, updateCalls)
+        Assert.assertNotNull(capturedLiveKitConfigs)
+        Assert.assertEquals(2, capturedLiveKitConfigs!!.length())
+        Assert.assertEquals(sideloadedId, capturedLiveKitConfigs!!.getJSONObject(1).getInt("id"))
+    }
+
+    @Test
+    fun testTrustedSideloadedConfigScopedToAppReleaseAcrossUpgrade() {
+        val sideloadedId = 1000057
+        var currentVersionCode = 100
+        var currentVersionName = "1.0.0"
+        var currentLastUpdateTime = 1000L
+        var packageLookupThrows = false
+        val upgradeContext =
+            object : MockContext() {
+                override fun getPackageManager(): PackageManager {
+                    val pm = Mockito.mock(PackageManager::class.java)
+                    if (packageLookupThrows) {
+                        Mockito
+                            .`when`(pm.getPackageInfo(Mockito.anyString(), Mockito.anyInt()))
+                            .thenThrow(PackageManager.NameNotFoundException("unavailable"))
+                    } else {
+                        val info = Mockito.mock(PackageInfo::class.java)
+                        info.versionCode = currentVersionCode
+                        info.versionName = currentVersionName
+                        info.lastUpdateTime = currentLastUpdateTime
+                        Mockito
+                            .`when`(pm.getPackageInfo(Mockito.anyString(), Mockito.anyInt()))
+                            .thenReturn(info)
+                    }
+                    return pm
+                }
+            }
+        var activeConfig = JSONObject().put("id", sideloadedId).put("eau", false)
+        var exportThrows = false
+        val upgradingKit =
+            object : SideloadedKit {
+                override fun kitId(): Int = sideloadedId
+
+                override fun getName(): String = "UpgradingSideloadedKit"
+
+                override fun getJsonConfig(): JSONObject {
+                    if (exportThrows) {
+                        throw IllegalStateException("export failed")
+                    }
+                    return activeConfig
+                }
+            }
+        val managerWithUpgrade =
+            ConfigManager(
+                upgradeContext,
+                MParticle.Environment.Production,
+                "some api key",
+                "some api secret",
+                null,
+                null,
+                null,
+                null,
+                null,
+                listOf(upgradingKit),
+            )
+        var capturedLiveKitConfigs: JSONArray? = null
+        val kitManager = MParticle.getInstance()!!.Internal().kitManager
+        Mockito.`when`(kitManager.updateKits(Mockito.any())).thenAnswer { inv ->
+            capturedLiveKitConfigs = inv.getArgument(0) as? JSONArray
+            KitsLoadedCallback()
+        }
+
+        // Release 1.0.0 exports a permissive config (eau=false).
+        managerWithUpgrade.updateConfig(JSONObject().put("eks", JSONArray().put(JSONObject().put("id", 64))))
+        Assert.assertNotNull(capturedLiveKitConfigs)
+        Assert.assertEquals(2, capturedLiveKitConfigs!!.length())
+        Assert.assertEquals(sideloadedId, capturedLiveKitConfigs!!.getJSONObject(1).getInt("id"))
+        Assert.assertFalse(capturedLiveKitConfigs!!.getJSONObject(1).getBoolean("eau"))
+
+        // Same-release transient export failure keeps the 1.0.0 fallback active.
+        exportThrows = true
+        val sameReleaseFallback = managerWithUpgrade.latestKitConfiguration
+        Assert.assertNotNull(sameReleaseFallback)
+        Assert.assertEquals(2, sameReleaseFallback!!.length())
+        Assert.assertEquals(sideloadedId, sameReleaseFallback.getJSONObject(1).getInt("id"))
+        Assert.assertFalse(sameReleaseFallback.getJSONObject(1).getBoolean("eau"))
+
+        // After an app update (new versionCode), an export failure must NOT restore the previous release's permissive config.
+        currentVersionCode = 101
+        currentVersionName = "1.1.0"
+        currentLastUpdateTime = 2000L
+        activeConfig = JSONObject().put("id", sideloadedId).put("eau", true)
+        val postUpgradeStartup = managerWithUpgrade.latestKitConfiguration
+        Assert.assertNotNull(postUpgradeStartup)
+        Assert.assertEquals(1, postUpgradeStartup!!.length())
+        Assert.assertEquals(64, postUpgradeStartup.getJSONObject(0).getInt("id"))
+
+        // A 304 while export still fails keeps the kit inactive and applies the deactivation.
+        capturedLiveKitConfigs = null
+        managerWithUpgrade.configUpToDate()
+        Assert.assertNotNull(capturedLiveKitConfigs)
+        Assert.assertEquals(1, capturedLiveKitConfigs!!.length())
+        Assert.assertEquals(64, capturedLiveKitConfigs!!.getJSONObject(0).getInt("id"))
+
+        // Once the upgraded app's kit exports its tightened config (eau=true), 304 activates it.
+        exportThrows = false
+        capturedLiveKitConfigs = null
+        managerWithUpgrade.configUpToDate()
+        Assert.assertNotNull(capturedLiveKitConfigs)
+        Assert.assertEquals(2, capturedLiveKitConfigs!!.length())
+        Assert.assertEquals(sideloadedId, capturedLiveKitConfigs!!.getJSONObject(1).getInt("id"))
+        Assert.assertTrue(capturedLiveKitConfigs!!.getJSONObject(1).getBoolean("eau"))
+
+        // Same-release transient export failure on 1.1.0 preserves the new tightened config (eau=true).
+        exportThrows = true
+        val v2SameReleaseFallback = managerWithUpgrade.latestKitConfiguration
+        Assert.assertNotNull(v2SameReleaseFallback)
+        Assert.assertEquals(2, v2SameReleaseFallback!!.length())
+        Assert.assertEquals(sideloadedId, v2SameReleaseFallback.getJSONObject(1).getInt("id"))
+        Assert.assertTrue(v2SameReleaseFallback.getJSONObject(1).getBoolean("eau"))
+
+        // A reinstall/update with the same versionCode but new lastUpdateTime also invalidates the fallback.
+        currentLastUpdateTime = 3000L
+        val reinstallStartup = managerWithUpgrade.latestKitConfiguration
+        Assert.assertNotNull(reinstallStartup)
+        Assert.assertEquals(1, reinstallStartup!!.length())
+        Assert.assertEquals(64, reinstallStartup.getJSONObject(0).getInt("id"))
+
+        // Re-populate on the current release, then verify transient PackageManager failure on save preserves the snapshot.
+        exportThrows = false
+        Assert.assertEquals(2, managerWithUpgrade.latestKitConfiguration!!.length())
+        packageLookupThrows = true
+        Assert.assertEquals(2, managerWithUpgrade.latestKitConfiguration!!.length())
+        packageLookupThrows = false
+        exportThrows = true
+        val afterTransientPackageFailure = managerWithUpgrade.latestKitConfiguration
+        Assert.assertNotNull(afterTransientPackageFailure)
+        Assert.assertEquals(2, afterTransientPackageFailure!!.length())
+        Assert.assertEquals(sideloadedId, afterTransientPackageFailure.getJSONObject(1).getInt("id"))
+        Assert.assertTrue(afterTransientPackageFailure.getJSONObject(1).getBoolean("eau"))
+
+        // Unreadable PackageInfo during export failure fails closed.
+        packageLookupThrows = true
+        exportThrows = true
+        val unreadablePackageFallback = managerWithUpgrade.latestKitConfiguration
+        Assert.assertNotNull(unreadablePackageFallback)
+        Assert.assertEquals(1, unreadablePackageFallback!!.length())
+        Assert.assertEquals(64, unreadablePackageFallback.getJSONObject(0).getInt("id"))
     }
 
     @Test

@@ -1,5 +1,25 @@
 # Migration Guides
 
+## Sideloaded Kit IDs
+
+Sideloaded kits must now use kit IDs `>= 1000000` (`MPSideloadedKit.MIN_SIDELOADED_KIT`). Any sideloaded kit registered with an ID below `1000000` is skipped during configuration combination and kit registration, and a warning naming the skipped kit is logged.
+
+If you have an existing `MPSideloadedKit` subclass using an ID below `1000000`, update it to a unique ID `>= 1000000` (for example, `MPSideloadedKit.MIN_SIDELOADED_KIT + 1`). If your kit overrides `getJsonConfig()`, ensure the exported `id` matches `kitId()`. Note that `KitIntegration` stores kit preferences keyed by kit ID, so changing an existing kit's ID starts with fresh SDK-managed kit preferences.
+
+Kotlin:
+
+```kotlin
+// Before
+class MyCustomKit : MPSideloadedKit(64)
+
+// After
+class MyCustomKit : MPSideloadedKit(MPSideloadedKit.MIN_SIDELOADED_KIT + 1)
+```
+
+In addition, attribute-value filters (`avf`) and user-attribute filters configured on sideloaded kits now take effect during event forwarding. Review any existing sideloaded filter definitions before upgrading to confirm they match your intended forwarding rules.
+
+---
+
 ## Migrating from versions < 6.0.0
 
 This guide covers the breaking changes introduced in mParticle Android SDK 6.0.0 and how to migrate your code to the new APIs.

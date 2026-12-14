@@ -314,6 +314,386 @@ class KitConfigurationTest {
     }
 
     @Test
+    fun testSideloadedAttributeValueFilterActivatesAndSurvivesRoundTrip() {
+        val configuration = MockKitConfiguration.createKitConfiguration(JSONObject().put("id", 1000001))
+        val sideloadedFilters = MPSideloadedFilters()
+        val attrKey = "secret_tier"
+        val attrVal = "blocked_val"
+        sideloadedFilters.filters["avf"] =
+            JSONObject()
+                .put("i", false)
+                .put("a", KitUtils.hashForFiltering(attrKey))
+                .put("v", KitUtils.hashForFiltering(attrVal))
+        configuration.applySideloadedKits(sideloadedFilters)
+
+        Assert.assertTrue(configuration.isAttributeValueFilteringActive)
+        Assert.assertFalse(configuration.shouldIncludeFromAttributeValueFiltering(mapOf(attrKey to attrVal)))
+        Assert.assertTrue(configuration.shouldIncludeFromAttributeValueFiltering(mapOf(attrKey to "allowed_val")))
+
+        val roundTripped = MockKitConfiguration.createKitConfiguration(configuration.convertToJsonObject())
+        Assert.assertTrue(roundTripped.isAttributeValueFilteringActive)
+        Assert.assertFalse(roundTripped.shouldIncludeFromAttributeValueFiltering(mapOf(attrKey to attrVal)))
+        Assert.assertTrue(roundTripped.shouldIncludeFromAttributeValueFiltering(mapOf(attrKey to "allowed_val")))
+
+        configuration.parseConfiguration(JSONObject().put("id", 1000001))
+        Assert.assertFalse(configuration.isAttributeValueFilteringActive)
+        Assert.assertTrue(configuration.shouldIncludeFromAttributeValueFiltering(mapOf(attrKey to attrVal)))
+
+        val stringBoolConfiguration = MockKitConfiguration.createKitConfiguration(JSONObject().put("id", 1000003))
+        val stringBoolFilters = MPSideloadedFilters()
+        stringBoolFilters.filters["avf"] =
+            JSONObject()
+                .put("i", "false")
+                .put("a", KitUtils.hashForFiltering(attrKey))
+                .put("v", KitUtils.hashForFiltering(attrVal))
+        stringBoolConfiguration.applySideloadedKits(stringBoolFilters)
+        Assert.assertTrue(stringBoolConfiguration.isAttributeValueFilteringActive)
+        Assert.assertFalse(stringBoolConfiguration.shouldIncludeFromAttributeValueFiltering(mapOf(attrKey to attrVal)))
+        Assert.assertTrue(stringBoolConfiguration.shouldIncludeFromAttributeValueFiltering(mapOf(attrKey to "allowed_val")))
+    }
+
+    @Test
+    fun testSideloadedMalformedAttributeValueFilterStaysInactive() {
+        val configuration = MockKitConfiguration.createKitConfiguration(JSONObject().put("id", 1000001))
+        val sideloadedFilters = MPSideloadedFilters()
+        sideloadedFilters.filters["avf"] =
+            JSONObject()
+                .put("i", false)
+                .put("a", KitUtils.hashForFiltering("secret_tier"))
+        configuration.applySideloadedKits(sideloadedFilters)
+
+        Assert.assertFalse(configuration.isAttributeValueFilteringActive)
+        Assert.assertTrue(configuration.shouldIncludeFromAttributeValueFiltering(mapOf("secret_tier" to "any_val")))
+
+        val fractionalFilters = MPSideloadedFilters()
+        fractionalFilters.filters["avf"] =
+            JSONObject()
+                .put("i", false)
+                .put("a", 123.5)
+                .put("v", 456)
+        configuration.applySideloadedKits(fractionalFilters)
+        Assert.assertFalse(configuration.isAttributeValueFilteringActive)
+
+        val nearIntegerStringFilters = MPSideloadedFilters()
+        nearIntegerStringFilters.filters["avf"] =
+            JSONObject()
+                .put("i", false)
+                .put("a", "123.00000000000000001")
+                .put("v", 456)
+        configuration.applySideloadedKits(nearIntegerStringFilters)
+        Assert.assertFalse(configuration.isAttributeValueFilteringActive)
+
+        val invalidStringBoolFilters = MPSideloadedFilters()
+        invalidStringBoolFilters.filters["avf"] =
+            JSONObject()
+                .put("i", "not-a-bool")
+                .put("a", 123)
+                .put("v", 456)
+        configuration.applySideloadedKits(invalidStringBoolFilters)
+        Assert.assertFalse(configuration.isAttributeValueFilteringActive)
+
+        val extremeScaleFilters = MPSideloadedFilters()
+        extremeScaleFilters.filters["avf"] =
+            JSONObject()
+                .put("i", false)
+                .put("a", "10e2147483647")
+                .put("v", 456)
+        configuration.applySideloadedKits(extremeScaleFilters)
+        Assert.assertFalse(configuration.isAttributeValueFilteringActive)
+
+        val nonAsciiDigitFilters = MPSideloadedFilters()
+        nonAsciiDigitFilters.filters["avf"] =
+            JSONObject()
+                .put("i", false)
+                .put("a", "\u0661\u0662\u0663")
+                .put("v", 456)
+        configuration.applySideloadedKits(nonAsciiDigitFilters)
+        Assert.assertFalse(configuration.isAttributeValueFilteringActive)
+    }
+
+    @Test
+    fun testParseConfigurationRejectsMalformedAttributeValueFilterHashes() {
+        val fractionalConfig =
+            MockKitConfiguration.createKitConfiguration(
+                JSONObject()
+                    .put("id", 1000001)
+                    .put(
+                        "avf",
+                        JSONObject()
+                            .put("i", false)
+                            .put("a", 123.5)
+                            .put("v", 456),
+                    ),
+            )
+        Assert.assertFalse(fractionalConfig.isAttributeValueFilteringActive)
+
+        val nearIntegerStringConfig =
+            MockKitConfiguration.createKitConfiguration(
+                JSONObject()
+                    .put("id", 1000001)
+                    .put(
+                        "avf",
+                        JSONObject()
+                            .put("i", false)
+                            .put("a", "123.00000000000000001")
+                            .put("v", 456),
+                    ),
+            )
+        Assert.assertFalse(nearIntegerStringConfig.isAttributeValueFilteringActive)
+
+        val nonAsciiDigitConfig =
+            MockKitConfiguration.createKitConfiguration(
+                JSONObject()
+                    .put("id", 1000001)
+                    .put(
+                        "avf",
+                        JSONObject()
+                            .put("i", false)
+                            .put("a", "\u0661\u0662\u0663")
+                            .put("v", 456),
+                    ),
+            )
+        Assert.assertFalse(nonAsciiDigitConfig.isAttributeValueFilteringActive)
+
+        val invalidBoolConfig =
+            MockKitConfiguration.createKitConfiguration(
+                JSONObject()
+                    .put("id", 1000001)
+                    .put(
+                        "avf",
+                        JSONObject()
+                            .put("i", "not-a-bool")
+                            .put("a", 123)
+                            .put("v", 456),
+                    ),
+            )
+        Assert.assertFalse(invalidBoolConfig.isAttributeValueFilteringActive)
+    }
+
+    @Test
+    fun testSideloadedMalformedAttributeValueFilterPreservesExistingActiveRule() {
+        val attrKey = "secret_tier"
+        val attrVal = "blocked_val"
+        val initialJson =
+            JSONObject()
+                .put("id", 1000001)
+                .put(
+                    "avf",
+                    JSONObject()
+                        .put("i", false)
+                        .put("a", KitUtils.hashForFiltering(attrKey))
+                        .put("v", KitUtils.hashForFiltering(attrVal)),
+                )
+        val configuration = MockKitConfiguration.createKitConfiguration(initialJson)
+        val malformedOverlay = MPSideloadedFilters()
+        malformedOverlay.filters["avf"] = JSONObject()
+        configuration.applySideloadedKits(malformedOverlay)
+
+        Assert.assertTrue(configuration.isAttributeValueFilteringActive)
+        Assert.assertFalse(configuration.shouldIncludeFromAttributeValueFiltering(mapOf(attrKey to attrVal)))
+        Assert.assertTrue(configuration.shouldIncludeFromAttributeValueFiltering(mapOf(attrKey to "allowed_val")))
+
+        val mixedPartialOverlay = MPSideloadedFilters()
+        mixedPartialOverlay.filters["avf"] =
+            JSONObject()
+                .put("i", true)
+                .put("a", 123.5)
+        configuration.applySideloadedKits(mixedPartialOverlay)
+        Assert.assertTrue(configuration.isAttributeValueFilteringActive)
+        Assert.assertFalse(configuration.shouldIncludeFromAttributeValueFiltering(mapOf(attrKey to attrVal)))
+        Assert.assertTrue(configuration.shouldIncludeFromAttributeValueFiltering(mapOf(attrKey to "allowed_val")))
+
+        val mixedCompleteOverlay = MPSideloadedFilters()
+        mixedCompleteOverlay.filters["avf"] =
+            JSONObject()
+                .put("i", true)
+                .put("a", 123)
+                .put("v", "456.00000000000000001")
+        configuration.applySideloadedKits(mixedCompleteOverlay)
+        Assert.assertTrue(configuration.isAttributeValueFilteringActive)
+        Assert.assertFalse(configuration.shouldIncludeFromAttributeValueFiltering(mapOf(attrKey to attrVal)))
+        Assert.assertTrue(configuration.shouldIncludeFromAttributeValueFiltering(mapOf(attrKey to "allowed_val")))
+
+        val polarityUpdate = MPSideloadedFilters()
+        polarityUpdate.filters["avf"] = JSONObject().put("i", "true")
+        configuration.applySideloadedKits(polarityUpdate)
+        Assert.assertTrue(configuration.isAttributeValueFilteringActive)
+        Assert.assertTrue(configuration.shouldIncludeFromAttributeValueFiltering(mapOf(attrKey to attrVal)))
+        Assert.assertFalse(configuration.shouldIncludeFromAttributeValueFiltering(mapOf(attrKey to "allowed_val")))
+    }
+
+    @Test
+    fun testApplySideloadedKitsAppliesUserAttributeFilter() {
+        val attrHash = KitUtils.hashForFiltering("blocked_user_attr")
+        val configuration =
+            object : KitConfiguration() {
+                override fun newSparseBooleanArray(): SparseBooleanArray = object : SparseBooleanArray() {
+                    private val entries = LinkedHashMap<Int, Boolean>()
+
+                    override fun get(key: Int): Boolean = get(key, false)
+
+                    override fun get(
+                        key: Int,
+                        valueIfKeyNotFound: Boolean,
+                    ): Boolean = entries[key] ?: valueIfKeyNotFound
+
+                    override fun put(
+                        key: Int,
+                        value: Boolean,
+                    ) {
+                        entries[key] = value
+                    }
+
+                    override fun clear() {
+                        entries.clear()
+                    }
+
+                    override fun size(): Int = entries.size
+
+                    override fun keyAt(index: Int): Int = entries.keys.elementAt(index)
+                }
+
+                init {
+                    mTypeFilters = newSparseBooleanArray()
+                    mNameFilters = newSparseBooleanArray()
+                    mAttributeFilters = newSparseBooleanArray()
+                    mScreenNameFilters = newSparseBooleanArray()
+                    mScreenAttributeFilters = newSparseBooleanArray()
+                    mUserIdentityFilters = newSparseBooleanArray()
+                    mUserAttributeFilters = newSparseBooleanArray()
+                    mCommerceAttributeFilters = newSparseBooleanArray()
+                    mCommerceEntityFilters = newSparseBooleanArray()
+                }
+            }
+        configuration.parseConfiguration(JSONObject().put("id", 1000005))
+
+        val sideloadedFilters = MPSideloadedFilters()
+        sideloadedFilters.filters["ua"] = JSONObject().put(attrHash.toString(), false)
+        configuration.applySideloadedKits(sideloadedFilters)
+
+        val serialized = configuration.convertToJsonObject()
+        Assert.assertEquals(
+            0,
+            serialized.getJSONObject("hs").getJSONObject("ua").getInt(attrHash.toString()),
+        )
+        Assert.assertFalse(configuration.userAttributeFilters.get(attrHash, true))
+
+        val otherAttrHash = KitUtils.hashForFiltering("other_user_attr")
+        val additiveOverlay = MPSideloadedFilters()
+        additiveOverlay.filters["ua"] = JSONObject().put(otherAttrHash.toString(), 0)
+        configuration.applySideloadedKits(additiveOverlay)
+        Assert.assertFalse(configuration.userAttributeFilters.get(attrHash, true))
+        Assert.assertFalse(configuration.userAttributeFilters.get(otherAttrHash, true))
+
+        val fractionalOverlay = MPSideloadedFilters()
+        fractionalOverlay.filters["ua"] = JSONObject().put(attrHash.toString(), 1.5)
+        configuration.applySideloadedKits(fractionalOverlay)
+        Assert.assertFalse(configuration.userAttributeFilters.get(attrHash, true))
+
+        val malformedOverlay = MPSideloadedFilters()
+        malformedOverlay.filters["ua"] =
+            JSONObject()
+                .put(otherAttrHash.toString(), true)
+                .put("not-an-int", "invalid")
+        configuration.applySideloadedKits(malformedOverlay)
+        Assert.assertFalse(configuration.userAttributeFilters.get(attrHash, true))
+        Assert.assertFalse(configuration.userAttributeFilters.get(otherAttrHash, true))
+    }
+
+    @Test
+    fun testConvertToJsonObjectRoundTripsSettingsFiltersAndDefaultProjections() {
+        val attrHash = KitUtils.hashForFiltering("blocked_user_attr")
+        val initialJson =
+            JSONObject()
+                .put("id", 1000002)
+                .put("as", JSONObject().put("mode", "standard"))
+                .put(
+                    "hs",
+                    JSONObject()
+                        .put("et", JSONObject().put("1", false).put("2", true))
+                        .put("ent", JSONObject().put("1", 0))
+                        .put("ua", JSONObject().put(attrHash.toString(), 0)),
+                ).put(
+                    "pr",
+                    JSONArray()
+                        .put(
+                            JSONObject()
+                                .put("id", 88)
+                                .put("matches", JSONArray().put(JSONObject().put("message_type", 3).put("event_match_type", "").put("event", "")))
+                                .put("behavior", JSONObject().put("append_unmapped_as_is", true).put("is_default", true))
+                                .put("action", JSONObject().put("projected_event_name", "").put("attribute_maps", JSONArray())),
+                        ).put(
+                            JSONObject()
+                                .put("id", 89)
+                                .put("matches", JSONArray().put(JSONObject().put("message_type", 16).put("event_match_type", "").put("event", "")))
+                                .put("behavior", JSONObject().put("append_unmapped_as_is", true).put("is_default", true))
+                                .put("action", JSONObject().put("projected_event_name", "").put("attribute_maps", JSONArray())),
+                        ),
+                )
+        val createRoundTripConfig = { jsonObj: JSONObject ->
+            object : KitConfiguration() {
+                override fun newSparseBooleanArray(): SparseBooleanArray = object : SparseBooleanArray() {
+                    private val entries = LinkedHashMap<Int, Boolean>()
+
+                    override fun get(key: Int): Boolean = get(key, false)
+
+                    override fun get(
+                        key: Int,
+                        valueIfKeyNotFound: Boolean,
+                    ): Boolean = entries[key] ?: valueIfKeyNotFound
+
+                    override fun put(
+                        key: Int,
+                        value: Boolean,
+                    ) {
+                        entries[key] = value
+                    }
+
+                    override fun clear() {
+                        entries.clear()
+                    }
+
+                    override fun size(): Int = entries.size
+
+                    override fun keyAt(index: Int): Int = entries.keys.elementAt(index)
+                }
+
+                init {
+                    mTypeFilters = newSparseBooleanArray()
+                    mNameFilters = newSparseBooleanArray()
+                    mAttributeFilters = newSparseBooleanArray()
+                    mScreenNameFilters = newSparseBooleanArray()
+                    mScreenAttributeFilters = newSparseBooleanArray()
+                    mUserIdentityFilters = newSparseBooleanArray()
+                    mUserAttributeFilters = newSparseBooleanArray()
+                    mCommerceAttributeFilters = newSparseBooleanArray()
+                    mCommerceEntityFilters = newSparseBooleanArray()
+                }
+            }.parseConfiguration(jsonObj)
+        }
+        val configuration = createRoundTripConfig(initialJson)
+        val roundTripped = createRoundTripConfig(configuration.convertToJsonObject())
+
+        Assert.assertEquals("standard", roundTripped.settings["mode"])
+        Assert.assertFalse(roundTripped.eventTypeFilters.get(1, true))
+        Assert.assertTrue(roundTripped.eventTypeFilters.get(2, false))
+        Assert.assertFalse(roundTripped.userAttributeFilters.get(attrHash, true))
+        Assert.assertNotNull(roundTripped.defaultScreenCustomMapping)
+        Assert.assertNotNull(roundTripped.defaultCommerceCustomMapping)
+        val event =
+            CommerceEvent
+                .Builder(Product.ADD_TO_CART, Product.Builder("name", "sku", 2.0).build())
+                .build()
+        Assert.assertNull(roundTripped.filterCommerceEvent(event).products)
+
+        roundTripped.parseConfiguration(JSONObject().put("id", 1000002))
+        Assert.assertNull(roundTripped.defaultEventProjection)
+        Assert.assertNull(roundTripped.defaultScreenCustomMapping)
+        Assert.assertNull(roundTripped.defaultCommerceCustomMapping)
+        Assert.assertEquals(0, roundTripped.convertToJsonObject().optJSONArray("pr")?.length() ?: 0)
+    }
+
+    @Test
     @Throws(Exception::class)
     fun testFilterCommerceEntityAttribute() {
         var event =
