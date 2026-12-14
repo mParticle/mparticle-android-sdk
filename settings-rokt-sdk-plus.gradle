@@ -6,7 +6,7 @@ pluginManagement {
 //
 // rokt-sdk-plus is intentionally kept OUT of the main settings.gradle so it is not picked up
 // by the com.mparticle-credentialed publish steps. It is built and published in its own Gradle
-// invocation with the Rokt Maven Central credentials — see .github/workflows/release-publish.yml.
+// invocation with the Rokt Maven Central credentials in the release build.
 //
 // Its dependencies resolve as follows during a release build:
 //   * com.mparticle:android-rokt-kit -> android-kit-base -> android-core  ... from mavenLocal

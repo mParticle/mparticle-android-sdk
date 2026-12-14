@@ -114,8 +114,8 @@ JDK 17 — `gradle.properties` sets `JAVA_VERSION` and every CI job installs Zul
    the root plugin, and they build standalone from their own directory with their own wrapper. The
    commented-out lines name the current set; see
    [ONBOARDING.md](ONBOARDING.md#isolated-kits-different-kotlin-version) for the invocation. Adding
-   another one also requires its own publish step in `.github/workflows/release-publish.yml` — the
-   aggregate kit publish will not pick it up.
+   another one also requires its own publish step in the release build — the aggregate kit publish
+   will not pick it up.
 5. **Publish core to Maven local before building any kit, and always pass `-PVERSION`.** Kits
    resolve `android-core`/`android-kit-base` from `mavenLocal()` at an exact version. With no
    `-PVERSION` the version falls back to `0.0.0` and kit resolution fails with a confusing

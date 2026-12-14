@@ -174,7 +174,7 @@ To verify all kits (main + isolated):
 incompatible with the root KGP (`kotlin_version` in the root `build.gradle`),
 remove it from `settings-kits.gradle` with a comment, and add standalone build steps
 to the CI workflows following the urbanairship pattern. Also add a
-matching isolated publish step in `.github/workflows/release-publish.yml`
+matching isolated publish step to the release build
 (the aggregate `settings-kits.gradle` publish will not include it).
 Include `build-logic` from the standalone settings file, declare the shared
 publication plugin with `apply false`, and set `mparticleMavenPublish.artifactId`

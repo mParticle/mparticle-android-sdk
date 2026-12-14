@@ -4,8 +4,8 @@
 #   scripts/bump-version.sh <version> [patch|minor|major]
 #
 # The release tooling runs it, then updates CHANGELOG.md and opens the release pull request. The bump type is
-# accepted for a common interface and not needed here. The SDK, its kits and the release workflows all read the
-# version from VERSION (release-publish.yml publishes on a VERSION change), so VERSION is the only file it writes.
+# accepted for a common interface and not needed here. The SDK, its kits and the release build all read the
+# version from VERSION (a release publishes on a VERSION change), so VERSION is the only file it writes.
 set -eu
 
 usage() {
