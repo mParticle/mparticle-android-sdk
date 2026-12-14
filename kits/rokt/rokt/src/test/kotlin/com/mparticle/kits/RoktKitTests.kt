@@ -1,9 +1,13 @@
 package com.mparticle.kits
 
 import android.app.Activity
+import android.app.Application
 import android.content.Context
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build.VERSION
+import android.os.Build.VERSION_CODES
 import com.mparticle.AttributionError
 import com.mparticle.AttributionResult
 import com.mparticle.MPEvent
@@ -17,6 +21,8 @@ import com.mparticle.identity.IdentityApi
 import com.mparticle.identity.MParticleUser
 import com.mparticle.internal.CoreCallbacks
 import com.mparticle.internal.CoreCallbacks.KitListener
+import com.mparticle.internal.Logger
+import com.mparticle.internal.MPUtility
 import com.mparticle.kits.mocks.MockKitConfiguration
 import com.rokt.roktsdk.FulfillmentAttributes
 import com.rokt.roktsdk.Rokt
@@ -2062,6 +2068,162 @@ class RoktKitTests {
         )
         method.isAccessible = true
         assertEquals(RoktLogLevel.NONE, method.invoke(roktKit, MParticle.LogLevel.NONE))
+    }
+
+    @Test
+    fun resolveRoktLogLevel_clampsVerboseAndDebugToNoneInProductionAndAllowsInDevelopment() {
+        val mp = MParticle.getInstance()!!
+        try {
+            Mockito.`when`(mp.environment).thenReturn(MParticle.Environment.Production)
+
+            Logger.setMinLogLevel(Logger.DEFAULT_MIN_LOG_LEVEL, true)
+            assertEquals(RoktLogLevel.NONE, roktKit.resolveRoktLogLevel())
+
+            Logger.setMinLogLevel(MParticle.LogLevel.VERBOSE, true)
+            assertEquals(RoktLogLevel.NONE, roktKit.resolveRoktLogLevel())
+
+            Logger.setMinLogLevel(MParticle.LogLevel.DEBUG, true)
+            assertEquals(RoktLogLevel.NONE, roktKit.resolveRoktLogLevel())
+
+            Logger.setMinLogLevel(MParticle.LogLevel.INFO, true)
+            assertEquals(RoktLogLevel.INFO, roktKit.resolveRoktLogLevel())
+
+            Logger.setMinLogLevel(MParticle.LogLevel.WARNING, true)
+            assertEquals(RoktLogLevel.WARNING, roktKit.resolveRoktLogLevel())
+
+            Logger.setMinLogLevel(MParticle.LogLevel.ERROR, true)
+            assertEquals(RoktLogLevel.ERROR, roktKit.resolveRoktLogLevel())
+
+            Logger.setMinLogLevel(MParticle.LogLevel.NONE, true)
+            assertEquals(RoktLogLevel.NONE, roktKit.resolveRoktLogLevel())
+
+            Mockito.`when`(mp.environment).thenReturn(MParticle.Environment.Development)
+
+            Logger.setMinLogLevel(MParticle.LogLevel.VERBOSE, true)
+            assertEquals(RoktLogLevel.VERBOSE, roktKit.resolveRoktLogLevel())
+
+            Logger.setMinLogLevel(MParticle.LogLevel.DEBUG, true)
+            assertEquals(RoktLogLevel.DEBUG, roktKit.resolveRoktLogLevel())
+
+            Logger.setMinLogLevel(MParticle.LogLevel.INFO, true)
+            assertEquals(RoktLogLevel.INFO, roktKit.resolveRoktLogLevel())
+
+            Logger.setMinLogLevel(MParticle.LogLevel.WARNING, true)
+            assertEquals(RoktLogLevel.WARNING, roktKit.resolveRoktLogLevel())
+
+            Logger.setMinLogLevel(MParticle.LogLevel.ERROR, true)
+            assertEquals(RoktLogLevel.ERROR, roktKit.resolveRoktLogLevel())
+
+            Logger.setMinLogLevel(MParticle.LogLevel.NONE, true)
+            assertEquals(RoktLogLevel.NONE, roktKit.resolveRoktLogLevel())
+        } finally {
+            Logger.setMinLogLevel(Logger.DEFAULT_MIN_LOG_LEVEL, false)
+        }
+    }
+
+    @Test
+    fun resolveRoktLogLevel_fallsBackToMPUtilityWhenMParticleEnvironmentIsNull() {
+        val previousInstance = MParticle.getInstance()
+        try {
+            mockkStatic(MPUtility::class)
+            MParticle.setInstance(null)
+            Logger.setMinLogLevel(MParticle.LogLevel.DEBUG, true)
+
+            every { MPUtility.isDevEnv() } returns false
+            assertEquals(RoktLogLevel.NONE, roktKit.resolveRoktLogLevel())
+
+            every { MPUtility.isDevEnv() } returns true
+            assertEquals(RoktLogLevel.DEBUG, roktKit.resolveRoktLogLevel())
+        } finally {
+            MParticle.setInstance(previousInstance)
+            unmockkStatic(MPUtility::class)
+            Logger.setMinLogLevel(Logger.DEFAULT_MIN_LOG_LEVEL, false)
+        }
+    }
+
+    private fun verifyOnKitCreateSetsLogLevelBeforeInit(
+        environment: MParticle.Environment,
+        minLogLevel: MParticle.LogLevel,
+        expectedRoktLogLevel: RoktLogLevel,
+    ) {
+        val mp = MParticle.getInstance()!!
+        val mockApp = mockk<Application>(relaxed = true)
+        val mockPm = mockk<PackageManager>(relaxed = true)
+        val pkgInfo = PackageInfo().apply { versionName = "1.0.0" }
+        every { mockApp.applicationContext } returns mockApp
+        every { mockApp.packageName } returns "com.example.test"
+        every { mockApp.packageManager } returns mockPm
+        if (VERSION.SDK_INT >= VERSION_CODES.TIRAMISU) {
+            every {
+                mockPm.getPackageInfo("com.example.test", any<PackageManager.PackageInfoFlags>())
+            } returns pkgInfo
+        } else {
+            @Suppress("DEPRECATION")
+            every { mockPm.getPackageInfo("com.example.test", 0) } returns pkgInfo
+        }
+        roktKit.kitManager = KitManagerImpl(
+            mockApp,
+            null,
+            emptyCoreCallbacks,
+            mock(MParticleOptions::class.java),
+        )
+        try {
+            mockkObject(Rokt)
+            mockkStatic(Rokt::class)
+            every { Rokt.setLogLevel(any()) } just runs
+            every {
+                Rokt.init(
+                    roktTagId = any(),
+                    appVersion = any(),
+                    application = any<Application>(),
+                    fontPostScriptNames = any(),
+                    fontFilePathMap = any(),
+                    mParticleSdkVersion = any(),
+                    mParticleKitVersion = any(),
+                )
+            } just runs
+
+            Mockito.`when`(mp.environment).thenReturn(environment)
+            Logger.setMinLogLevel(minLogLevel, true)
+            roktKit.onKitCreate(mapOf(RoktKit.ROKT_ACCOUNT_ID to "test-account"), mockApp)
+
+            verify(exactly = 1) { Rokt.setLogLevel(any()) }
+            verifyOrder {
+                Rokt.setLogLevel(expectedRoktLogLevel)
+                Rokt.init(
+                    roktTagId = "test-account",
+                    appVersion = "1.0.0",
+                    application = mockApp,
+                    fontPostScriptNames = any(),
+                    fontFilePathMap = any(),
+                    mParticleSdkVersion = any(),
+                    mParticleKitVersion = any(),
+                )
+            }
+        } finally {
+            unmockkStatic(Rokt::class)
+            unmockkObject(Rokt)
+            RoktKit.unregister(roktKit)
+            Logger.setMinLogLevel(Logger.DEFAULT_MIN_LOG_LEVEL, false)
+        }
+    }
+
+    @Test
+    fun onKitCreate_setsNoneLogLevelBeforeRoktInitInProduction() {
+        verifyOnKitCreateSetsLogLevelBeforeInit(
+            environment = MParticle.Environment.Production,
+            minLogLevel = Logger.DEFAULT_MIN_LOG_LEVEL,
+            expectedRoktLogLevel = RoktLogLevel.NONE,
+        )
+    }
+
+    @Test
+    fun onKitCreate_setsDebugLogLevelBeforeRoktInitInDevelopment() {
+        verifyOnKitCreateSetsLogLevelBeforeInit(
+            environment = MParticle.Environment.Development,
+            minLogLevel = MParticle.LogLevel.DEBUG,
+            expectedRoktLogLevel = RoktLogLevel.DEBUG,
+        )
     }
 
     // MARK: - applyCustomBaseURLIfSet

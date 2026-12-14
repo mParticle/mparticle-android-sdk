@@ -16,6 +16,7 @@ import com.mparticle.commerce.CommerceEvent
 import com.mparticle.consent.ConsentState
 import com.mparticle.identity.MParticleUser
 import com.mparticle.internal.Logger
+import com.mparticle.internal.MPUtility
 import com.mparticle.kits.KitIntegration.CommerceListener
 import com.mparticle.kits.KitIntegration.IdentityListener
 import com.mparticle.kits.KitIntegration.RoktListener
@@ -265,7 +266,7 @@ class RoktKit :
                     val fontFilePathMap = roktOptions?.fontFilePathMap ?: emptyMap()
                     val fontPostScriptNames = roktOptions?.fontPostScriptNames ?: emptySet()
 
-                    val mappedLogLevel = Logger.getMinLogLevel().toRoktLogLevel()
+                    val mappedLogLevel = resolveRoktLogLevel()
                     Rokt.setLogLevel(mappedLogLevel)
 
                     applyCustomBaseURLIfSet()
@@ -388,6 +389,19 @@ class RoktKit :
 
     private fun logError(message: String, t: Throwable) {
         Logger.error(t, "RoktKit: $message")
+    }
+
+    internal fun resolveRoktLogLevel(): RoktLogLevel {
+        val isDevelopment = when (val environment = MParticle.getInstance()?.environment) {
+            null -> MPUtility.isDevEnv()
+            else -> environment == MParticle.Environment.Development
+        }
+        val minLogLevel = Logger.getMinLogLevel() ?: return RoktLogLevel.NONE
+        return when (minLogLevel) {
+            MParticle.LogLevel.VERBOSE -> if (isDevelopment) RoktLogLevel.VERBOSE else RoktLogLevel.NONE
+            MParticle.LogLevel.DEBUG -> if (isDevelopment) RoktLogLevel.DEBUG else RoktLogLevel.NONE
+            else -> minLogLevel.toRoktLogLevel()
+        }
     }
 
     private fun MParticle.LogLevel.toRoktLogLevel(): RoktLogLevel = when (this) {
