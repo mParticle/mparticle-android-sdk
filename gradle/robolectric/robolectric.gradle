@@ -1,6 +1,8 @@
 // Robolectric pilot. `-Probolectric=<sdk>` (28 or 35) also runs the instrumented suites of android-core,
-// android-kit-base and testutils on the JVM, in each module's testDebugUnitTest beside its unit tests:
+// android-kit-base, testutils, and (when -Pintegration.tests=true) integration-tests on the JVM, in each
+// module's testDebugUnitTest beside its unit tests:
 //   ./gradlew -Probolectric=28 :android-core:testDebugUnitTest :android-kit-base:testDebugUnitTest :testutils:testDebugUnitTest
+//   ./gradlew -Pintegration.tests=true -Probolectric=28 :integration-tests:testDebugUnitTest
 // Without the property this script changes nothing, so `./gradlew test` and the emulator jobs are as before.
 def robolectricSdk = findProperty('robolectric')
 if (robolectricSdk == null) {
@@ -14,6 +16,62 @@ if (!(robolectricSdk in robolectricSdks)) {
 
 def pilotDir = file('gradle/robolectric')
 subprojects {
+    if (path == ':integration-tests') {
+        plugins.withId('com.android.application') {
+            android {
+                testOptions.unitTests.includeAndroidResources = true
+                sourceSets.testDebug {
+                    java.srcDirs += ['src/androidTest/java']
+                    resources.srcDir new File(pilotDir, 'resources')
+                }
+            }
+            configurations.testDebugImplementation.extendsFrom(configurations.androidTestImplementation)
+            dependencies {
+                testDebugImplementation 'org.robolectric:robolectric:4.17'
+                testDebugImplementation 'com.google.android.gms:play-services-tasks:18.4.0'
+            }
+            tasks.withType(Test).matching { it.name == 'testDebugUnitTest' }.configureEach { test ->
+                def recordIntegrationTests = project.findProperty('integration.tests.record') == 'true'
+                inputs.property('integration.tests.record', recordIntegrationTests)
+                if (recordIntegrationTests) {
+                    outputs.upToDateWhen { false }
+                }
+                doFirst {
+                    if (recordIntegrationTests) {
+                        throw new GradleException(
+                            'Recording integration-tests baselines is only supported on an Android emulator ' +
+                                '(./gradlew -Pintegration.tests=true -Pintegration.tests.record=true :integration-tests:connectedDebugAndroidTest); ' +
+                                'JVM Robolectric runs verify against the emulator baselines.'
+                        )
+                    }
+                }
+                maxHeapSize = '2g'
+                jvmArgs '-XX:TieredStopAtLevel=1'
+                timeout = java.time.Duration.ofMinutes(12)
+                testLogging {
+                    events 'started', 'failed', 'skipped'
+                    exceptionFormat 'short'
+                }
+                inputs.dir(project.file('src/androidTest/assets/baselines'))
+                        .withPathSensitivity(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+                inputs.dir(project.file('wiremock'))
+                        .withPathSensitivity(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+                systemProperty 'robolectric.enabledSdks', robolectricSdk
+                systemProperty 'robolectric.looperMode', 'INSTRUMENTATION_TEST'
+                systemProperty 'wireMockHost', '127.0.0.1'
+                systemProperty 'wireMockBaselinesDir', project.file('src/androidTest/assets/baselines').absolutePath
+                jvmArgumentProviders.add({
+                    [
+                        "-DwireMockHttpsPort=${project.ext.wireMockHttpsPort}",
+                        "-DwireMockCaCert=${project.layout.buildDirectory.file('wiremock-certs/ca.pem').get().asFile.absolutePath}",
+                    ]
+                } as CommandLineArgumentProvider)
+                dependsOn 'startWireMock'
+                finalizedBy 'stopWireMock'
+            }
+        }
+        return
+    }
     if (!(path in [':android-core', ':android-kit-base', ':testutils'])) {
         return
     }

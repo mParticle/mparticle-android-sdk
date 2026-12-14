@@ -140,4 +140,69 @@ public class RequestNormalizerTest {
         assertTrue(BaselineDiff.diff(normalizeOne(request("/v1/1/modify", one)),
                 normalizeOne(request("/v1/1/modify", two))).isEmpty());
     }
+
+    @Test
+    public void jvmComparisonNormalizesTransportGzipAndExtraDeviceInfoWithoutMaskingRealDiffs() throws Exception {
+        JSONArray emulatorBaseline = new JSONArray()
+                .put(new JSONObject()
+                        .put("method", "GET")
+                        .put("url", "/v4/k/config?av=1.0&sv=<ignored>")
+                        .put("headers", new JSONObject()
+                                .put("accept-encoding", "gzip")
+                                .put("connection", "keep-alive")
+                                .put("if-none-match", "\"integration-tests\"")))
+                .put(new JSONObject()
+                        .put("method", "POST")
+                        .put("url", "/v2/k/events")
+                        .put("headers", new JSONObject()
+                                .put("accept-encoding", "gzip")
+                                .put("connection", "keep-alive")
+                                .put("content-type", "application/json"))
+                        .put("body", new JSONObject()
+                                .put("mpcv", "\"integration-tests--gzip\"")
+                                .put("di", new JSONObject()
+                                        .put("b", "<ignored>")
+                                        .put("to", "<ignored>")
+                                        .put("tot", "<ignored>"))));
+
+        JSONArray jvmActual = new JSONArray()
+                .put(new JSONObject()
+                        .put("method", "GET")
+                        .put("url", "/v4/k/config?av=1.0&sv=<ignored>")
+                        .put("headers", new JSONObject()
+                                .put("accept", "*/*")
+                                .put("connection", "keep-alive")
+                                .put("if-none-match", "\"integration-tests\"")))
+                .put(new JSONObject()
+                        .put("method", "POST")
+                        .put("url", "/v2/k/events")
+                        .put("headers", new JSONObject()
+                                .put("accept", "*/*")
+                                .put("content-type", "application/json"))
+                        .put("body", new JSONObject()
+                                .put("mpcv", "\"integration-tests\"")
+                                .put("di", new JSONObject()
+                                        .put("b", "<ignored>")
+                                        .put("to", "<ignored>")
+                                        .put("tot", "<ignored>")
+                                        .put("dbe", "<ignored>")
+                                        .put("dsh", "<ignored>")
+                                        .put("tz", "<ignored>"))));
+
+        JSONArray changedMpcv = new JSONArray(jvmActual.toString());
+        changedMpcv.getJSONObject(1).getJSONObject("body").put("mpcv", "\"different-config\"");
+
+        JSONArray unexpectedDiKey = new JSONArray(jvmActual.toString());
+        unexpectedDiKey.getJSONObject(1).getJSONObject("body").getJSONObject("di").put("unexpected_key", "<ignored>");
+
+        RequestNormalizer.normalizeForJvmComparison(emulatorBaseline);
+        RequestNormalizer.normalizeForJvmComparison(jvmActual);
+        RequestNormalizer.normalizeForJvmComparison(changedMpcv);
+        RequestNormalizer.normalizeForJvmComparison(unexpectedDiKey);
+
+        assertTrue(BaselineDiff.diff(emulatorBaseline, jvmActual).toString(),
+                BaselineDiff.diff(emulatorBaseline, jvmActual).isEmpty());
+        assertTrue(!BaselineDiff.diff(emulatorBaseline, changedMpcv).isEmpty());
+        assertTrue(!BaselineDiff.diff(emulatorBaseline, unexpectedDiKey).isEmpty());
+    }
 }

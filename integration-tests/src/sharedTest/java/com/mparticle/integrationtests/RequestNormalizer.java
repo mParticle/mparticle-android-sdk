@@ -33,6 +33,27 @@ public final class RequestNormalizer {
     private static final Set<String> DROPPED_HEADERS = new HashSet<>(Arrays.asList(
             "host", "content-length"));
 
+    /**
+     * OpenJDK's HttpURLConnection differs from Android's OkHttp-backed HttpURLConnection on these
+     * transport-layer headers (Android adds accept-encoding: gzip automatically; OpenJDK adds accept).
+     */
+    private static final Set<String> JVM_TRANSPORT_HEADERS = new HashSet<>(Arrays.asList(
+            "accept", "accept-encoding", "connection"));
+
+    /**
+     * Device-info keys populated by DeviceAttributes.getStaticDeviceInfo only when the context
+     * casts to Application (Robolectric's target context does; the emulator instrumentation target
+     * context does not). Stripped on JVM comparisons while keeping the core static device keys,
+     * push registration keys (to, tot), and any unexpected keys asserted.
+     */
+    private static final Set<String> JVM_EXTRA_DEVICE_INFO_KEYS = new HashSet<>(Arrays.asList(
+            "duid", "anid", "ouid",
+            "dbe", "dbv", "dsnfc", "dst", "jb",
+            "dsh", "dsw", "dpi",
+            "dc", "dlc", "dll", "tzn", "tz",
+            "nca", "nc", "mcc", "mnc",
+            "it", "idst"));
+
     /** Headers that must be present but whose value varies per run or per device. */
     private static final Set<String> MASKED_HEADERS = new HashSet<>(Arrays.asList(
             "x-mp-signature", "date", "user-agent", "if-modified-since"));
@@ -121,6 +142,48 @@ public final class RequestNormalizer {
             for (JSONObject request : group) out.put(normalizeRequest(request, ids));
         }
         return out;
+    }
+
+    /**
+     * Reconciles JVM-vs-emulator transport and Robolectric context differences on both expected
+     * and actual normalized request arrays before diffing in JVM mode.
+     */
+    public static void normalizeForJvmComparison(JSONArray requests) throws JSONException {
+        for (int i = 0; i < requests.length(); i++) {
+            JSONObject request = requests.optJSONObject(i);
+            if (request == null) {
+                continue;
+            }
+            JSONObject headers = request.optJSONObject("headers");
+            if (headers != null) {
+                for (String header : JVM_TRANSPORT_HEADERS) {
+                    headers.remove(header);
+                }
+            }
+            JSONObject body = request.optJSONObject("body");
+            if (body != null) {
+                Object mpcv = body.opt("mpcv");
+                if (mpcv instanceof String) {
+                    body.put("mpcv", normalizeGzipEtag((String) mpcv));
+                }
+                JSONObject di = body.optJSONObject("di");
+                if (di != null) {
+                    for (String key : JVM_EXTRA_DEVICE_INFO_KEYS) {
+                        di.remove(key);
+                    }
+                }
+            }
+        }
+    }
+
+    private static String normalizeGzipEtag(String value) {
+        if (value.endsWith("--gzip\"")) {
+            return value.substring(0, value.length() - "--gzip\"".length()) + "\"";
+        }
+        if (value.endsWith("--gzip")) {
+            return value.substring(0, value.length() - "--gzip".length());
+        }
+        return value;
     }
 
     private static final int CONFIG = 0, IDENTITY = 1, ALIAS = 2, AUDIENCE = 3, OTHER = 4, EVENTS = 5;

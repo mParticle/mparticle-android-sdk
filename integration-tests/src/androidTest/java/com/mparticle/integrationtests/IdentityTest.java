@@ -1,7 +1,5 @@
 package com.mparticle.integrationtests;
 
-import android.os.SystemClock;
-
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 
 import com.mparticle.MPEvent;
@@ -95,7 +93,7 @@ public class IdentityTest extends BaselineTest {
             assertTrue("audience call did not complete", done.await(30, TimeUnit.SECONDS));
             succeeded = success.get();
             if (!succeeded) {
-                SystemClock.sleep(250);
+                Thread.sleep(250);
             }
         }
         assertTrue("audience call never succeeded", succeeded);

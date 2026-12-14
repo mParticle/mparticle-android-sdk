@@ -8,6 +8,7 @@ apply plugin: 'com.android.application'
 
 def wireMockHttpPort = 18080
 def wireMockHttpsPort = 18443
+ext.wireMockHttpsPort = wireMockHttpsPort
 def certDir = layout.buildDirectory.dir('wiremock-certs')
 def generatedRes = layout.buildDirectory.dir('generated/wiremock-ca/res')
 def recordMode = project.findProperty('integration.tests.record') == 'true'
@@ -129,7 +130,10 @@ def stopWireMockProcess = { File pidFile ->
 
 def wireMockResponds = { int port ->
     try {
-        ((HttpURLConnection) new URL("http://127.0.0.1:$port/__admin/health").openConnection()).responseCode == 200
+        HttpURLConnection conn = (HttpURLConnection) new URL("http://127.0.0.1:$port/__admin/health").openConnection()
+        conn.connectTimeout = 2000
+        conn.readTimeout = 2000
+        conn.responseCode == 200
     } catch (IOException ignored) {
         false
     }

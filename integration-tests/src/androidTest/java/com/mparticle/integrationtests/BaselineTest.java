@@ -1,7 +1,6 @@
 package com.mparticle.integrationtests;
 
 import android.content.Context;
-import android.os.SystemClock;
 
 import androidx.annotation.NonNull;
 import androidx.test.platform.app.InstrumentationRegistry;
@@ -16,18 +15,23 @@ import com.mparticle.networking.NetworkOptions;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.rules.TestName;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+
+import javax.net.ssl.SSLSocketFactory;
 
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -47,24 +51,46 @@ public abstract class BaselineTest {
     private static final long SETTLE_MS = 2000;
     private static final long TIMEOUT_MS = 30000;
     private static final int MAX_UPLOAD_ROUNDS = 5;
-    private static final boolean RECORD =
-            Boolean.parseBoolean(InstrumentationRegistry.getArguments().getString("record"));
 
     @Rule
     public final TestName testName = new TestName();
 
     protected Context context;
+    private SSLSocketFactory previousSslSocketFactory;
+
+    private static boolean isRecordMode() {
+        return Boolean.parseBoolean(WireMockAdmin.arg("record"))
+                || Boolean.parseBoolean(System.getProperty("integrationTestsRecord"));
+    }
 
     @Before
     public final void resetServer() throws Exception {
+        previousSslSocketFactory = WireMockAdmin.installTestLocalTlsIfConfigured();
         context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        if (WireMockAdmin.isJvmMode() && MParticle.getInstance() != null) {
+            MParticle.reset(context);
+            MParticle.setInstance(null);
+        }
         WireMockAdmin.resetMappings();
         WireMockAdmin.resetRequests();
     }
 
+    @After
+    public final void tearDown() {
+        try {
+            if (WireMockAdmin.isJvmMode() && context != null) {
+                MParticle.reset(context);
+                MParticle.setInstance(null);
+            }
+        } finally {
+            WireMockAdmin.restoreDefaultTls(previousSslSocketFactory);
+            previousSslSocketFactory = null;
+        }
+    }
+
     /** Options every scenario shares: WireMock for every endpoint, long upload interval, fixed identity. */
     protected MParticleOptions.Builder options() {
-        String host = WireMockAdmin.HOST;
+        String host = WireMockAdmin.hostAndPort();
         NetworkOptions networkOptions = NetworkOptions.builder()
                 .addDomainMapping(DomainMapping.configMapping(host).build())
                 .addDomainMapping(DomainMapping.eventsMapping(host).build())
@@ -108,17 +134,26 @@ public abstract class BaselineTest {
 
     /** Flushes the SDK until nothing new is sent, then checks or records the baseline. */
     protected void uploadAndVerify() throws Exception {
+        boolean record = isRecordMode();
+        if (record && WireMockAdmin.isJvmMode()) {
+            fail("Recording baselines is only supported on an Android emulator; JVM Robolectric runs verify against the emulator baselines.");
+        }
         String name = getClass().getSimpleName() + "." + testName.getMethodName();
-        String expected = RECORD ? null : readBaseline(name);
-        if (!RECORD && expected == null) {
+        String expected = record ? null : readBaseline(name);
+        if (!record && expected == null) {
             fail("No baseline for " + name + ". Record one with -Pintegration.tests.record=true");
         }
         JSONArray actual = RequestNormalizer.normalize(uploadUntilQuiet());
-        if (RECORD) {
+        if (record) {
             writeBaseline(name, actual.toString(2) + "\n");
             return;
         }
-        List<String> differences = BaselineDiff.diff(new JSONArray(expected), actual);
+        JSONArray expectedArray = new JSONArray(expected);
+        if (WireMockAdmin.isJvmMode()) {
+            RequestNormalizer.normalizeForJvmComparison(expectedArray);
+            RequestNormalizer.normalizeForJvmComparison(actual);
+        }
+        List<String> differences = BaselineDiff.diff(expectedArray, actual);
         if (!differences.isEmpty()) {
             fail("Requests differ from baseline " + name + ":\n  " + String.join("\n  ", differences)
                     + "\n\nActual (normalized):\n" + actual.toString(2));
@@ -157,24 +192,33 @@ public abstract class BaselineTest {
 
     /** Polls the journal until it has been unchanged for {@link #SETTLE_MS}. */
     private static JSONArray awaitQuiet() throws Exception {
-        long deadline = SystemClock.elapsedRealtime() + TIMEOUT_MS;
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS);
+        long settleNs = TimeUnit.MILLISECONDS.toNanos(SETTLE_MS);
         int lastCount = -1;
-        long stableSince = SystemClock.elapsedRealtime();
-        while (SystemClock.elapsedRealtime() < deadline) {
+        long stableSinceNs = System.nanoTime();
+        while (System.nanoTime() < deadlineNs) {
             JSONArray requests = WireMockAdmin.requests();
             if (requests.length() != lastCount) {
                 lastCount = requests.length();
-                stableSince = SystemClock.elapsedRealtime();
-            } else if (SystemClock.elapsedRealtime() - stableSince >= SETTLE_MS) {
+                stableSinceNs = System.nanoTime();
+            } else if (System.nanoTime() - stableSinceNs >= settleNs) {
                 return requests;
             }
-            SystemClock.sleep(250);
+            Thread.sleep(250);
         }
         fail("SDK did not stop sending requests within " + TIMEOUT_MS + "ms");
         return null;
     }
 
     private String readBaseline(String name) throws IOException {
+        String baselinesDir = System.getProperty("wireMockBaselinesDir");
+        if (WireMockAdmin.isJvmMode() && baselinesDir != null && !baselinesDir.isEmpty()) {
+            File file = new File(baselinesDir, name + ".json");
+            if (!file.exists()) {
+                return null;
+            }
+            return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+        }
         try (InputStream in = InstrumentationRegistry.getInstrumentation().getContext()
                 .getAssets().open("baselines/" + name + ".json")) {
             return new String(RequestNormalizer.readAll(in), StandardCharsets.UTF_8);
