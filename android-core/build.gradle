@@ -124,6 +124,7 @@ dependencies {
     compileOnly 'com.google.android.instantapps:instantapps:[1.0, )'
     api 'androidx.annotation:annotation:[1.0.0,)'
     compileOnly 'androidx.core:core:[1.3.2, )'
+    compileOnly 'androidx.navigation:navigation-runtime:2.4.0'
 
     api 'androidx.localbroadcastmanager:localbroadcastmanager:1.1.0'
 
@@ -161,4 +162,88 @@ configurations {
 
 boolean useOrchestrator() {
     return project.hasProperty('orchestrator') ? project.property('orchestrator') : false
+}
+
+abstract class CheckNoComposeOnRuntimeClasspathTask extends DefaultTask {
+    @Input
+    abstract MapProperty<String, List<String>> getClasspathAudit()
+
+    @TaskAction
+    void verify() {
+        def audit = classpathAudit.get()
+        def unresolved = audit['unresolved'] ?: []
+        if (!unresolved.isEmpty()) {
+            throw new GradleException(
+                "Unresolved dependencies on :android-core releaseRuntimeClasspath: ${unresolved.join(', ')}"
+            )
+        }
+        def forbidden = audit['forbidden'] ?: []
+        if (!forbidden.isEmpty()) {
+            throw new GradleException(
+                "Forbidden runtime dependencies on :android-core releaseRuntimeClasspath: ${forbidden.join(', ')}"
+            )
+        }
+    }
+}
+
+def checkNoComposeOnRuntimeClasspath = tasks.register(
+    'checkNoComposeOnRuntimeClasspath',
+    CheckNoComposeOnRuntimeClasspathTask
+) {
+    group = 'verification'
+    description = 'Verifies that no Compose or Navigation artifacts appear on :android-core releaseRuntimeClasspath.'
+}
+
+afterEvaluate {
+    def runtimeClasspath = configurations.getByName('releaseRuntimeClasspath')
+    def forbiddenGroups = ['androidx.compose', 'org.jetbrains.compose', 'androidx.navigation']
+    checkNoComposeOnRuntimeClasspath.configure {
+        classpathAudit.set(
+            runtimeClasspath.incoming.resolutionResult.rootComponent.map { root ->
+                def visited = new HashSet()
+                def queue = new ArrayDeque()
+                queue.add(root)
+                def unresolved = new TreeSet()
+                def forbidden = new TreeSet()
+                while (!queue.isEmpty()) {
+                    def component = queue.poll()
+                    if (!visited.add(component.id)) {
+                        continue
+                    }
+                    def mv = component.moduleVersion
+                    if (mv != null) {
+                        def group = mv.group
+                        def name = mv.name
+                        def isForbiddenGroup = group != null && forbiddenGroups.any { prefix ->
+                            group == prefix || group.startsWith("${prefix}.")
+                        }
+                        def isComposeArtifact = name != null && name.toLowerCase(Locale.ROOT).contains('compose')
+                        if (isForbiddenGroup || isComposeArtifact) {
+                            forbidden.add(mv.toString())
+                        }
+                    }
+                    component.dependencies.each { dep ->
+                        if (dep instanceof org.gradle.api.artifacts.result.ResolvedDependencyResult) {
+                            queue.add(dep.selected)
+                        } else if (dep instanceof org.gradle.api.artifacts.result.UnresolvedDependencyResult) {
+                            unresolved.add(dep.requested.displayName)
+                        }
+                    }
+                }
+                return [
+                    unresolved: new ArrayList(unresolved),
+                    forbidden : new ArrayList(forbidden)
+                ]
+            }
+        )
+    }
+}
+
+tasks.named('check') {
+    dependsOn checkNoComposeOnRuntimeClasspath
+}
+
+// Android Gradle plugin registers `test` lazily after script evaluation, so wire via tasks.matching.
+tasks.matching { it.name == 'test' }.configureEach {
+    dependsOn checkNoComposeOnRuntimeClasspath
 }
