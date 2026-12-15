@@ -102,3 +102,12 @@
 -dontwarn com.google.android.gms.tasks.Task
 -dontwarn com.google.android.instantapps.InstantApps
 -dontwarn com.google.firebase.messaging.FirebaseMessaging
+
+# Optional compileOnly androidx.navigation:navigation-runtime (guarded by MParticle.Navigation).
+-dontwarn androidx.navigation.NavController
+-dontwarn androidx.navigation.NavController$OnDestinationChangedListener
+-dontwarn androidx.navigation.NavDestination
+-dontwarn androidx.navigation.NavBackStackEntry
+-keep,allowshrinking class com.mparticle.MParticle$Navigation {
+    public <methods>;
+}

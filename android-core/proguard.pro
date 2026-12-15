@@ -101,6 +101,7 @@
 -keep class com.mparticle.MParticle$MpRoktEventCallback { *; }
 -keep class com.mparticle.MParticle$UnloadReasons { *; }
 -keep class com.mparticle.MParticle$Rokt { *; }
+-keep class com.mparticle.MParticle$Navigation { *; }
 -keep class com.mparticle.WrapperSdk { *; }
 -keep class com.mparticle.WrapperSdkVersion { *; }
 
@@ -274,6 +275,12 @@
 -dontwarn com.google.android.gms.cloudmessaging.**
 -dontwarn com.google.firebase.messaging.**
 -keep class com.google.firebase.messaging.** { *; }
+
+# Optional compileOnly AndroidX Navigation runtime
+-dontwarn androidx.navigation.NavController
+-dontwarn androidx.navigation.NavController$OnDestinationChangedListener
+-dontwarn androidx.navigation.NavDestination
+-dontwarn androidx.navigation.NavBackStackEntry
 
 # Java 9+ StringConcatFactory
 -dontwarn java.lang.invoke.StringConcatFactory
