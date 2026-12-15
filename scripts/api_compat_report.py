@@ -45,15 +45,15 @@ supertypes are not analysed. The compile-time dump covers those.
 Usage::
 
     scripts/api_compat_report.py [--module android-core] [--previous 6.1.2]
-                                 [--previous-source DIR] [--skip-build]
-                                 [--output-dir build/api-compat]
+                                 [--skip-build] [--output-dir build/api-compat]
                                  [--comment-file PATH]
 
-``--previous-source`` builds the previous release from a local checkout of its
-tag instead of downloading the tag's source archive. ``--skip-build`` reuses
-this branch's existing build outputs. The previous release's un-minified jars
-are cached by version in ``API_COMPAT_CACHE`` (the temporary directory by
-default), so a second run does not build them again.
+``--skip-build`` reuses this branch's existing build outputs. The previous
+release's un-minified jars are built from the source archive of its GitHub tag,
+whose ``VERSION`` must match, and cached by version in ``API_COMPAT_CACHE`` (the
+user cache directory by default), so a second run does not build them again.
+A run fails when it reads no class of the kept surface or cannot read a class
+file, because a comparison over nothing would pass.
 
 ``--comment-file`` writes a short markdown summary (one line per module, with
 the findings collapsed behind a disclosure when a module is incompatible) to
@@ -287,18 +287,30 @@ def download_release_source(version: str, work: Path) -> tuple[Path, str | None]
     raise RuntimeError(f"no source archive for tag {version} or v{version} at {SOURCE_ARCHIVE.format(tag=version)}")
 
 
-def previous_unminified_jars(
-    version: str, modules: tuple[str, ...], source: Path | None, work: Path, cache_dir: Path
-) -> dict[str, Path]:
-    """Build the un-minified jars of the release ``version`` and cache them by version."""
+def copy_into_cache(source: Path, dest: Path) -> None:
+    """Copy ``source`` to ``dest`` through a temporary file in ``dest``'s folder and an atomic
+    replace, so a failed or interrupted copy never leaves a truncated jar in the cache."""
+    with source.open("rb") as src:
+        fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                shutil.copyfileobj(src, out)
+            os.replace(tmp_path, dest)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+
+def previous_unminified_jars(version: str, modules: tuple[str, ...], work: Path, cache_dir: Path) -> dict[str, Path]:
+    """Build the un-minified jars of the release ``version`` from its GitHub source archive and
+    cache them by version."""
     cached = {module: cache_dir / f"{module}-{version}-unminified.jar" for module in modules}
     if all(path.exists() for path in cached.values()):
         return cached
-    commit = None
-    if source is None:
-        source, commit = download_release_source(version, work)
-        gradlew = source / "gradlew"
-        gradlew.chmod(gradlew.stat().st_mode | 0o100)
+    source, commit = download_release_source(version, work)
+    gradlew = source / "gradlew"
+    gradlew.chmod(gradlew.stat().st_mode | 0o100)
     env = dict(os.environ)
     # android-core/build.gradle reads the commit from git, else from MP_GIT_SHA; a source
     # archive is no git checkout.
@@ -306,7 +318,7 @@ def previous_unminified_jars(
     tasks = [f":{module}:{UNMINIFIED_TASK}" for module in modules]
     run(["./gradlew", *tasks, f"-PVERSION={version}", "--console=plain", "-q"], cwd=source, env=env)
     for module, path in cached.items():
-        shutil.copyfile(unminified_jar(source, module), path)
+        copy_into_cache(unminified_jar(source, module), path)
     return cached
 
 
@@ -321,9 +333,9 @@ def default_cache_root() -> Path:
 
 
 def prepare_cache_dir(cache_root: Path | None = None) -> Path:
-    root = cache_root if cache_root is not None else default_cache_root()
-    if root.is_symlink():
-        raise RuntimeError(f"refusing symlinked cache root: {root}")
+    # A cache root may be a symlink (~/.cache, or /tmp on macOS); the ownership and mode checks
+    # below still apply to the directory this script creates under it.
+    root = (cache_root if cache_root is not None else default_cache_root()).resolve()
     cache_dir = root / "mparticle-api-compat"
     if cache_dir.is_symlink():
         raise RuntimeError(f"refusing symlinked cache directory: {cache_dir}")
@@ -406,6 +418,14 @@ def read_class(data: bytes) -> tuple[str, ClassInfo]:
         access, this_entry, _super_entry, interface_count = struct.unpack_from(">HHHH", data, offset)
         offset += 8 + 2 * interface_count
 
+        def skip_attributes(attribute_count: int) -> None:
+            nonlocal offset
+            for _ in range(attribute_count):
+                _, length = struct.unpack_from(">HI", data, offset)
+                offset += 6 + length
+                if offset > len(data):
+                    raise ValueError("truncated attribute")
+
         def members(is_method: bool) -> set[MemberKey]:
             nonlocal offset
             (member_count,) = struct.unpack_from(">H", data, offset)
@@ -414,15 +434,16 @@ def read_class(data: bytes) -> tuple[str, ClassInfo]:
             for _ in range(member_count):
                 flags, name, descriptor, attribute_count = struct.unpack_from(">HHHH", data, offset)
                 offset += 8
-                for _ in range(attribute_count):
-                    (length,) = struct.unpack_from(">I", data, offset + 2)
-                    offset += 6 + length
+                skip_attributes(attribute_count)
                 if flags & ACC_SYNTHETIC or not flags & (ACC_PUBLIC | ACC_PROTECTED) or utf8[name] == "<clinit>":
                     continue
                 found.add((utf8[name], parameter_count(utf8[descriptor]) if is_method else None))
             return found
 
         keys = members(False) | members(True)
+        (attribute_count,) = struct.unpack_from(">H", data, offset)
+        offset += 2
+        skip_attributes(attribute_count)
         name = utf8[classes[this_entry]].replace("/", ".")
     except (KeyError, IndexError, struct.error, UnicodeError) as error:
         raise ValueError(f"not a readable class file: {type(error).__name__}") from error
@@ -430,8 +451,10 @@ def read_class(data: bytes) -> tuple[str, ClassInfo]:
 
 
 def read_jar(jar: Path) -> dict[str, ClassInfo]:
-    """Every readable class in ``jar`` but BuildConfig, by binary name."""
+    """Every class in ``jar`` but BuildConfig, by binary name. Raises ``RuntimeError`` if
+    a class file cannot be read, so a comparison never runs over a partial surface."""
     found: dict[str, ClassInfo] = {}
+    unreadable: list[str] = []
     with zipfile.ZipFile(jar) as archive:
         for entry in archive.namelist():
             if not entry.endswith(".class") or entry.rsplit("/", 1)[-1] == "BuildConfig.class":
@@ -439,8 +462,11 @@ def read_jar(jar: Path) -> dict[str, ClassInfo]:
             try:
                 name, info = read_class(archive.read(entry))
             except ValueError:
+                unreadable.append(entry)
                 continue
             found[name] = info
+    if unreadable:
+        raise RuntimeError(f"cannot read {len(unreadable)} class file(s) in {jar.name}: {', '.join(unreadable[:5])}")
     return found
 
 
@@ -591,6 +617,11 @@ def compare(
     old_full, new_full = read_jar(previous_jar), read_jar(new_raw)
 
     surface = kept_surface(published, old_full)
+    if not surface:
+        raise RuntimeError(
+            f"{module}: no class of {previous} is kept by name in both its published AAR and its un-minified build; "
+            "nothing to compare"
+        )
     internal = (old_full.keys() | new_full.keys()) - surface.keys()
     new_kept = new_release.keys() & new_full.keys()
     log(f"{module}: {previous} keeps {len(surface)} public classes by name, of {len(old_full)} built without R8")
@@ -680,11 +711,6 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--module", action="append", choices=MODULES, help="module to compare (default: both)")
     parser.add_argument("--previous", help="published version to compare against (default: latest on Maven Central)")
-    parser.add_argument(
-        "--previous-source",
-        type=Path,
-        help="a checkout of the previous release's tag, used for every module (default: download its source)",
-    )
     parser.add_argument("--skip-build", action="store_true", help="reuse this branch's existing build outputs")
     parser.add_argument("--output-dir", default="build/api-compat", help="where to write the japicmp reports")
     parser.add_argument("--comment-file", help="write the markdown summary here as well, for posting as a pull request comment")
@@ -705,7 +731,7 @@ def main(argv: list[str]) -> int:
             previous_jars: dict[str, Path] = {}
             for version in sorted(set(previous.values())):
                 built = tuple(module for module in modules if previous[module] == version)
-                previous_jars.update(previous_unminified_jars(version, built, args.previous_source, work, cache_dir))
+                previous_jars.update(previous_unminified_jars(version, built, work, cache_dir))
             for module in modules:
                 results.append(compare(module, previous[module], previous_jars[module], japicmp, work, output_dir))
     except (

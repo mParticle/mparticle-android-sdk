@@ -56,7 +56,8 @@ artifacts. The table below lists kits with a final v6 artifact available on Mave
 | [Google Analytics](kits/ga/ga-23)                  | [`com.mparticle:ga-23`](https://central.sonatype.com/artifact/com.mparticle/ga-23)                       |
 | [Google Analytics 4](kits/ga4/ga4-23)              | [`com.mparticle:ga4-23`](https://central.sonatype.com/artifact/com.mparticle/ga4-23)                     |
 | [Iterable](kits/iterable/iterable-3)               | [`com.mparticle:iterable-3`](https://central.sonatype.com/artifact/com.mparticle/iterable-3)             |
-| [Kochava](kits/kochava/kochava-5)                  | [`com.mparticle:kochava-5`](https://central.sonatype.com/artifact/com.mparticle/kochava-5)               |
+| [Kochava 5](kits/kochava/kochava-5)                | [`com.mparticle:kochava-5`](https://central.sonatype.com/artifact/com.mparticle/kochava-5)               |
+| [Kochava 7](kits/kochava/kochava-7)                | [`com.mparticle:kochava-7`](https://central.sonatype.com/artifact/com.mparticle/kochava-7)               |
 | [Leanplum](kits/leanplum/leanplum-7)               | [`com.mparticle:leanplum-7`](https://central.sonatype.com/artifact/com.mparticle/leanplum-7)             |
 | [Localytics](kits/localytics/localytics-6)         | [`com.mparticle:localytics-6`](https://central.sonatype.com/artifact/com.mparticle/localytics-6)         |
 | [OneTrust](kits/onetrust/onetrust)                 | [`com.mparticle:onetrust`](https://central.sonatype.com/artifact/com.mparticle/onetrust)                 |

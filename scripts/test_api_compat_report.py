@@ -156,14 +156,42 @@ class ReadClassTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             report.read_class(b"\xca\xfe\xba\xbe\x00\x00\x00\x34\x00\x05\x01")
 
-    def test_read_jar_skips_build_config_and_unreadable_entries(self) -> None:
+    def test_read_jar_skips_build_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             jar = write_jar(Path(tmp) / "classes.jar", {
                 "com.mparticle.BuildConfig": class_file("com/mparticle/BuildConfig"),
-                "com.mparticle.Broken": b"\xca\xfe\xba\xbe",
                 "com.mparticle.MParticle": class_file("com/mparticle/MParticle"),
             })
             self.assertEqual(set(report.read_jar(jar)), {"com.mparticle.MParticle"})
+
+    def test_read_jar_fails_on_an_unreadable_class(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            jar = write_jar(Path(tmp) / "classes.jar", {
+                "com.mparticle.Broken": b"\xca\xfe\xba\xbe",
+                "com.mparticle.MParticle": class_file("com/mparticle/MParticle"),
+            })
+            with self.assertRaisesRegex(RuntimeError, "com/mparticle/Broken.class"):
+                report.read_jar(jar)
+
+    def test_read_jar_fails_on_a_class_truncated_after_its_methods(self) -> None:
+        whole = class_file("com/mparticle/MParticle")
+        with tempfile.TemporaryDirectory() as tmp:
+            jar = write_jar(Path(tmp) / "classes.jar", {"com.mparticle.MParticle": whole[:-2]})
+            with self.assertRaises(RuntimeError):
+                report.read_jar(jar)
+
+    def test_read_jar_fails_on_a_class_with_truncated_class_attributes(self) -> None:
+        base = class_file("com/mparticle/MParticle")[:-2]
+        valid = base + struct.pack(">HHI", 1, 1, 4) + b"\x00\x01\x02\x03"
+        name, _ = report.read_class(valid)
+        self.assertEqual(name, "com.mparticle.MParticle")
+        missing_header = base + struct.pack(">H", 1) + b"\x00\x01\x00"
+        truncated_payload = base + struct.pack(">HHI", 1, 1, 4) + b"\x00\x01"
+        for label, malformed in (("missing_header", missing_header), ("truncated_payload", truncated_payload)):
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                jar = write_jar(Path(tmp) / "classes.jar", {"com.mparticle.MParticle": malformed})
+                with self.assertRaises(RuntimeError):
+                    report.read_jar(jar)
 
 
 class KeptSurfaceTest(unittest.TestCase):
@@ -465,8 +493,8 @@ class PreviousUnminifiedJarsTest(unittest.TestCase):
             commit = "5d8ddf31c90ab3e7bae1353e7496984d07c47591"
             with mock.patch.object(report, "download_release_source", return_value=(source, commit)), \
                     mock.patch.object(report, "run", side_effect=gradle):
-                first = report.previous_unminified_jars("6.1.9", report.MODULES, None, work, cache)
-                second = report.previous_unminified_jars("6.1.9", report.MODULES, None, work, cache)
+                first = report.previous_unminified_jars("6.1.9", report.MODULES, work, cache)
+                second = report.previous_unminified_jars("6.1.9", report.MODULES, work, cache)
 
             self.assertEqual(len(calls), 1)
             cmd, cwd, env = calls[0]
@@ -476,6 +504,42 @@ class PreviousUnminifiedJarsTest(unittest.TestCase):
             self.assertEqual(env["MP_GIT_SHA"], commit)
             self.assertEqual(first, second)
             self.assertEqual(first["android-core"].read_bytes(), b"android-core")
+            self.assertEqual(sorted(path.name for path in cache.iterdir()), sorted(path.name for path in first.values()))
+
+    def test_a_failed_copy_leaves_no_partial_jar_in_the_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "cache"
+            cache.mkdir()
+            dest = cache / "android-core-6.1.9-unminified.jar"
+            with self.assertRaises(FileNotFoundError):
+                report.copy_into_cache(Path(tmp) / "missing.jar", dest)
+            self.assertEqual(list(cache.iterdir()), [])
+
+            source = Path(tmp) / "classes.jar"
+            source.write_bytes(b"new")
+            dest.write_bytes(b"old")
+            with mock.patch.object(report.os, "replace", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    report.copy_into_cache(source, dest)
+            self.assertEqual(dest.read_bytes(), b"old")
+            self.assertEqual(list(cache.iterdir()), [dest])
+            report.copy_into_cache(source, dest)
+            self.assertEqual(dest.read_bytes(), b"new")
+
+
+class CompareTest(unittest.TestCase):
+    def test_an_empty_kept_surface_is_a_tooling_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            published = write_jar(tmp_path / "published.jar", PUBLISHED)
+            unrelated = write_jar(tmp_path / "old.jar", {"com.mparticle.Other": class_file("com/mparticle/Other")})
+            new_release = write_jar(tmp_path / "release.jar", RELEASE)
+            with mock.patch.object(report, "download_verified", return_value=tmp_path / "published.aar"), \
+                    mock.patch.object(report, "extract_classes_jar", side_effect=[published, new_release]), \
+                    mock.patch.object(report, "local_release_aar", return_value=tmp_path / "release.aar"), \
+                    mock.patch.object(report, "unminified_jar", return_value=write_jar(tmp_path / "new.jar", UNMINIFIED)):
+                with self.assertRaisesRegex(RuntimeError, "nothing to compare"):
+                    report.compare("android-core", "6.1.9", unrelated, tmp_path / "japicmp.jar", tmp_path, tmp_path / "out")
 
 
 class RenderReportTest(unittest.TestCase):
@@ -535,11 +599,21 @@ class CacheAndVerificationTest(unittest.TestCase):
                 os.environ.pop("API_COMPAT_CACHE", None)
                 os.environ.pop("XDG_CACHE_HOME", None)
                 cache_dir = report.prepare_cache_dir()
-            self.assertEqual(cache_dir, Path(tmp) / ".cache" / "mparticle-api-compat")
+            self.assertEqual(cache_dir, Path(tmp).resolve() / ".cache" / "mparticle-api-compat")
             self.assertNotEqual(cache_dir.parent, Path(tempfile.gettempdir()))
             if hasattr(os, "geteuid"):
                 mode = stat.S_IMODE(cache_dir.lstat().st_mode)
                 self.assertEqual(mode, 0o700)
+
+    def test_prepare_cache_dir_follows_a_symlinked_cache_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real"
+            real.mkdir()
+            link = Path(tmp) / "link"
+            link.symlink_to(real)
+            cache_dir = report.prepare_cache_dir(link)
+            self.assertEqual(cache_dir, real.resolve() / "mparticle-api-compat")
+            self.assertTrue(cache_dir.is_dir())
 
     def test_prepare_cache_dir_rejects_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

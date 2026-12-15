@@ -492,3 +492,9 @@ RoktLayout(
     },
 )
 ```
+
+---
+
+### `Rokt.prepareAttributesAsync(...)` is no longer public API
+
+`prepareAttributesAsync` is now internal to the kit implementation and should not be called directly from app code. Remove any call to it.

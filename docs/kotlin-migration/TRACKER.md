@@ -60,7 +60,7 @@ zero frozen-class diff in `apiCheck` and an empty Binary Compatibility report.
 
 | Done | PR  | Files                                                                                                                                                   | LOC | Tests | Risk |
 | ---- | --- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | --: | ----- | ---- |
-| [ ]  | A1  | `internal/database/tables/*` (7 files), `database/MPDatabase`, `database/UploadSettings`, `services/SQLiteOpenHelperWrapper`, `internal/DatabaseHelper` | 413 | 5/11  | L    |
+| [x]  | A1  | `internal/database/tables/*` (7 files), `database/MPDatabase`, `database/UploadSettings`, `services/SQLiteOpenHelperWrapper`, `internal/DatabaseHelper` | 413 | 5/11  | L    |
 | [ ]  | A2  | `database/MPDatabaseImpl`, `tables/MParticleDatabaseHelper`, `internal/SegmentDatabase`                                                                 | 368 | 0     | L    |
 | [ ]  | A3  | `services/UserAttributesService`, `UploadService`, `BreadcrumbService`, `ReportingService`                                                              | 419 | 4     | L    |
 | [ ]  | A4  | `services/SessionService`, `services/MessageService`                                                                                                    | 502 | 2     | L    |

@@ -21,7 +21,9 @@ Use `Release - Draft` to prepare a release PR. The workflow:
 5. Generates the changelog entry.
 6. Opens a PR back into the branch selected in the workflow dispatch UI.
 
-Generated release PR branches use `release/prep-<version>`, for example `release/prep-6.0.0-rc1`.
+Generated release PR branches use `release-prep/<version>`, for example `release-prep/6.0.0-rc1`.
+
+To run `Release - Draft` again for a version whose release PR branch already exists, delete that branch first. The workflow's token cannot update a branch whose workflow files differ from the base branch's, so a re-run can fail on it.
 
 ### Release - Publish
 
