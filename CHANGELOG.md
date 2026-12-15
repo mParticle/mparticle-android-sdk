@@ -13,6 +13,52 @@
 - Stop reading launch-intent app link data past ten nested levels, so a deeply nested bundle no longer crashes the app on resume
 - Enforce sideloaded kit isolation on live remote config updates and apply sideloaded attribute-value and user-attribute filters that were previously inert
 
+## [6.1.16] - 2026-12-15
+
+### Core
+
+#### Breaking Changes
+
+- Disable unverified WebView reads of MPID and user attributes
+
+#### Fixed
+
+- Keep ConfigManager UserStorage lookups on the requested MPID
+- Omit raw user identity values from setUserIdentity logs
+- Resolve credentials before starting on internal restart
+- Keep user attribute data out of increment logs
+- Align screen view correlation lifecycle
+- Harden the binary compatibility report
+
+### Kits
+
+#### Apptentive
+
+##### Fixed
+
+- Gate Apptentive debug logging in production
+
+#### Branch
+
+##### Fixed
+
+- Forward IdentityApi.logout to KitManager.logout
+- Stop enabling Branch SDK debug logging in production
+
+#### Braze
+
+##### Fixed
+
+- Omit user data from Android kit warnings
+
+#### Rokt
+
+##### Fixed
+
+- Keep identity values out of Rokt kit logs
+- Capture screen_view_id at placement entry
+- Require the Rokt Android SDK and payment extension 6.5.0
+
 ## [6.1.15] - 2026-12-10
 
 ### Core
