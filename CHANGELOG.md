@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Kits
+
+#### Rokt
+
+##### Fixed
+
+- Report the MAUI wrapper to the Rokt SDK, and report a wrapper set before the kit started
+
 ## [6.1.16] - 2026-12-15
 
 ### Core

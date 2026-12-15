@@ -29,6 +29,7 @@ import com.rokt.roktsdk.Rokt
 import com.rokt.roktsdk.Rokt.SdkFrameworkType.Android
 import com.rokt.roktsdk.Rokt.SdkFrameworkType.Cordova
 import com.rokt.roktsdk.Rokt.SdkFrameworkType.Flutter
+import com.rokt.roktsdk.Rokt.SdkFrameworkType.Maui
 import com.rokt.roktsdk.Rokt.SdkFrameworkType.ReactNative
 import com.rokt.roktsdk.RoktConfig
 import com.rokt.roktsdk.RoktEvent
@@ -270,6 +271,7 @@ class RoktKit :
                     Rokt.setLogLevel(mappedLogLevel)
 
                     applyCustomBaseURLIfSet()
+                    applyWrapperSetBeforeKitStarted()
 
                     Rokt.init(
                         roktTagId = roktTagId,
@@ -694,11 +696,20 @@ class RoktKit :
         )
     }
 
+    // mParticle passes a wrapper only to kits already running, so a wrapper set before this kit
+    // started is read from the mParticle instance here.
+    private fun applyWrapperSetBeforeKitStarted() {
+        MParticle.getInstance()?.wrapperSdkVersion
+            ?.takeIf { it.sdk != WrapperSdk.WrapperNone }
+            ?.let { setWrapperSdkVersion(it) }
+    }
+
     override fun setWrapperSdkVersion(wrapperSdkVersion: WrapperSdkVersion) {
         val sdkFrameworkType = when (wrapperSdkVersion.sdk) {
             WrapperSdk.WrapperFlutter -> Flutter
             WrapperSdk.WrapperSdkReactNative -> ReactNative
             WrapperSdk.WrapperSdkCordova -> Cordova
+            WrapperSdk.WrapperMaui -> Maui
             else -> Android
         }
         Rokt.setFrameworkType(sdkFrameworkType)

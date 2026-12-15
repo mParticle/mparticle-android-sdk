@@ -1090,6 +1090,7 @@ class RoktKitTests {
         roktKit.setWrapperSdkVersion(WrapperSdkVersion(WrapperSdk.WrapperSdkCordova, "1.0.0"))
         roktKit.setWrapperSdkVersion(WrapperSdkVersion(WrapperSdk.WrapperNone, "1.0.0"))
         roktKit.setWrapperSdkVersion(WrapperSdkVersion(WrapperSdk.WrapperXamarin, "1.0.0"))
+        roktKit.setWrapperSdkVersion(WrapperSdkVersion(WrapperSdk.WrapperMaui, "5.0.0"))
 
         verifyOrder {
             Rokt.setFrameworkType(Rokt.SdkFrameworkType.Flutter)
@@ -1097,6 +1098,7 @@ class RoktKitTests {
             Rokt.setFrameworkType(Rokt.SdkFrameworkType.Cordova)
             Rokt.setFrameworkType(Rokt.SdkFrameworkType.Android)
             Rokt.setFrameworkType(Rokt.SdkFrameworkType.Android)
+            Rokt.setFrameworkType(Rokt.SdkFrameworkType.Maui)
         }
 
         unmockkObject(Rokt)
@@ -2145,6 +2147,8 @@ class RoktKitTests {
         environment: MParticle.Environment,
         minLogLevel: MParticle.LogLevel,
         expectedRoktLogLevel: RoktLogLevel,
+        wrapperSetBeforeStart: WrapperSdkVersion? = null,
+        expectedFrameworkType: Rokt.SdkFrameworkType? = null,
     ) {
         val mp = MParticle.getInstance()!!
         val mockApp = mockk<Application>(relaxed = true)
@@ -2171,6 +2175,8 @@ class RoktKitTests {
             mockkObject(Rokt)
             mockkStatic(Rokt::class)
             every { Rokt.setLogLevel(any()) } just runs
+            every { Rokt.setFrameworkType(any()) } just runs
+            Mockito.`when`(mp.wrapperSdkVersion).thenReturn(wrapperSetBeforeStart)
             every {
                 Rokt.init(
                     roktTagId = any(),
@@ -2188,8 +2194,12 @@ class RoktKitTests {
             roktKit.onKitCreate(mapOf(RoktKit.ROKT_ACCOUNT_ID to "test-account"), mockApp)
 
             verify(exactly = 1) { Rokt.setLogLevel(any()) }
+            if (expectedFrameworkType == null) {
+                verify(exactly = 0) { Rokt.setFrameworkType(any()) }
+            }
             verifyOrder {
                 Rokt.setLogLevel(expectedRoktLogLevel)
+                expectedFrameworkType?.let { Rokt.setFrameworkType(it) }
                 Rokt.init(
                     roktTagId = "test-account",
                     appVersion = "1.0.0",
@@ -2223,6 +2233,17 @@ class RoktKitTests {
             environment = MParticle.Environment.Development,
             minLogLevel = MParticle.LogLevel.DEBUG,
             expectedRoktLogLevel = RoktLogLevel.DEBUG,
+        )
+    }
+
+    @Test
+    fun onKitCreate_appliesAWrapperSetBeforeTheKitStarted() {
+        verifyOnKitCreateSetsLogLevelBeforeInit(
+            environment = MParticle.Environment.Production,
+            minLogLevel = Logger.DEFAULT_MIN_LOG_LEVEL,
+            expectedRoktLogLevel = RoktLogLevel.NONE,
+            wrapperSetBeforeStart = WrapperSdkVersion(WrapperSdk.WrapperFlutter, "2.3.1"),
+            expectedFrameworkType = Rokt.SdkFrameworkType.Flutter,
         )
     }
 
