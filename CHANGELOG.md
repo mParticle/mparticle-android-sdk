@@ -2,17 +2,6 @@
 
 ## [Unreleased]
 
-### Core
-
-#### Changed
-
-- Require sideloaded kit IDs to be `>= 1000000` (`MPSideloadedKit.MIN_SIDELOADED_KIT`); sideloaded kits with lower IDs are skipped with a warning log (see `MIGRATING.md`)
-
-#### Fixed
-
-- Stop reading launch-intent app link data past ten nested levels, so a deeply nested bundle no longer crashes the app on resume
-- Enforce sideloaded kit isolation on live remote config updates and apply sideloaded attribute-value and user-attribute filters that were previously inert
-
 ## [6.1.16] - 2026-12-15
 
 ### Core
@@ -21,8 +10,13 @@
 
 - Disable unverified WebView reads of MPID and user attributes
 
+#### Changed
+
+- Require sideloaded kit IDs to be `>= 1000000` (`MPSideloadedKit.MIN_SIDELOADED_KIT`); sideloaded kits with lower IDs are skipped with a warning log (see `MIGRATING.md`)
+
 #### Fixed
 
+- Enforce sideloaded kit isolation on live remote config updates and apply sideloaded attribute-value and user-attribute filters that were previously inert
 - Keep ConfigManager UserStorage lookups on the requested MPID
 - Omit raw user identity values from setUserIdentity logs
 - Resolve credentials before starting on internal restart
