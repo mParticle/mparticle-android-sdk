@@ -398,7 +398,7 @@ open class AdobeKit :
 
     internal fun MediaContent.getStreamType(): String? =
         when (streamType) {
-            StreamType.LIVE_STEAM -> MediaConstants.StreamType.LIVE
+            StreamType.LIVE_STREAM -> MediaConstants.StreamType.LIVE
             StreamType.LINEAR -> MediaConstants.StreamType.LINEAR
             StreamType.ON_DEMAND -> {
                 when (contentType) {
