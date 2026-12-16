@@ -14,6 +14,14 @@
 
 - Report the MAUI wrapper to the Rokt SDK, and report a wrapper set before the kit started
 
+## [6.2.0] - 2026-12-16
+
+### Core
+
+#### Changed
+
+- File the hand-written changelog entries under the releases that shipped them
+
 ## [6.1.16] - 2026-12-15
 
 ### Core
