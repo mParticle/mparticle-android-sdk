@@ -712,7 +712,8 @@ class RoktKit :
             WrapperSdk.WrapperMaui -> Maui
             else -> Android
         }
-        Rokt.setFrameworkType(sdkFrameworkType)
+        val wrapperVersion = if (sdkFrameworkType == Android) "" else wrapperSdkVersion.version.orEmpty()
+        Rokt.setFrameworkType(sdkFrameworkType, wrapperVersion)
     }
 
     override fun purchaseFinalized(identifier: String, catalogItemId: String, success: Boolean) {

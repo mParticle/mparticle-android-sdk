@@ -6,6 +6,10 @@
 
 #### Rokt
 
+##### Changed
+
+- Pass the wrapper SDK version to the Rokt SDK, and require Rokt Android SDK 6.6.0
+
 ##### Fixed
 
 - Report the MAUI wrapper to the Rokt SDK, and report a wrapper set before the kit started

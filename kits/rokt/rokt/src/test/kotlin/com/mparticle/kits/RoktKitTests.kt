@@ -1083,7 +1083,7 @@ class RoktKitTests {
     @Test
     fun testSetSdkWrapper_correctlySetsRoktFramework() {
         mockkObject(Rokt)
-        every { Rokt.setFrameworkType(any()) } just runs
+        every { Rokt.setFrameworkType(any(), any()) } just runs
 
         roktKit.setWrapperSdkVersion(WrapperSdkVersion(WrapperSdk.WrapperFlutter, "1.0.0"))
         roktKit.setWrapperSdkVersion(WrapperSdkVersion(WrapperSdk.WrapperSdkReactNative, "1.0.0"))
@@ -1093,12 +1093,12 @@ class RoktKitTests {
         roktKit.setWrapperSdkVersion(WrapperSdkVersion(WrapperSdk.WrapperMaui, "5.0.0"))
 
         verifyOrder {
-            Rokt.setFrameworkType(Rokt.SdkFrameworkType.Flutter)
-            Rokt.setFrameworkType(Rokt.SdkFrameworkType.ReactNative)
-            Rokt.setFrameworkType(Rokt.SdkFrameworkType.Cordova)
-            Rokt.setFrameworkType(Rokt.SdkFrameworkType.Android)
-            Rokt.setFrameworkType(Rokt.SdkFrameworkType.Android)
-            Rokt.setFrameworkType(Rokt.SdkFrameworkType.Maui)
+            Rokt.setFrameworkType(Rokt.SdkFrameworkType.Flutter, "1.0.0")
+            Rokt.setFrameworkType(Rokt.SdkFrameworkType.ReactNative, "1.0.0")
+            Rokt.setFrameworkType(Rokt.SdkFrameworkType.Cordova, "1.0.0")
+            Rokt.setFrameworkType(Rokt.SdkFrameworkType.Android, "")
+            Rokt.setFrameworkType(Rokt.SdkFrameworkType.Android, "")
+            Rokt.setFrameworkType(Rokt.SdkFrameworkType.Maui, "5.0.0")
         }
 
         unmockkObject(Rokt)
@@ -2149,6 +2149,7 @@ class RoktKitTests {
         expectedRoktLogLevel: RoktLogLevel,
         wrapperSetBeforeStart: WrapperSdkVersion? = null,
         expectedFrameworkType: Rokt.SdkFrameworkType? = null,
+        expectedFrameworkVersion: String = "",
     ) {
         val mp = MParticle.getInstance()!!
         val mockApp = mockk<Application>(relaxed = true)
@@ -2175,7 +2176,7 @@ class RoktKitTests {
             mockkObject(Rokt)
             mockkStatic(Rokt::class)
             every { Rokt.setLogLevel(any()) } just runs
-            every { Rokt.setFrameworkType(any()) } just runs
+            every { Rokt.setFrameworkType(any(), any()) } just runs
             Mockito.`when`(mp.wrapperSdkVersion).thenReturn(wrapperSetBeforeStart)
             every {
                 Rokt.init(
@@ -2195,11 +2196,11 @@ class RoktKitTests {
 
             verify(exactly = 1) { Rokt.setLogLevel(any()) }
             if (expectedFrameworkType == null) {
-                verify(exactly = 0) { Rokt.setFrameworkType(any()) }
+                verify(exactly = 0) { Rokt.setFrameworkType(any(), any()) }
             }
             verifyOrder {
                 Rokt.setLogLevel(expectedRoktLogLevel)
-                expectedFrameworkType?.let { Rokt.setFrameworkType(it) }
+                expectedFrameworkType?.let { Rokt.setFrameworkType(it, expectedFrameworkVersion) }
                 Rokt.init(
                     roktTagId = "test-account",
                     appVersion = "1.0.0",
@@ -2244,6 +2245,7 @@ class RoktKitTests {
             expectedRoktLogLevel = RoktLogLevel.NONE,
             wrapperSetBeforeStart = WrapperSdkVersion(WrapperSdk.WrapperFlutter, "2.3.1"),
             expectedFrameworkType = Rokt.SdkFrameworkType.Flutter,
+            expectedFrameworkVersion = "2.3.1",
         )
     }
 
