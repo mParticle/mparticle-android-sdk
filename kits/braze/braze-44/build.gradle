@@ -1,0 +1,81 @@
+buildscript {
+    ext.kotlin_version = '2.2.21'
+    if (project.hasProperty('VERSION')) {
+        project.version = project.property('VERSION')
+    } else if (!project.hasProperty('version') || project.version.equals('unspecified')) {
+        project.version = '+'
+    }
+
+    repositories {
+        google()
+        mavenLocal()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.1.4'
+        classpath 'com.mparticle:android-kit-plugin:' + project.version
+        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version"
+    }
+}
+
+plugins {
+    id "mparticle.android.library.publish" apply false
+    id "org.sonarqube" version "7.6.0.18749"
+    id "org.jlleitschuh.gradle.ktlint" version "14.2.0"
+}
+
+sonarqube {
+    properties {
+        property "sonar.projectKey", "mparticle-android-integration-braze-44"
+        property "sonar.organization", "mparticle"
+        property "sonar.host.url", "https://sonarcloud.io"
+    }
+}
+
+apply plugin: 'org.jlleitschuh.gradle.ktlint'
+apply plugin: 'kotlin-android'
+apply plugin: 'com.mparticle.kit'
+
+mparticleMavenPublish {
+    artifactId.set('braze-44')
+    description.set('Braze 44 kit for the mParticle SDK')
+}
+
+android {
+    namespace 'com.mparticle.kits.braze44'
+    buildFeatures {
+        buildConfig = true
+    }
+    defaultConfig {
+        minSdkVersion 21
+    }
+    lint {
+        // Workaround for lint internal crash
+        abortOnError false
+        // Ignore obsolete custom lint checks from older fragment library
+        disable 'ObsoleteLintCustomCheck'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+    testOptions {
+        unitTests.all {
+            jvmArgs += ['--add-opens', 'java.base/java.lang=ALL-UNNAMED']
+        }
+    }
+}
+
+repositories {
+    mavenLocal()
+    mavenCentral()
+}
+
+dependencies {
+    compileOnly 'com.google.firebase:firebase-messaging:[10.2.1, )'
+    api 'com.braze:android-sdk-ui:[44.0.0,45.0.0)'
+    testImplementation 'org.json:json:20260814'
+}

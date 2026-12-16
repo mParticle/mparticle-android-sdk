@@ -223,6 +223,8 @@ jobs:
         run: ./gradlew -Pmparticle.kit.mparticleFromMavenLocalOnly=true -p kits/urbanairship/urbanairship-20 -PisRelease=true testRelease
       - name: "Run Isolated Kit Compatibility Tests (braze-43)"
         run: ./gradlew -Pmparticle.kit.mparticleFromMavenLocalOnly=true -p kits/braze/braze-43 -PisRelease=true testRelease
+      - name: "Run Isolated Kit Compatibility Tests (braze-44)"
+        run: ./gradlew -Pmparticle.kit.mparticleFromMavenLocalOnly=true -p kits/braze/braze-44 -PisRelease=true testRelease
       - name: "Run Isolated Kit Compatibility Tests (ga)"
         run: ./gradlew -Pmparticle.kit.mparticleFromMavenLocalOnly=true -p kits/ga/ga-23 -PisRelease=true testRelease
       - name: "Run Isolated Kit Compatibility Tests (ga4)"
@@ -233,6 +235,10 @@ jobs:
         run: ./gradlew -Pmparticle.kit.mparticleFromMavenLocalOnly=true -p kits/urbanairship/urbanairship-20 publishMavenPublicationToMavenLocal
       - name: "Publish Isolated Kit to Maven Local (braze-43)"
         run: ./gradlew -Pmparticle.kit.mparticleFromMavenLocalOnly=true -p kits/braze/braze-43 publishMavenPublicationToMavenLocal
+      - name: "Publish Isolated Kit to Maven Local (braze-44)"
+        run: ./gradlew -Pmparticle.kit.mparticleFromMavenLocalOnly=true -p kits/braze/braze-44 publishMavenPublicationToMavenLocal
+      - name: "Build Isolated Kit Example (braze-44)"
+        run: ./gradlew -p kits/braze/braze-44/example/example-kotlin assembleDebug
       - name: "Publish Isolated Kit to Maven Local (ga-23)"
         run: ./gradlew -Pmparticle.kit.mparticleFromMavenLocalOnly=true -p kits/ga/ga-23 publishMavenPublicationToMavenLocal
       - name: "Publish Isolated Kit to Maven Local (ga4-23)"

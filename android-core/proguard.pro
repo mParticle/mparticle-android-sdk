@@ -87,6 +87,7 @@
 -keep class com.mparticle.MParticle$Internal { *; }
 -keep class com.mparticle.internal.ConfigManager {
     public com.mparticle.networking.NetworkOptions getNetworkOptions();
+    public boolean hasDeviceConsentOverride();
 }
 -keep class com.mparticle.MParticle$EventType { *; }
 -keep class com.mparticle.MParticle$InstallType { *; }

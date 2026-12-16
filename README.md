@@ -51,6 +51,7 @@ artifacts. The table below lists kits with a final v6 artifact available on Mave
 | [Braze 40](kits/braze/braze-40)                    | [`com.mparticle:braze-40`](https://central.sonatype.com/artifact/com.mparticle/braze-40)                 |
 | [Braze 41](kits/braze/braze-41)                    | [`com.mparticle:braze-41`](https://central.sonatype.com/artifact/com.mparticle/braze-41)                 |
 | [Braze 43](kits/braze/braze-43)                    | [`com.mparticle:braze-43`](https://central.sonatype.com/artifact/com.mparticle/braze-43)                 |
+| [Braze 44](kits/braze/braze-44)                    | [`com.mparticle:braze-44`](https://central.sonatype.com/artifact/com.mparticle/braze-44)                 |
 | [CleverTap](kits/clevertap/clevertap-7)            | [`com.mparticle:clevertap-7`](https://central.sonatype.com/artifact/com.mparticle/clevertap-7)           |
 | [comScore](kits/comscore/comscore-6)               | [`com.mparticle:comscore-6`](https://central.sonatype.com/artifact/com.mparticle/comscore-6)             |
 | [Google Analytics](kits/ga/ga-23)                  | [`com.mparticle:ga-23`](https://central.sonatype.com/artifact/com.mparticle/ga-23)                       |

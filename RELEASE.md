@@ -76,7 +76,7 @@ After a successful publish workflow, verify:
 1. The GitHub release exists with the expected tag.
 2. The SDK artifact is present in [Sonatype](https://central.sonatype.com/publishing).
 3. The kit artifacts are present in [Sonatype](https://central.sonatype.com/publishing).
-4. `urbanairship-20`, `braze-43`, `ga-23`, and `ga4-23` are present at the release version.
+4. `urbanairship-20`, `braze-43`, `braze-44`, `ga-23`, and `ga4-23` are present at the release version.
 5. Every kit POM depends on `android-kit-base` at the exact release version.
 6. Pre-release tags are marked as pre-releases and stable tags are marked as latest.
 

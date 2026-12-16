@@ -124,6 +124,9 @@ jobs:
       - name: Publish isolated kit to Maven local (braze-43 smoke test)
         run: ./gradlew -Pmparticle.kit.mparticleFromMavenLocalOnly=true -p kits/braze/braze-43 -PVERSION="$NEW_VERSION" publishMavenPublicationToMavenLocal --no-build-cache
 
+      - name: Publish isolated kit to Maven local (braze-44 smoke test)
+        run: ./gradlew -Pmparticle.kit.mparticleFromMavenLocalOnly=true -p kits/braze/braze-44 -PVERSION="$NEW_VERSION" publishMavenPublicationToMavenLocal --no-build-cache
+
       - name: Publish isolated kit to Maven local (ga-23 smoke test)
         run: ./gradlew -Pmparticle.kit.mparticleFromMavenLocalOnly=true -p kits/ga/ga-23 -PVERSION="$NEW_VERSION" publishMavenPublicationToMavenLocal --no-build-cache
 

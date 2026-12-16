@@ -540,7 +540,9 @@ class KitManagerImplTest {
     @Test
     @Throws(Exception::class)
     fun testOnUserAttributesReceived() {
-        MParticle.setInstance(MockMParticle())
+        val mockUser = mock(MParticleUser::class.java)
+        `when`(mockUser.id).thenReturn(1L)
+        `when`(mockIdentity!!.currentUser).thenReturn(mockUser)
         val manager: KitManagerImpl = MockKitManagerImpl()
         val integration =
             mock(
@@ -1203,6 +1205,346 @@ class KitManagerImplTest {
 
         verify(branchKit as KitIntegration.LogoutListener, never()).logout()
         verify(otherKit as KitIntegration.LogoutListener).logout()
+    }
+
+    @Test
+    fun testOnUserAttributesReceivedDropsStaleMpidAndPreservesDispatchingMpid() {
+        val manager: KitManagerImpl = MockKitManagerImpl()
+        val activeUser = mock(MParticleUser::class.java)
+        `when`(activeUser.id).thenReturn(200L)
+        `when`(mockIdentity!!.currentUser).thenReturn(activeUser)
+
+        var observedMpid: Long? = null
+        val integration =
+            mock(
+                KitIntegration::class.java,
+                withSettings().extraInterfaces(UserAttributeListener::class.java),
+            )
+        `when`((integration as UserAttributeListener).supportsAttributeLists()).thenReturn(true)
+        `when`(integration.configuration).thenReturn(MockKitConfiguration.createKitConfiguration())
+        Mockito
+            .doAnswer {
+                observedMpid = KitManagerImpl.getDispatchingMpid()
+                null
+            }.`when`(integration as UserAttributeListener)
+            .onSetAllUserAttributes(any(), any())
+        manager.providers[5] = integration
+
+        val singles: MutableMap<String, String> = HashMap()
+        singles["tier"] = "gold"
+        val lists: MutableMap<String, List<String>> = HashMap()
+
+        // Stale snapshot for user 100 while currentUser is 200 must be dropped.
+        manager.onUserAttributesReceived(singles, lists, 100L)
+        verify(integration as UserAttributeListener, never()).onSetAllUserAttributes(any(), any())
+        assertNull(KitManagerImpl.getDispatchingMpid())
+
+        // Matching snapshot for user 200 dispatches with dispatchingMpid == 200L and clears after.
+        manager.onUserAttributesReceived(singles, lists, 200L)
+        verify(integration as UserAttributeListener, Mockito.times(1))
+            .onSetAllUserAttributes(eq(singles), eq(lists))
+        assertEquals(200L, observedMpid)
+        assertNull(KitManagerImpl.getDispatchingMpid())
+    }
+
+    @Test
+    fun testOnConsentStateUpdatedDropsStaleMpidAndPreservesDispatchingMpid() {
+        val manager: KitManagerImpl =
+            object : MockKitManagerImpl() {
+                override fun reloadKits() {}
+            }
+        val activeUser = mock(MParticleUser::class.java)
+        `when`(activeUser.id).thenReturn(200L)
+        `when`(mockIdentity!!.currentUser).thenReturn(activeUser)
+
+        var observedMpid: Long? = null
+        val integration =
+            mock(
+                KitIntegration::class.java,
+                withSettings().extraInterfaces(UserAttributeListener::class.java),
+            )
+        `when`(integration.configuration).thenReturn(MockKitConfiguration.createKitConfiguration())
+        Mockito
+            .doAnswer {
+                observedMpid = KitManagerImpl.getDispatchingMpid()
+                null
+            }.`when`(integration as UserAttributeListener)
+            .onConsentStateUpdated(any(), any())
+        manager.providers[5] = integration
+
+        val oldState = ConsentState.builder().build()
+        val newState =
+            ConsentState
+                .builder()
+                .addGDPRConsentState("Marketing", GDPRConsent.builder(true).build())
+                .build()
+
+        // Consent update for non-current user 100 must not dispatch to listeners.
+        manager.onConsentStateUpdated(oldState, newState, 100L)
+        verify(integration as UserAttributeListener, never()).onConsentStateUpdated(any(), any())
+        assertNull(KitManagerImpl.getDispatchingMpid())
+
+        // Matching consent update for user 200 dispatches with dispatchingMpid == 200L and clears after.
+        manager.onConsentStateUpdated(oldState, newState, 200L)
+        verify(integration as UserAttributeListener, Mockito.times(1))
+            .onConsentStateUpdated(eq(oldState), eq(newState))
+        assertEquals(200L, observedMpid)
+        assertNull(KitManagerImpl.getDispatchingMpid())
+    }
+
+    @Test
+    fun testOnConsentStateUpdatedDispatchesForNonCurrentMpidWhenDeviceBasedConsentEnabled() {
+        val manager: KitManagerImpl =
+            object : MockKitManagerImpl() {
+                override fun reloadKits() {}
+            }
+        val activeUser = mock(MParticleUser::class.java)
+        `when`(activeUser.id).thenReturn(200L)
+        `when`(mockIdentity!!.currentUser).thenReturn(activeUser)
+        `when`(MParticle.getInstance()!!.Internal().configManager.isDeviceBasedConsentEnabled)
+            .thenReturn(true)
+
+        var observedMpid: Long? = 999L
+        val integration =
+            mock(
+                KitIntegration::class.java,
+                withSettings().extraInterfaces(UserAttributeListener::class.java),
+            )
+        `when`(integration.configuration).thenReturn(MockKitConfiguration.createKitConfiguration())
+        Mockito
+            .doAnswer {
+                observedMpid = KitManagerImpl.getDispatchingMpid()
+                null
+            }.`when`(integration as UserAttributeListener)
+            .onConsentStateUpdated(any(), any())
+        manager.providers[5] = integration
+
+        val oldState = ConsentState.builder().build()
+        val newState =
+            ConsentState
+                .builder()
+                .addGDPRConsentState("Marketing", GDPRConsent.builder(false).build())
+                .build()
+
+        // With device-based consent enabled, a consent update from non-current MPID 100 still dispatches.
+        manager.onConsentStateUpdated(oldState, newState, 100L)
+        verify(integration as UserAttributeListener, Mockito.times(1))
+            .onConsentStateUpdated(eq(oldState), eq(newState))
+        assertNull(observedMpid)
+        assertNull(KitManagerImpl.getDispatchingMpid())
+    }
+
+    @Test
+    fun testOnConsentStateUpdatedPreservesDeviceScopeWhenDirectDeviceOverrideActive() {
+        val manager: KitManagerImpl =
+            object : MockKitManagerImpl() {
+                override fun reloadKits() {}
+            }
+        val activeUser = mock(MParticleUser::class.java)
+        `when`(activeUser.id).thenReturn(200L)
+        `when`(mockIdentity!!.currentUser).thenReturn(activeUser)
+        `when`(MParticle.getInstance()!!.Internal().configManager.isDeviceBasedConsentEnabled)
+            .thenReturn(false)
+        `when`(MParticle.getInstance()!!.Internal().configManager.hasDeviceConsentOverride())
+            .thenReturn(true)
+
+        var observedMpid: Long? = 999L
+        var observedDeviceConsent = false
+        val integration =
+            mock(
+                KitIntegration::class.java,
+                withSettings().extraInterfaces(UserAttributeListener::class.java),
+            )
+        `when`(integration.configuration).thenReturn(MockKitConfiguration.createKitConfiguration())
+        Mockito
+            .doAnswer {
+                observedMpid = KitManagerImpl.getDispatchingMpid()
+                observedDeviceConsent = KitManagerImpl.isDispatchingDeviceConsent()
+                null
+            }.`when`(integration as UserAttributeListener)
+            .onConsentStateUpdated(any(), any())
+        manager.providers[5] = integration
+
+        val oldState = ConsentState.builder().build()
+        val newState =
+            ConsentState
+                .builder()
+                .addGDPRConsentState("Marketing", GDPRConsent.builder(false).build())
+                .build()
+
+        // Direct MParticle.setDeviceConsentState dispatches for the current MPID with device scope preserved.
+        manager.onConsentStateUpdated(oldState, newState, 200L)
+        verify(integration as UserAttributeListener, Mockito.times(1))
+            .onConsentStateUpdated(eq(oldState), eq(newState))
+        assertNull(observedMpid)
+        assertTrue(observedDeviceConsent)
+        assertNull(KitManagerImpl.getDispatchingMpid())
+        Assert.assertFalse(KitManagerImpl.isDispatchingDeviceConsent())
+    }
+
+    @Test
+    fun testOnConsentStateUpdatedRecordsRemovedPurposesForInactiveUser() {
+        val manager: KitManagerImpl =
+            object : MockKitManagerImpl() {
+                override fun reloadKits() {}
+            }
+        val activeUser = mock(MParticleUser::class.java)
+        `when`(activeUser.id).thenReturn(200L)
+        `when`(mockIdentity!!.currentUser).thenReturn(activeUser)
+        `when`(MParticle.getInstance()!!.Internal().configManager.isDeviceBasedConsentEnabled)
+            .thenReturn(false)
+        `when`(MParticle.getInstance()!!.Internal().configManager.hasDeviceConsentOverride())
+            .thenReturn(false)
+
+        val integration =
+            mock(
+                KitIntegration::class.java,
+                withSettings().extraInterfaces(UserAttributeListener::class.java),
+            )
+        `when`(integration.configuration).thenReturn(MockKitConfiguration.createKitConfiguration())
+        manager.providers[5] = integration
+
+        val oldState =
+            ConsentState
+                .builder()
+                .addGDPRConsentState("Marketing", GDPRConsent.builder(true).build())
+                .build()
+        val removedState = ConsentState.builder().build()
+
+        // Removing a purpose for inactive MPID 100 does not dispatch to active kits,
+        // but records the removal so kits can reconcile when MPID 100 returns.
+        manager.onConsentStateUpdated(oldState, removedState, 100L)
+        verify(integration as UserAttributeListener, never()).onConsentStateUpdated(any(), any())
+        assertTrue(KitManagerImpl.getPendingRemovedConsentPurposes(null, 100L).contains("marketing"))
+
+        // Re-adding the purpose clears it from the pending removed set.
+        manager.onConsentStateUpdated(removedState, oldState, 100L)
+        Assert.assertFalse(KitManagerImpl.getPendingRemovedConsentPurposes(null, 100L).contains("marketing"))
+    }
+
+    @Test
+    fun testOnConsentStateUpdatedPersistsActiveUserRemovalAcrossForwardingRuleDisableAndReenable() {
+        val activeUser = mock(MParticleUser::class.java)
+        `when`(activeUser.id).thenReturn(300L)
+        `when`(mockIdentity!!.currentUser).thenReturn(activeUser)
+        `when`(MParticle.getInstance()!!.Internal().configManager.isDeviceBasedConsentEnabled)
+            .thenReturn(false)
+        `when`(MParticle.getInstance()!!.Internal().configManager.hasDeviceConsentOverride())
+            .thenReturn(false)
+
+        val marketingHash = KitUtils.hashForFiltering("1Marketing")
+        val analyticsHash = KitUtils.hashForFiltering("1Analytics")
+        val crvf =
+            JSONObject()
+                .put("i", true)
+                .put(
+                    "v",
+                    JSONArray()
+                        .put(JSONObject().put("c", true).put("h", marketingHash))
+                        .put(JSONObject().put("c", true).put("h", analyticsHash)),
+                )
+        val kitConfiguration =
+            JSONArray().put(
+                JSONObject()
+                    .put("id", 1)
+                    .put("as", JSONObject().put("foo", "bar"))
+                    .put("crvf", crvf),
+            )
+
+        val manager: KitManagerImpl = MockKitManagerImpl()
+        val factory = mock(KitIntegrationFactory::class.java)
+        manager.setKitFactory(factory)
+        `when`(factory.getSupportedKits()).thenReturn(createKitsMap(listOf(1)).keys)
+        `when`(factory.isSupported(1)).thenReturn(true)
+
+        val firstKit =
+            mock(
+                KitIntegration::class.java,
+                withSettings().extraInterfaces(UserAttributeListener::class.java),
+            )
+        val secondKit =
+            mock(
+                KitIntegration::class.java,
+                withSettings().extraInterfaces(UserAttributeListener::class.java),
+            )
+        `when`(firstKit.configuration).thenReturn(MockKitConfiguration.createKitConfiguration(kitConfiguration.getJSONObject(0)))
+        `when`(secondKit.configuration).thenReturn(MockKitConfiguration.createKitConfiguration(kitConfiguration.getJSONObject(0)))
+        `when`(factory.createInstance(any(KitManagerImpl::class.java), any(KitConfiguration::class.java)))
+            .thenReturn(firstKit, secondKit)
+
+        val withMarketing =
+            ConsentState
+                .builder()
+                .addGDPRConsentState("Marketing", GDPRConsent.builder(true).build())
+                .build()
+        val removed = ConsentState.builder().build()
+        val withAnalytics =
+            ConsentState
+                .builder()
+                .addGDPRConsentState("Analytics", GDPRConsent.builder(true).build())
+                .build()
+
+        `when`(activeUser.consentState).thenReturn(withMarketing)
+        manager.updateKits(kitConfiguration)
+        assertEquals(1, manager.providers.size)
+
+        // Removing Marketing disables the kit via forwarding rules before listener dispatch;
+        // the removal must remain persisted until reconciled.
+        `when`(activeUser.consentState).thenReturn(removed)
+        manager.onConsentStateUpdated(withMarketing, removed, 300L)
+        assertEquals(0, manager.providers.size)
+        verify(firstKit).onKitCleanup()
+        verify(firstKit as UserAttributeListener, never()).onConsentStateUpdated(any(), any())
+        assertTrue(KitManagerImpl.getPendingRemovedConsentPurposes(manager.context, 300L).contains("marketing"))
+
+        // Re-enabling the kit via another allowed purpose keeps the removal pending until acknowledged.
+        `when`(activeUser.consentState).thenReturn(withAnalytics)
+        manager.onConsentStateUpdated(removed, withAnalytics, 300L)
+        assertEquals(1, manager.providers.size)
+        assertTrue(KitManagerImpl.getPendingRemovedConsentPurposes(manager.context, 300L).contains("marketing"))
+
+        KitManagerImpl.clearPendingRemovedConsentPurposes(manager.context, 300L, setOf("marketing"))
+        Assert.assertFalse(KitManagerImpl.getPendingRemovedConsentPurposes(manager.context, 300L).contains("marketing"))
+    }
+
+    @Test
+    fun testOnConsentStateUpdatedClearsPendingDeviceRemovalsWhenDeviceOverrideCleared() {
+        val manager: KitManagerImpl =
+            object : MockKitManagerImpl() {
+                override fun reloadKits() {}
+            }
+        val activeUser = mock(MParticleUser::class.java)
+        `when`(activeUser.id).thenReturn(301L)
+        `when`(mockIdentity!!.currentUser).thenReturn(activeUser)
+        `when`(MParticle.getInstance()!!.Internal().configManager.isDeviceBasedConsentEnabled)
+            .thenReturn(false)
+        `when`(MParticle.getInstance()!!.Internal().configManager.hasDeviceConsentOverride())
+            .thenReturn(true)
+
+        val withMarketing =
+            ConsentState
+                .builder()
+                .addGDPRConsentState("Marketing", GDPRConsent.builder(true).build())
+                .build()
+        val removed = ConsentState.builder().build()
+
+        // Removing Marketing through a device override records the device-scoped removal.
+        manager.onConsentStateUpdated(withMarketing, removed, 301L)
+        assertTrue(KitManagerImpl.getPendingRemovedDeviceConsentPurposes(manager.context).contains("marketing"))
+
+        // Clearing the device override without restoring Marketing keeps the pending device removal.
+        `when`(MParticle.getInstance()!!.Internal().configManager.hasDeviceConsentOverride())
+            .thenReturn(false)
+        manager.onConsentStateUpdated(removed, removed, 301L)
+        assertTrue(KitManagerImpl.getPendingRemovedDeviceConsentPurposes(manager.context).contains("marketing"))
+
+        // An inactive user re-adding Marketing must not clear the current device removal.
+        manager.onConsentStateUpdated(removed, withMarketing, 999L)
+        assertTrue(KitManagerImpl.getPendingRemovedDeviceConsentPurposes(manager.context).contains("marketing"))
+
+        // Clearing the device override to restore the current user's Marketing grant clears it.
+        manager.onConsentStateUpdated(removed, withMarketing, 301L)
+        Assert.assertFalse(KitManagerImpl.getPendingRemovedDeviceConsentPurposes(manager.context).contains("marketing"))
     }
 
     internal inner class KitManagerEventCounter : MockKitManagerImpl() {

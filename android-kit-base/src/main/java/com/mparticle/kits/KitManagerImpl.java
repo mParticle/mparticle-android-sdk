@@ -5,6 +5,7 @@ import static kotlinx.coroutines.flow.FlowKt.flowOf;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Typeface;
 import android.location.Location;
 import android.net.Uri;
@@ -30,6 +31,7 @@ import com.mparticle.MParticleOptions;
 import com.mparticle.WrapperSdkVersion;
 import com.mparticle.commerce.CommerceEvent;
 import com.mparticle.consent.ConsentState;
+import com.mparticle.consent.GDPRConsent;
 import com.mparticle.identity.IdentityApiRequest;
 import com.mparticle.identity.IdentityStateListener;
 import com.mparticle.identity.MParticleUser;
@@ -50,11 +52,14 @@ import org.json.JSONObject;
 import java.lang.ref.WeakReference;
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -81,6 +86,304 @@ public class KitManagerImpl implements KitManager, AttributionListener, Identity
     private static final String RESERVED_KEY_LTV = "$Amount";
     private static final String METHOD_NAME = "$MethodName";
     private static final String LOG_LTV = "LogLTVIncrease";
+    private static final String REMOVED_CONSENT_PREFS_NAME = "mp_kit_removed_consent_purposes";
+    private static final String REMOVED_CONSENT_KEY_PREFIX = "mpid::";
+    private static final String REMOVED_DEVICE_CONSENT_KEY = "device";
+    private static final ThreadLocal<Long> sDispatchingMpid = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> sDispatchingDeviceConsent = new ThreadLocal<>();
+    private static final Object sRemovedConsentLock = new Object();
+    private static final ConcurrentHashMap<Long, Set<String>> sRemovedConsentPurposesByMpid = new ConcurrentHashMap<>();
+    private static final Set<String> sRemovedDeviceConsentPurposes = new HashSet<>();
+
+    @Nullable
+    static Long getDispatchingMpid() {
+        return sDispatchingMpid.get();
+    }
+
+    static boolean isDispatchingDeviceConsent() {
+        return Boolean.TRUE.equals(sDispatchingDeviceConsent.get());
+    }
+
+    @Nullable
+    private static SharedPreferences getRemovedConsentPreferences(@Nullable Context context) {
+        if (context == null) {
+            return null;
+        }
+        return context.getSharedPreferences(REMOVED_CONSENT_PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    @NonNull
+    private static Set<String> loadRemovedConsentPurposesLocked(@Nullable Context context, long mpid) {
+        Set<String> merged = new HashSet<>();
+        Set<String> inMemory = sRemovedConsentPurposesByMpid.get(mpid);
+        if (inMemory != null) {
+            merged.addAll(inMemory);
+        }
+        SharedPreferences prefs = getRemovedConsentPreferences(context);
+        if (prefs != null) {
+            String raw = prefs.getString(REMOVED_CONSENT_KEY_PREFIX + mpid, null);
+            if (raw != null && !raw.isEmpty()) {
+                try {
+                    JSONArray array = new JSONArray(raw);
+                    for (int i = 0; i < array.length(); i++) {
+                        String purpose = array.optString(i, null);
+                        if (purpose != null && !purpose.isEmpty()) {
+                            merged.add(purpose.toLowerCase(Locale.US));
+                        }
+                    }
+                } catch (JSONException ignored) {
+                    // Ignore malformed stored entries.
+                }
+            }
+        }
+        return merged;
+    }
+
+    private static void saveRemovedConsentPurposesLocked(@Nullable Context context, long mpid, @NonNull Set<String> purposes) {
+        SharedPreferences prefs = getRemovedConsentPreferences(context);
+        String key = REMOVED_CONSENT_KEY_PREFIX + mpid;
+        if (purposes.isEmpty()) {
+            sRemovedConsentPurposesByMpid.remove(mpid);
+            if (prefs != null) {
+                SharedPreferences.Editor editor = prefs.edit();
+                if (editor != null) {
+                    editor.remove(key).apply();
+                }
+            }
+            return;
+        }
+        sRemovedConsentPurposesByMpid.put(mpid, new HashSet<>(purposes));
+        if (prefs != null) {
+            SharedPreferences.Editor editor = prefs.edit();
+            if (editor != null) {
+                editor.putString(key, new JSONArray(purposes).toString()).apply();
+            }
+        }
+    }
+
+    private static void updatePendingRemovedConsentPurposes(
+            @Nullable Context context,
+            long mpid,
+            @Nullable ConsentState oldState,
+            @Nullable ConsentState newState
+    ) {
+        Set<String> newPurposes = new HashSet<>();
+        if (newState != null) {
+            Map<String, GDPRConsent> newGdpr = newState.getGDPRConsentState();
+            if (newGdpr != null) {
+                for (String key : newGdpr.keySet()) {
+                    if (key != null) {
+                        newPurposes.add(key.toLowerCase(Locale.US));
+                    }
+                }
+            }
+        }
+        Set<String> removedPurposes = new HashSet<>();
+        if (oldState != null) {
+            Map<String, GDPRConsent> oldGdpr = oldState.getGDPRConsentState();
+            if (oldGdpr != null) {
+                for (String key : oldGdpr.keySet()) {
+                    if (key != null) {
+                        String normalized = key.toLowerCase(Locale.US);
+                        if (!newPurposes.contains(normalized)) {
+                            removedPurposes.add(normalized);
+                        }
+                    }
+                }
+            }
+        }
+        synchronized (sRemovedConsentLock) {
+            Set<String> merged = loadRemovedConsentPurposesLocked(context, mpid);
+            boolean changed = merged.removeAll(newPurposes);
+            if (merged.addAll(removedPurposes)) {
+                changed = true;
+            }
+            if (changed || !merged.isEmpty()) {
+                saveRemovedConsentPurposesLocked(context, mpid, merged);
+            }
+        }
+    }
+
+    @NonNull
+    static Set<String> getPendingRemovedConsentPurposes(@Nullable Context context, long mpid) {
+        synchronized (sRemovedConsentLock) {
+            Set<String> merged = loadRemovedConsentPurposesLocked(context, mpid);
+            return Collections.unmodifiableSet(merged);
+        }
+    }
+
+    static void clearPendingRemovedConsentPurposes(
+            @Nullable Context context,
+            long mpid,
+            @Nullable Collection<String> purposes
+    ) {
+        if (purposes == null || purposes.isEmpty()) {
+            return;
+        }
+        synchronized (sRemovedConsentLock) {
+            Set<String> merged = loadRemovedConsentPurposesLocked(context, mpid);
+            boolean changed = false;
+            for (String purpose : purposes) {
+                if (purpose != null && merged.remove(purpose.toLowerCase(Locale.US))) {
+                    changed = true;
+                }
+            }
+            if (changed) {
+                saveRemovedConsentPurposesLocked(context, mpid, merged);
+            }
+        }
+    }
+
+    @NonNull
+    private static Set<String> loadRemovedDeviceConsentPurposesLocked(@Nullable Context context) {
+        Set<String> merged = new HashSet<>(sRemovedDeviceConsentPurposes);
+        SharedPreferences prefs = getRemovedConsentPreferences(context);
+        if (prefs != null) {
+            String raw = prefs.getString(REMOVED_DEVICE_CONSENT_KEY, null);
+            if (raw != null && !raw.isEmpty()) {
+                try {
+                    JSONArray array = new JSONArray(raw);
+                    for (int i = 0; i < array.length(); i++) {
+                        String purpose = array.optString(i, null);
+                        if (purpose != null && !purpose.isEmpty()) {
+                            merged.add(purpose.toLowerCase(Locale.US));
+                        }
+                    }
+                } catch (JSONException ignored) {
+                    // Ignore malformed stored entries.
+                }
+            }
+        }
+        return merged;
+    }
+
+    private static void saveRemovedDeviceConsentPurposesLocked(@Nullable Context context, @NonNull Set<String> purposes) {
+        SharedPreferences prefs = getRemovedConsentPreferences(context);
+        sRemovedDeviceConsentPurposes.clear();
+        if (purposes.isEmpty()) {
+            if (prefs != null) {
+                SharedPreferences.Editor editor = prefs.edit();
+                if (editor != null) {
+                    editor.remove(REMOVED_DEVICE_CONSENT_KEY).apply();
+                }
+            }
+            return;
+        }
+        sRemovedDeviceConsentPurposes.addAll(purposes);
+        if (prefs != null) {
+            SharedPreferences.Editor editor = prefs.edit();
+            if (editor != null) {
+                editor.putString(REMOVED_DEVICE_CONSENT_KEY, new JSONArray(purposes).toString()).apply();
+            }
+        }
+    }
+
+    private static void updatePendingRemovedDeviceConsentPurposes(
+            @Nullable Context context,
+            @Nullable ConsentState oldState,
+            @Nullable ConsentState newState
+    ) {
+        Set<String> newPurposes = new HashSet<>();
+        if (newState != null) {
+            Map<String, GDPRConsent> newGdpr = newState.getGDPRConsentState();
+            if (newGdpr != null) {
+                for (String key : newGdpr.keySet()) {
+                    if (key != null) {
+                        newPurposes.add(key.toLowerCase(Locale.US));
+                    }
+                }
+            }
+        }
+        Set<String> removedPurposes = new HashSet<>();
+        if (oldState != null) {
+            Map<String, GDPRConsent> oldGdpr = oldState.getGDPRConsentState();
+            if (oldGdpr != null) {
+                for (String key : oldGdpr.keySet()) {
+                    if (key != null) {
+                        String normalized = key.toLowerCase(Locale.US);
+                        if (!newPurposes.contains(normalized)) {
+                            removedPurposes.add(normalized);
+                        }
+                    }
+                }
+            }
+        }
+        synchronized (sRemovedConsentLock) {
+            Set<String> merged = loadRemovedDeviceConsentPurposesLocked(context);
+            boolean changed = merged.removeAll(newPurposes);
+            if (merged.addAll(removedPurposes)) {
+                changed = true;
+            }
+            if (changed || !merged.isEmpty()) {
+                saveRemovedDeviceConsentPurposesLocked(context, merged);
+            }
+        }
+    }
+
+    @NonNull
+    static Set<String> getPendingRemovedDeviceConsentPurposes(@Nullable Context context) {
+        synchronized (sRemovedConsentLock) {
+            Set<String> merged = loadRemovedDeviceConsentPurposesLocked(context);
+            return Collections.unmodifiableSet(merged);
+        }
+    }
+
+    static void clearPendingRemovedDeviceConsentPurposes(
+            @Nullable Context context,
+            @Nullable Collection<String> purposes
+    ) {
+        if (purposes == null || purposes.isEmpty()) {
+            return;
+        }
+        synchronized (sRemovedConsentLock) {
+            Set<String> merged = loadRemovedDeviceConsentPurposesLocked(context);
+            boolean changed = false;
+            for (String purpose : purposes) {
+                if (purpose != null && merged.remove(purpose.toLowerCase(Locale.US))) {
+                    changed = true;
+                }
+            }
+            if (changed) {
+                saveRemovedDeviceConsentPurposesLocked(context, merged);
+            }
+        }
+    }
+
+    private static void clearRestoredPendingRemovedDeviceConsentPurposes(
+            @Nullable Context context,
+            @Nullable ConsentState newState
+    ) {
+        if (newState == null) {
+            return;
+        }
+        Map<String, GDPRConsent> newGdpr = newState.getGDPRConsentState();
+        if (newGdpr == null || newGdpr.isEmpty()) {
+            return;
+        }
+        clearPendingRemovedDeviceConsentPurposes(context, newGdpr.keySet());
+    }
+
+    private boolean isCurrentUserMpid(long mpid) {
+        MParticle instance = MParticle.getInstance();
+        if (instance == null || instance.Identity() == null) {
+            return true;
+        }
+        MParticleUser currentUser = instance.Identity().getCurrentUser();
+        return currentUser == null || currentUser.getId() == mpid;
+    }
+
+    private boolean isDeviceBasedConsentEnabled() {
+        MParticle instance = MParticle.getInstance();
+        return instance != null && Boolean.TRUE.equals(instance.isDeviceBasedConsentEnabled());
+    }
+
+    private boolean hasDeviceConsentOverride() {
+        MParticle instance = MParticle.getInstance();
+        return instance != null
+                && instance.Internal() != null
+                && instance.Internal().getConfigManager() != null
+                && instance.Internal().getConfigManager().hasDeviceConsentOverride();
+    }
 
     private Map<Integer, AttributionResult> mAttributionResultsMap = new TreeMap<>();
     private ArrayList<KitsLoadedListener> kitsLoadedListeners = new ArrayList<>();
@@ -615,26 +918,39 @@ public class KitManagerImpl implements KitManager, AttributionListener, Identity
     // UserAttributeListener user-attribute forwarding
     //================================================================================
     public void onUserAttributesReceived(Map<String, String> userAttributes, Map<String, List<String>> userAttributeLists, Long mpid) {
+        if (mpid != null && !isCurrentUserMpid(mpid)) {
+            return;
+        }
         userAttributes = mDataplanFilter.transformUserAttributes(userAttributes);
         userAttributeLists = mDataplanFilter.transformUserAttributes(userAttributeLists);
-        for (KitIntegration.UserAttributeListener listener : userAttributeListeners()) {
-            try {
-                Map<String, String> filteredAttributeSingles = (Map<String, String>) KitConfiguration.filterAttributes(listener.getConfiguration().getUserAttributeFilters(),
-                    userAttributes);
-                Map<String, List<String>> filteredAttributeLists = (Map<String, List<String>>) KitConfiguration.filterAttributes(listener.getConfiguration().getUserAttributeFilters(),
-                    userAttributeLists);
-                boolean supportsAttributeLists = listener.supportsAttributeLists();
-                if (supportsAttributeLists) {
-                    listener.onSetAllUserAttributes(filteredAttributeSingles, filteredAttributeLists);
-                } else {
-                    Map<String, String> singlesCopy = new HashMap<>(filteredAttributeSingles);
-                    for (Map.Entry<String, List<String>> entry : filteredAttributeLists.entrySet()) {
-                        singlesCopy.put(entry.getKey(), KitUtils.join(entry.getValue()));
+        Long previousMpid = sDispatchingMpid.get();
+        sDispatchingMpid.set(mpid);
+        try {
+            for (KitIntegration.UserAttributeListener listener : userAttributeListeners()) {
+                try {
+                    Map<String, String> filteredAttributeSingles = (Map<String, String>) KitConfiguration.filterAttributes(listener.getConfiguration().getUserAttributeFilters(),
+                        userAttributes);
+                    Map<String, List<String>> filteredAttributeLists = (Map<String, List<String>>) KitConfiguration.filterAttributes(listener.getConfiguration().getUserAttributeFilters(),
+                        userAttributeLists);
+                    boolean supportsAttributeLists = listener.supportsAttributeLists();
+                    if (supportsAttributeLists) {
+                        listener.onSetAllUserAttributes(filteredAttributeSingles, filteredAttributeLists);
+                    } else {
+                        Map<String, String> singlesCopy = new HashMap<>(filteredAttributeSingles);
+                        for (Map.Entry<String, List<String>> entry : filteredAttributeLists.entrySet()) {
+                            singlesCopy.put(entry.getKey(), KitUtils.join(entry.getValue()));
+                        }
+                        listener.onSetAllUserAttributes(singlesCopy, new HashMap<String, List<String>>());
                     }
-                    listener.onSetAllUserAttributes(singlesCopy, new HashMap<String, List<String>>());
+                } catch (Exception e) {
+                    Logger.warning("Failed to call setUserAttributes for kit: " + listener.getName() + ": " + e.getMessage());
                 }
-            } catch (Exception e) {
-                Logger.warning("Failed to call setUserAttributes for kit: " + listener.getName() + ": " + e.getMessage());
+            }
+        } finally {
+            if (previousMpid == null) {
+                sDispatchingMpid.remove();
+            } else {
+                sDispatchingMpid.set(previousMpid);
             }
         }
     }
@@ -1307,13 +1623,47 @@ public class KitManagerImpl implements KitManager, AttributionListener, Identity
 
     @Override
     public void onConsentStateUpdated(final ConsentState oldState, final ConsentState newState, final long mpid) {
+        updatePendingRemovedConsentPurposes(mContext, mpid, oldState, newState);
+        boolean deviceScopedConsent = isDeviceBasedConsentEnabled() || hasDeviceConsentOverride();
+        if (deviceScopedConsent) {
+            updatePendingRemovedDeviceConsentPurposes(mContext, oldState, newState);
+            MParticle instance = MParticle.getInstance();
+            MParticleUser currentUser = instance != null && instance.Identity() != null
+                    ? instance.Identity().getCurrentUser()
+                    : null;
+            if (currentUser != null && currentUser.getId() != mpid) {
+                updatePendingRemovedConsentPurposes(mContext, currentUser.getId(), oldState, newState);
+            }
+        } else if (isCurrentUserMpid(mpid)) {
+            clearRestoredPendingRemovedDeviceConsentPurposes(mContext, newState);
+        }
         //Due to consent forwarding rules we need to re-initialize kits whenever the user changes.
         reloadKits();
-        for (KitIntegration.UserAttributeListener listener : userAttributeListeners()) {
-            try {
-                listener.onConsentStateUpdated(oldState, newState);
-            } catch (Exception e) {
-                Logger.warning("Failed to call onConsentStateUpdated for kit: " + listener.getName() + ": " + e.getMessage());
+        if (!deviceScopedConsent && !isCurrentUserMpid(mpid)) {
+            return;
+        }
+        Long previousMpid = sDispatchingMpid.get();
+        Boolean previousDeviceConsent = sDispatchingDeviceConsent.get();
+        sDispatchingMpid.set(deviceScopedConsent ? null : mpid);
+        sDispatchingDeviceConsent.set(deviceScopedConsent);
+        try {
+            for (KitIntegration.UserAttributeListener listener : userAttributeListeners()) {
+                try {
+                    listener.onConsentStateUpdated(oldState, newState);
+                } catch (Exception e) {
+                    Logger.warning("Failed to call onConsentStateUpdated for kit: " + listener.getName() + ": " + e.getMessage());
+                }
+            }
+        } finally {
+            if (previousMpid == null) {
+                sDispatchingMpid.remove();
+            } else {
+                sDispatchingMpid.set(previousMpid);
+            }
+            if (previousDeviceConsent == null) {
+                sDispatchingDeviceConsent.remove();
+            } else {
+                sDispatchingDeviceConsent.set(previousDeviceConsent);
             }
         }
     }
@@ -1332,6 +1682,17 @@ public class KitManagerImpl implements KitManager, AttributionListener, Identity
             }
         }
         providers.clear();
+        synchronized (sRemovedConsentLock) {
+            sRemovedConsentPurposesByMpid.clear();
+            sRemovedDeviceConsentPurposes.clear();
+            SharedPreferences prefs = getRemovedConsentPreferences(mContext);
+            if (prefs != null) {
+                SharedPreferences.Editor editor = prefs.edit();
+                if (editor != null) {
+                    editor.clear().apply();
+                }
+            }
+        }
     }
 
     @Override
