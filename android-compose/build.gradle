@@ -54,3 +54,27 @@ dependencies {
 
     testImplementation 'junit:junit:4.13.2'
 }
+
+// Local-only publication for size-report-rokt while Maven Central publishing remains disabled.
+if (gradle.startParameter.projectProperties['size.report'] == 'true' && !plugins.hasPlugin('com.vanniktech.maven.publish')) {
+    apply plugin: 'maven-publish'
+
+    android {
+        publishing {
+            singleVariant('release') {}
+        }
+    }
+
+    afterEvaluate {
+        publishing {
+            publications {
+                sizeReport(MavenPublication) {
+                    from components.release
+                    groupId = 'com.mparticle'
+                    artifactId = 'android-compose'
+                    version = (project.findProperty('VERSION') ?: '0.0.0').toString()
+                }
+            }
+        }
+    }
+}

@@ -1,3 +1,12 @@
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.artifacts.result.ResolvedDependencyResult
+import org.gradle.api.artifacts.result.UnresolvedDependencyResult
+import org.gradle.api.provider.MapProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.TaskAction
+
 apply plugin: 'com.android.application'
 
 // Size-report fixture. Two flavors of the same throwaway app, differing only in whether they
@@ -30,6 +39,17 @@ android {
     productFlavors {
         baseline { dimension 'sizevariant' }
         core { dimension 'sizevariant' }
+        coreKeepAll {
+            dimension 'sizevariant'
+            proguardFile 'proguard-keep-mparticle.pro'
+        }
+    }
+
+    sourceSets {
+        coreKeepAll {
+            manifest.srcFile 'src/core/AndroidManifest.xml'
+            java.srcDirs = ['src/core/java']
+        }
     }
 
     buildTypes {
@@ -55,4 +75,104 @@ sonarqube { skipProject = true }
 
 dependencies {
     coreImplementation project(':android-core')
+    coreKeepAllImplementation project(':android-core')
+}
+
+abstract class VerifyNoNavigationOnCoreClasspathTask extends DefaultTask {
+    @Input
+    abstract MapProperty<String, List<String>> getClasspathAudit()
+
+    @Input
+    abstract Property<Boolean> getReleaseMinifyEnabled()
+
+    @TaskAction
+    void verify() {
+        if (!releaseMinifyEnabled.get()) {
+            throw new GradleException(
+                ':size-report release buildType must have minifyEnabled = true to verify R8 without Navigation.'
+            )
+        }
+        def audit = classpathAudit.get()
+        def unresolved = audit['unresolved'] ?: []
+        if (!unresolved.isEmpty()) {
+            throw new GradleException(
+                "Unresolved dependencies on :size-report core release runtime classpaths: ${unresolved.join(', ')}"
+            )
+        }
+        def forbidden = audit['forbidden'] ?: []
+        if (!forbidden.isEmpty()) {
+            throw new GradleException(
+                "Forbidden Navigation dependencies on :size-report core release runtime classpaths: ${forbidden.join(', ')}"
+            )
+        }
+    }
+}
+
+def verifyNoNavigationOnCoreClasspath = tasks.register(
+    'verifyNoNavigationOnCoreClasspath',
+    VerifyNoNavigationOnCoreClasspathTask
+) {
+    group = 'verification'
+    description = 'Verifies that :size-report core and coreKeepAll release runtime classpaths have no androidx.navigation artifacts and release minification is enabled.'
+}
+
+afterEvaluate {
+    def coreClasspath = configurations.getByName('coreReleaseRuntimeClasspath')
+    def coreKeepAllClasspath = configurations.getByName('coreKeepAllReleaseRuntimeClasspath')
+    def minifyEnabled = android.buildTypes.getByName('release').minifyEnabled
+    def collectAudit = { root, configName ->
+        def visited = new HashSet()
+        def queue = new ArrayDeque()
+        queue.add(root)
+        def unresolved = new TreeSet()
+        def forbidden = new TreeSet()
+        while (!queue.isEmpty()) {
+            def component = queue.poll()
+            if (!visited.add(component.id)) {
+                continue
+            }
+            def mv = component.moduleVersion
+            if (mv != null) {
+                def group = mv.group
+                if (group != null && (group == 'androidx.navigation' || group.startsWith('androidx.navigation.'))) {
+                    forbidden.add("${configName}: ${mv}")
+                }
+            }
+            component.dependencies.each { dep ->
+                if (dep instanceof ResolvedDependencyResult) {
+                    queue.add(dep.selected)
+                } else if (dep instanceof UnresolvedDependencyResult) {
+                    unresolved.add("${configName}: ${dep.requested.displayName}")
+                }
+            }
+        }
+        return [unresolved: unresolved, forbidden: forbidden]
+    }
+    verifyNoNavigationOnCoreClasspath.configure {
+        releaseMinifyEnabled.set(minifyEnabled)
+        classpathAudit.set(
+            coreClasspath.incoming.resolutionResult.rootComponent.zip(
+                coreKeepAllClasspath.incoming.resolutionResult.rootComponent
+            ) { coreRoot, keepAllRoot ->
+                def coreAudit = collectAudit(coreRoot, 'coreReleaseRuntimeClasspath')
+                def keepAllAudit = collectAudit(keepAllRoot, 'coreKeepAllReleaseRuntimeClasspath')
+                def unresolved = new TreeSet()
+                unresolved.addAll(coreAudit.unresolved)
+                unresolved.addAll(keepAllAudit.unresolved)
+                def forbidden = new TreeSet()
+                forbidden.addAll(coreAudit.forbidden)
+                forbidden.addAll(keepAllAudit.forbidden)
+                return [
+                    unresolved: new ArrayList(unresolved),
+                    forbidden : new ArrayList(forbidden)
+                ]
+            }
+        )
+    }
+}
+
+tasks.matching {
+    it.name == 'assembleCoreRelease' || it.name == 'assembleCoreKeepAllRelease' || it.name == 'check'
+}.configureEach {
+    dependsOn verifyNoNavigationOnCoreClasspath
 }

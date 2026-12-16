@@ -11,13 +11,14 @@ plugins {
 // newer AGP than the shared multi-kit build, so the umbrella can only be measured here, against
 // the *published* artifacts (mavenLocal first).
 //
-// Three flavors of one throwaway app, all built by this one toolchain so the deltas are
+// Four flavors of one throwaway app, all built by this one toolchain so the deltas are
 // comparable:
 //
 //   baseline -> the reference app alone          the floor
-//   kit      -> com.mparticle:android-rokt-kit    Core + kit-base + Rokt kit + Rokt SDK
-//   sdkplus  -> com.rokt:rokt-sdk-plus            the above plus the payment extension, so
-//                                                 sdkplus - kit is the payment extension alone
+//   compose  -> com.mparticle:android-compose    Core + Compose integration module
+//   kit      -> com.mparticle:android-rokt-kit   Core + kit-base + Rokt kit + Rokt SDK
+//   sdkplus  -> com.rokt:rokt-sdk-plus           the above plus the payment extension, so
+//                                                sdkplus - kit is the payment extension alone
 //
 // The Core SDK on its own is reported by the per-pull-request check in `size-report`, built by
 // the main build's toolchain. It is deliberately not repeated here: this build runs a different
@@ -31,6 +32,7 @@ configurations.all {
         // otherwise pull a higher published core/kit-base from Maven Central instead of the
         // locally published build. Pin the mParticle chain to the umbrella's version.
         force "com.mparticle:android-core:${mparticleVersion}"
+        force "com.mparticle:android-compose:${mparticleVersion}"
         force "com.mparticle:android-kit-base:${mparticleVersion}"
     }
 }
@@ -62,6 +64,7 @@ android {
     flavorDimensions += 'sizevariant'
     productFlavors {
         baseline { dimension 'sizevariant' }
+        compose { dimension 'sizevariant' }
         kit { dimension 'sizevariant' }
         sdkplus { dimension 'sizevariant' }
     }
@@ -104,6 +107,8 @@ dependencies {
     implementation 'androidx.compose.ui:ui'
     implementation 'androidx.compose.material3:material3'
 
+    // Transitively provides android-core on top of the Compose reference app.
+    composeImplementation "com.mparticle:android-compose:${mparticleVersion}"
     // Transitively provides android-core, android-kit-base and com.rokt:roktsdk.
     kitImplementation "com.mparticle:android-rokt-kit:${mparticleVersion}"
     // Transitively provides android-core, android-rokt-kit, com.rokt:roktsdk and

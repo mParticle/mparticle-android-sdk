@@ -40,7 +40,7 @@ build() {
     (
         cd "${REPO_ROOT}"
         MP_GIT_SHA="${sha}" \
-            ./gradlew -Psize.report=true :size-report:assembleRelease --no-daemon --quiet
+            ./gradlew -Psize.report=true :size-report:assembleBaselineRelease :size-report:assembleCoreRelease --no-daemon --quiet
     ) >&2
 }
 

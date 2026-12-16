@@ -97,11 +97,13 @@
 -dontwarn com.android.installreferrer.api.InstallReferrerClient
 -dontwarn com.android.installreferrer.api.InstallReferrerClient$Builder
 -dontwarn com.android.installreferrer.api.InstallReferrerStateListener
+-dontwarn com.android.installreferrer.api.ReferrerDetails
 -dontwarn com.google.android.gms.tasks.OnFailureListener
 -dontwarn com.google.android.gms.tasks.OnSuccessListener
 -dontwarn com.google.android.gms.tasks.Task
 -dontwarn com.google.android.instantapps.InstantApps
 -dontwarn com.google.firebase.messaging.FirebaseMessaging
+-dontwarn com.google.firebase.messaging.FirebaseMessagingService
 
 # Optional compileOnly androidx.navigation:navigation-runtime (guarded by MParticle.Navigation).
 -dontwarn androidx.navigation.NavController

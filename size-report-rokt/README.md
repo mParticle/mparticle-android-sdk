@@ -1,8 +1,9 @@
 # Rokt SDK+ size report fixture
 
-Measures what the Rokt kit, and the `com.rokt:rokt-sdk-plus` umbrella (which adds the payment
-extension), add to a minified release APK. Results are posted to pull requests, alongside the
-Core SDK on its own, by the `size-report` job in `.github/workflows/pull-request.yml`.
+Measures what the Compose integration module (`com.mparticle:android-compose`), the Rokt kit, and
+the `com.rokt:rokt-sdk-plus` umbrella (which adds the payment extension) add to a minified release
+APK. Results are posted to pull requests, alongside the Core SDK on its own, by the `size-report`
+job in `.github/workflows/pull-request.yml`.
 
 This is a standalone Gradle build with its own wrapper and AGP, modelled on
 `kits/rokt/rokt/example/example-kotlin`. It has to be: the kit plugin wires kits to module
@@ -10,12 +11,13 @@ coordinates rather than projects, and the Rokt SDK needs a newer AGP than the sh
 build, so the umbrella can only be measured against published artifacts. `scripts/rokt-size-report.sh`
 publishes the chain to mavenLocal and then builds this fixture against it.
 
-Three flavours of one throwaway app, differing only in dependencies so that one
+Four flavours of one throwaway app, differing only in dependencies so that one
 `assembleRelease` produces every APK under one AGP/R8:
 
 | Flavour    | Dependencies                       | Yields                                        |
 | ---------- | ---------------------------------- | --------------------------------------------- |
 | `baseline` | the reference app                  | the floor                                     |
+| `compose`  | `+ com.mparticle:android-compose`  | `compose - baseline` = Core + Compose module  |
 | `kit`      | `+ com.mparticle:android-rokt-kit` | `kit - baseline` = Core + kit + Rokt SDK      |
 | `sdkplus`  | `+ com.rokt:rokt-sdk-plus`         | `sdkplus - kit` = the payment extension alone |
 
