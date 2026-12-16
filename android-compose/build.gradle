@@ -1,0 +1,56 @@
+apply plugin: 'com.android.library'
+apply plugin: 'kotlin-android'
+apply plugin: 'org.jetbrains.kotlin.plugin.compose'
+apply plugin: 'org.jetbrains.kotlinx.binary-compatibility-validator'
+
+apiValidation {
+    ignoredClasses.add('com.mparticle.compose.BuildConfig')
+    nonPublicMarkers.add('androidx.annotation.RestrictTo')
+}
+
+android {
+    namespace 'com.mparticle.compose'
+    compileSdk 34
+
+    compileOptions {
+        sourceCompatibility JavaVersion.toVersion(JAVA_VERSION)
+        targetCompatibility JavaVersion.toVersion(JAVA_VERSION)
+    }
+
+    defaultConfig {
+        minSdk 21
+        consumerProguardFiles 'consumer-proguard.pro'
+    }
+
+    buildFeatures {
+        compose true
+        buildConfig false
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+        }
+    }
+
+    lint {
+        abortOnError true
+    }
+}
+
+kotlin {
+    jvmToolchain(Integer.parseInt(JAVA_VERSION))
+}
+
+dependencies {
+    api project(':android-core')
+    compileOnly 'androidx.navigation:navigation-compose:2.4.0'
+    implementation 'androidx.compose.runtime:runtime:1.6.8'
+    implementation 'androidx.compose.ui:ui:1.6.8'
+    implementation 'androidx.lifecycle:lifecycle-runtime-compose:2.7.0'
+
+    testImplementation 'junit:junit:4.13.2'
+}

@@ -15,6 +15,7 @@ pluginManagement {
 }
 
 include ':android-core',
+        ':android-compose',
         ':testutils',
         ':android-kit-base',
         ':kit-plugin',
