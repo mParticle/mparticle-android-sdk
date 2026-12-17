@@ -157,13 +157,15 @@ public class ProviderCloudMessage implements Parcelable {
         Intent intent = new Intent(MPServiceUtil.INTERNAL_NOTIFICATION_TAP);
         intent.setClass(context, MPService.class);
         intent.putExtra(MPMessagingAPI.CLOUD_MESSAGE_EXTRA, message);
+        MPMessagingRouter.markInternalNotificationTap(context, intent);
 
+        int requestCode = message != null ? message.getId() : id.hashCode();
         PendingIntent pendingIntent;
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
             pendingIntent = PendingIntent.getService
-                    (context, id.hashCode(), intent, PendingIntent.FLAG_MUTABLE);
+                    (context, requestCode, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
         } else {
-            pendingIntent = PendingIntent.getService(context, id.hashCode(), intent, PendingIntent.FLAG_UPDATE_CURRENT);
+            pendingIntent = PendingIntent.getService(context, requestCode, intent, PendingIntent.FLAG_UPDATE_CURRENT);
         }
 
         return pendingIntent;

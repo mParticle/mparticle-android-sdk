@@ -32,7 +32,7 @@ public class MPService extends IntentService {
      */
     @Override
     public final void onHandleIntent(@NonNull final Intent intent) {
-        new MPServiceUtil(this).onHandleIntent(intent);
+        new MPServiceUtil(this).onHandleServiceIntent(intent);
     }
 
 }

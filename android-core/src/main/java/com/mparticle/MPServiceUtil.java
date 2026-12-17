@@ -65,6 +65,9 @@ public class MPServiceUtil {
         }
         sWakeLock.acquire();
         intent.setClass(context, MPService.class);
+        if ("com.google.android.c2dm.intent.RECEIVE".equals(intent.getAction())) {
+            MPMessagingRouter.markInternalPushReceive(context, intent);
+        }
         try {
             context.startService(intent);
         } catch (IllegalStateException ignore) {
@@ -78,6 +81,14 @@ public class MPServiceUtil {
 
 
     public void onHandleIntent(Intent intent) {
+        onHandleIntent(intent, false);
+    }
+
+    void onHandleServiceIntent(Intent intent) {
+        onHandleIntent(intent, true);
+    }
+
+    private void onHandleIntent(Intent intent, boolean requireReceiveAuth) {
         try {
             String action = intent == null ? null : intent.getAction();
             Logger.info("MPService", "Handling action: " + action);
@@ -88,9 +99,18 @@ public class MPServiceUtil {
             if (action.equals("com.google.android.c2dm.intent.REGISTRATION")) {
                 //Android will an Intent with this action, but we don't care - we capture the ID synchronously.
             } else if (action.equals("com.google.android.c2dm.intent.RECEIVE")) {
-                generateCloudMessage(intent);
+                if (!requireReceiveAuth || MPMessagingRouter.isInternalPushReceive(mContext, intent)) {
+                    MPMessagingRouter.stripInternalPushReceiveAuth(mContext, intent);
+                    generateCloudMessage(intent);
+                } else {
+                    Logger.warning("MPService", "Ignoring unauthenticated push receive intent.");
+                }
             } else if (action.startsWith(INTERNAL_NOTIFICATION_TAP)) {
-                handleNotificationTapInternal(intent);
+                if (MPMessagingRouter.isInternalNotificationTap(mContext, intent)) {
+                    handleNotificationTapInternal(intent);
+                } else {
+                    Logger.warning("MPService", "Ignoring unauthenticated internal notification tap intent.");
+                }
             } else if (action.equals(MPMessagingAPI.BROADCAST_NOTIFICATION_TAPPED)) {
                 if (MPMessagingRouter.isInternalBroadcast(intent)) {
                     handleNotificationTap(intent);
