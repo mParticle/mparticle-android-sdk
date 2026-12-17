@@ -127,6 +127,17 @@ user attributes, and caller-supplied placement attributes are not copied into
 analytics events forwarded to other kits. The attributes sent directly to Rokt
 are unaffected. This also applies to `RoktLayout`.
 
+### Privacy attribute precedence
+
+Privacy attributes (`noTargeting`, `noFunctional`, `doNotShareOrSell`, and `gpcEnabled`) are merged
+with opt-out precedence across profile attributes, per-call placement attributes, and mapped GDPR
+consent. A stored profile `noTargeting="true"` takes precedence over a per-call `noTargeting="false"`
+so a per-call default cannot weaken an active profile-level opt-out. If a user opted out under an
+older SDK version that persisted `noTargeting="true"` on the user profile and later opts back in,
+remove the stored profile attribute with `user.removeUserAttribute("noTargeting")`. The kit
+recalculates `$NoTargeting` on the next placement request. A per-call opt-out or mapped consent
+decline can still keep it set.
+
 ## Documentation
 
 [Rokt integration](https://docs.rokt.com/developers/integration-guides/android/overview)

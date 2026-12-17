@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.google.firebase.messaging.RemoteMessage
 import com.iterable.iterableapi.BuildConfig
@@ -18,6 +20,7 @@ import com.mparticle.AttributionResult
 import com.mparticle.MParticle
 import com.mparticle.MParticle.IdentityType
 import com.mparticle.identity.MParticleUser
+import com.mparticle.internal.Logger
 import com.mparticle.kits.KitIntegration.ActivityListener
 import com.mparticle.kits.KitIntegration.ApplicationStateListener
 import com.mparticle.kits.KitIntegration.IdentityListener
@@ -33,10 +36,13 @@ class IterableKit :
     private val previousLinks: MutableSet<String> = HashSet()
     private var mpidEnabled = false
 
-    @Volatile
     private var optOutApplied = false
 
     internal var iterableSession: IterableSession = IterableApiSession
+
+    internal var currentUserProvider: () -> MParticleUser? = { currentUser }
+
+    internal var updateIdentityAction: (MParticleUser) -> Unit = ::updateIdentity
 
     override fun onKitCreate(
         settings: Map<String, String>,
@@ -54,17 +60,33 @@ class IterableKit :
             IterableApi.initialize(context, it, configBuilder.build())
         }
         initIntegrationAttributes()
-        if (takeOptOutMark(context)) {
-            currentUser?.let { updateIdentity(it) }
+        if (hasOptOutMark(context)) {
+            currentUserProvider()?.let { updateIdentityAction(it) }
         }
         return emptyList()
     }
 
     override fun getName(): String = NAME
 
+    @Synchronized
     override fun setOptOut(optedOut: Boolean): List<ReportingMessage> {
-        if (!optedOut || configuration?.shouldHonorOptOut() == false) {
+        if (configuration?.shouldHonorOptOut() == false) {
             return emptyList()
+        }
+        if (!optedOut) {
+            if (!optOutApplied && !hasOptOutMark(context)) {
+                return emptyList()
+            }
+            optOutApplied = false
+            currentUserProvider()?.let { updateIdentityAction(it) }
+            return listOf(
+                ReportingMessage(
+                    this,
+                    ReportingMessage.MessageType.OPT_OUT,
+                    System.currentTimeMillis(),
+                    null,
+                ).setOptOut(false),
+            )
         }
         optOutApplied = true
         iterableSession.disablePush()
@@ -84,13 +106,11 @@ class IterableKit :
         )
     }
 
-    internal fun takeOptOutMark(context: Context?): Boolean {
-        val preferences = optOutPreferences(context) ?: return false
-        if (!preferences.getBoolean(LOGGED_OUT_BY_KIT, false)) {
-            return false
-        }
-        preferences.edit().remove(LOGGED_OUT_BY_KIT).apply()
-        return true
+    private fun hasOptOutMark(context: Context?): Boolean =
+        optOutPreferences(context)?.getBoolean(LOGGED_OUT_BY_KIT, false) == true
+
+    private fun clearOptOutMark(context: Context?) {
+        optOutPreferences(context)?.edit()?.remove(LOGGED_OUT_BY_KIT)?.apply()
     }
 
     private fun optOutPreferences(context: Context?): SharedPreferences? =
@@ -209,34 +229,41 @@ class IterableKit :
 
     private fun String?.getPlaceholderEmail(): String? = this?.let { "$it@placeholder.email" }
 
+    @Synchronized
     internal fun handleOnSuccess(
         userId: String?,
         mParticleUser: MParticleUser,
     ) {
-        if (optOutApplied) {
+        if (optOutApplied || currentUserProvider()?.id != mParticleUser.id) {
             return
         }
-        if (prefersUserId) {
-            iterableSession.setUserId(userId)
+        val useUserId = prefersUserId
+        val identifier = if (useUserId) {
+            userId
         } else {
-            val userIdentities = mParticleUser.userIdentities
-            val mpEmail = userIdentities[IdentityType.Email]
-            val placeholderEmail = userId.getPlaceholderEmail()
-
-            val email =
-                if (!mpEmail.isNullOrEmpty()) {
-                    mpEmail
-                } else if (!isEmpty(placeholderEmail)) {
-                    placeholderEmail
-                } else {
-                    null
-                }
-
-            iterableSession.setEmail(email)
+            mParticleUser.userIdentities[IdentityType.Email]?.takeIf { it.isNotEmpty() }
+                ?: userId.getPlaceholderEmail()
+        }
+        try {
+            if (useUserId) {
+                iterableSession.setUserId(identifier)
+            } else {
+                iterableSession.setEmail(identifier)
+            }
+        } catch (e: Exception) {
+            Logger.warning("Failed to update the Iterable identity")
+            return
+        }
+        if (!identifier.isNullOrEmpty() && hasOptOutMark(context)) {
+            clearOptOutMark(context)
         }
     }
 
     private fun updateIdentity(mParticleUser: MParticleUser) {
+        if (Looper.myLooper() == null) {
+            Handler(Looper.getMainLooper()).post { updateIdentity(mParticleUser) }
+            return
+        }
         val userId = getUserId(mParticleUser)
 
         userId

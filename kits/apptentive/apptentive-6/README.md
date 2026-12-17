@@ -17,6 +17,12 @@ This directory contains the [Apptentive](https://www.apptentive.com/) integratio
 4. Reference Apptentive's integration doc below for more features.
 5. Check out the example app below.
 
+## User switching
+
+When the active mParticle user changes (for example on logout or login to another user), this kit updates the Apptentive `MParticleId`, clears custom person data keys it tracked for the previous user, and overwrites the person name and email when the new user provides them. The kit tracks those keys across app restarts when storage encryption is disabled.
+
+The Apptentive Android SDK 6.x API does not provide a method to clear the stored person name or email. If the next user has no name or email, the previous user's person name and email remain in Apptentive until new values are set.
+
 ## Documentation
 
 [Apptentive integration](https://docs.mparticle.com/integrations/apptentive/event/)

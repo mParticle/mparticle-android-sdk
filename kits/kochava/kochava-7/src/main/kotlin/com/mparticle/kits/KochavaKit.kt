@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.location.Location
 import com.kochava.measurement.base.Measurement
+import com.kochava.measurement.base.MeasurementApi
 import com.kochava.measurement.base.log.LogLevel
 import com.mparticle.AttributionError
 import com.mparticle.AttributionResult
@@ -22,6 +23,8 @@ class KochavaKit :
     ModifyIdentityListener,
     LogoutListener,
     KitIntegration.IdentityListener {
+    internal var measurementProvider: () -> MeasurementApi = Measurement::getInstance
+
     override fun getName(): String = NAME
 
     override fun onKitCreate(
@@ -33,23 +36,22 @@ class KochavaKit :
         if (java.lang.Boolean.parseBoolean(getSettings()[ENABLE_LOGGING])) {
             logLevel = LogLevel.DEBUG
         }
-        Measurement.getInstance().setLogLevel(logLevel)
+        val measurement = measurementProvider()
+        measurement.setLogLevel(logLevel)
 
-        Measurement
-            .getInstance()
-            .setAppLimitAdTracking(java.lang.Boolean.parseBoolean(getSettings()[LIMIT_ADD_TRACKING]))
+        measurement.setAppLimitAdTracking(java.lang.Boolean.parseBoolean(getSettings()[LIMIT_ADD_TRACKING]))
         val configuration = getSettings()[APP_ID]
         if (configuration != null) {
-            Measurement.getInstance().startWithAppGuid(context.applicationContext, configuration)
+            measurement.startWithAppGuid(context.applicationContext, configuration)
 
             identityLink?.let {
                 for (link in it) {
-                    Measurement.getInstance().registerIdentityLink(link.key, link.value)
+                    measurement.registerIdentityLink(link.key, link.value)
                 }
             }
             try {
                 if (attributionEnabled) {
-                    Measurement.getInstance().retrieveInstallAttribution { installAttribution ->
+                    measurement.retrieveInstallAttribution { installAttribution ->
                         try {
                             setAttributionResultParameter(
                                 ATTRIBUTION_PARAMETERS,
@@ -62,14 +64,9 @@ class KochavaKit :
                             kitManager.onError(error)
                         }
                     }
-                    Measurement
-                        .getInstance()
-                        .processDeeplink(kitManager.launchUri?.toString(), true) { deeplink ->
-                            setAttributionResultParameter(
-                                ENHANCED_DEEPLINK_PARAMETERS,
-                                deeplink.toJson(),
-                            )
-                        }
+                    measurement.processDeeplink(kitManager.launchUri?.toString(), false) { deeplink ->
+                        setAttributionResultParameter(ENHANCED_DEEPLINK_PARAMETERS, deeplink.toJson())
+                    }
                 }
             } catch (e: Exception) {
                 e.toString()

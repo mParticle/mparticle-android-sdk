@@ -48,7 +48,9 @@ class BranchMetricsKit :
     private var isMpidIdentityType = false
     var identityType: IdentityType? = IdentityType.CustomerId
     private var mSendScreenEvents = false
-    private var sendSessionId = false
+
+    @Volatile
+    internal var sendSessionId = false
     private var branchUtil: BranchUtil? = null
 
     override fun getInstance(): Branch? = branch
@@ -74,6 +76,10 @@ class BranchMetricsKit :
         sendSessionId = settings[SEND_SESSION_ID].equals("true", ignoreCase = true)
         setIdentityType(settings)
         return emptyList()
+    }
+
+    override fun onSettingsUpdated(settings: Map<String, String>) {
+        sendSessionId = settings[SEND_SESSION_ID].equals("true", ignoreCase = true)
     }
 
     fun setIdentityType(settings: Map<String, String>) {

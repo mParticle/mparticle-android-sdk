@@ -169,4 +169,22 @@ class BranchKitTests {
     fun testLogoutPreservesBranch5xBehaviorAsNoOp() {
         Assert.assertTrue(BranchMetricsKit().logout().isEmpty())
     }
+
+    @Test
+    fun testOnSettingsUpdatedRefreshesSendSessionId() {
+        val branchKit = BranchMetricsKit()
+        Assert.assertFalse(branchKit.sendSessionId)
+
+        branchKit.onSettingsUpdated(mapOf("sendSessionId" to "true"))
+        Assert.assertTrue(branchKit.sendSessionId)
+
+        branchKit.onSettingsUpdated(mapOf("sendSessionId" to "false"))
+        Assert.assertFalse(branchKit.sendSessionId)
+
+        branchKit.onSettingsUpdated(mapOf("sendSessionId" to "TRUE"))
+        Assert.assertTrue(branchKit.sendSessionId)
+
+        branchKit.onSettingsUpdated(emptyMap())
+        Assert.assertFalse(branchKit.sendSessionId)
+    }
 }

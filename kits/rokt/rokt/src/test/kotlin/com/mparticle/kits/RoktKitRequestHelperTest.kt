@@ -1169,6 +1169,57 @@ class RoktKitRequestHelperTest {
         assertEquals(true, stored["\$NoTargeting"])
     }
 
+    @Test
+    fun selectPlacements_whenSynchronousAttributeListenerThrows_doesNotSwallowException() {
+        val listenerSlot = slot<UserAttributeListenerType>()
+        every { user.getUserAttributes(capture(listenerSlot)) } answers {
+            (listenerSlot.captured as TypedUserAttributeListener).onUserAttributesReceived(
+                mapOf("country" to "US"),
+                emptyMap(),
+                1L,
+            )
+            null
+        }
+        every {
+            roktListener.selectPlacements(any(), any(), any(), any(), any(), any(), any())
+        } throws IllegalStateException("placement failure")
+
+        var thrown: IllegalStateException? = null
+        try {
+            selectPlacements(mapOf("country" to "US"))
+        } catch (e: IllegalStateException) {
+            thrown = e
+        }
+        assertEquals("placement failure", thrown?.message)
+    }
+
+    @Test
+    fun selectPlacements_whenOrdinaryAttributeIsEmpty_preservesExistingProfileValue() {
+        val stored = mutableMapOf<String, Any?>("firstName" to "Alex")
+        storingUser(stored)
+
+        selectPlacements(
+            mapOf(
+                "firstname" to "",
+                "favoriteColor" to "",
+                "country" to "US",
+                "noTargeting" to "",
+                "sandbox" to "",
+                "\$NoTargeting" to "",
+            ),
+        )
+
+        assertEquals(
+            mapOf<String, Any>(
+                "firstName" to "Alex",
+                "favoriteColor" to "",
+                "country" to "US",
+            ),
+            stored,
+        )
+        assertEquals("", sentAttributes()["firstname"])
+    }
+
     private companion object {
         const val CONSENT_MAPPING =
             """[{"map":"targeted_advertising","value":"noTargeting"},""" +

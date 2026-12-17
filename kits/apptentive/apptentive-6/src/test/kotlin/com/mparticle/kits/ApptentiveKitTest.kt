@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.content.IntentFilter
+import android.content.SharedPreferences
 import android.os.Build
 import apptentive.com.android.feedback.Apptentive
 import apptentive.com.android.feedback.ApptentiveActivityInfo
@@ -531,5 +532,103 @@ class ApptentiveKitTest {
 
         verify(exactly = 1) { Apptentive.register(application, any(), any()) }
         Assert.assertEquals(LogLevel.Debug, configSlot.captured.logLevel)
+    }
+
+    @Test
+    fun testUserChangeAfterRestartRemovesPersistedCustomPersonData() {
+        stubApptentivePersonCalls()
+        val storedLongs = mutableMapOf<String, Long>()
+        val storedStringSets = mutableMapOf<String, Set<String>>()
+        val pendingLongs = mutableMapOf<String, Long>()
+        val pendingStringSets = mutableMapOf<String, Set<String>>()
+        val pendingRemovals = mutableSetOf<String>()
+        val editor = mockk<SharedPreferences.Editor>(relaxed = true)
+        every { editor.putLong(any(), any()) } answers {
+            val key = firstArg<String>()
+            pendingRemovals.remove(key)
+            pendingLongs[key] = secondArg()
+            editor
+        }
+        every { editor.putStringSet(any(), any()) } answers {
+            val key = firstArg<String>()
+            pendingRemovals.remove(key)
+            pendingStringSets[key] = HashSet(secondArg<Set<String>>())
+            editor
+        }
+        every { editor.remove(any()) } answers {
+            val key = firstArg<String>()
+            pendingLongs.remove(key)
+            pendingStringSets.remove(key)
+            pendingRemovals.add(key)
+            editor
+        }
+        every { editor.apply() } answers {
+            pendingRemovals.forEach { key ->
+                storedLongs.remove(key)
+                storedStringSets.remove(key)
+            }
+            storedLongs.putAll(pendingLongs)
+            storedStringSets.putAll(pendingStringSets)
+            pendingLongs.clear()
+            pendingStringSets.clear()
+            pendingRemovals.clear()
+        }
+        val prefs = mockk<SharedPreferences>()
+        every { prefs.edit() } returns editor
+        every { prefs.contains(any()) } answers {
+            storedLongs.containsKey(firstArg()) || storedStringSets.containsKey(firstArg())
+        }
+        every { prefs.getLong(any(), any()) } answers {
+            storedLongs[firstArg()] ?: secondArg()
+        }
+        every { prefs.getStringSet(any(), any()) } answers {
+            storedStringSets[firstArg()]?.let { HashSet(it) } ?: secondArg()
+        }
+        val context = mockk<Context>()
+        every {
+            context.getSharedPreferences(ApptentiveKit.PERSON_STATE_PREFERENCES, Context.MODE_PRIVATE)
+        } returns prefs
+        val kitManager = mockk<KitManagerImpl>()
+        every { kitManager.context } returns context
+
+        val firstSessionKit = ApptentiveKit()
+        firstSessionKit.kitManager = kitManager
+        firstSessionKit.onLoginCompleted(makeCurrent(fakeUser(1001L)), null)
+        firstSessionKit.onSetUserAttribute("plan", "basic")
+        firstSessionKit.onSetUserAttribute("visits", "30")
+
+        // Simulate a cold restart with a new kit instance backed by the same SharedPreferences.
+        val restartedKit = ApptentiveKit()
+        restartedKit.kitManager = kitManager
+        restartedKit.onLogoutCompleted(makeCurrent(fakeUser(2002L)), null)
+
+        verify(atLeast = 1) { editor.apply() }
+        verify(exactly = 1) { Apptentive.removeCustomPersonData("plan") }
+        verify(exactly = 1) { Apptentive.removeCustomPersonData("visits") }
+        verify(exactly = 1) { Apptentive.removeCustomPersonData("visits_number") }
+        verify(exactly = 1) { Apptentive.setMParticleId("2002") }
+        Assert.assertEquals(2002L, storedLongs[ApptentiveKit.KEY_BOUND_MPID])
+        Assert.assertFalse(storedStringSets.containsKey(ApptentiveKit.KEY_ADDED_PERSON_DATA_KEYS))
+    }
+
+    @Test
+    fun testUserChangeOverwritesPreviousPersonNameWithNextUsersCustomerId() {
+        stubApptentivePersonCalls()
+        every { Apptentive.getPersonName() } returns "Previous Name"
+        val apptentiveKit = ApptentiveKit()
+
+        apptentiveKit.onLoginCompleted(makeCurrent(fakeUser(1001L)), null)
+        val nextUser = fakeUser(2002L)
+        every { nextUser.userIdentities } returns
+            mapOf(
+                MParticle.IdentityType.CustomerId to "cust-2002",
+                MParticle.IdentityType.Email to "next@example.com",
+            )
+        // Even if onUserIdentified binds the replacement user first, onLoginCompleted still refreshes person name.
+        apptentiveKit.onUserIdentified(makeCurrent(nextUser))
+        apptentiveKit.onLoginCompleted(nextUser, null)
+
+        verify(exactly = 1) { Apptentive.setPersonName("cust-2002") }
+        verify(exactly = 1) { Apptentive.setPersonEmail("next@example.com") }
     }
 }

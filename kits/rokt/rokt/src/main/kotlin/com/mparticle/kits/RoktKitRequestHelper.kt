@@ -271,20 +271,24 @@ internal object RoktKitRequestHelper {
             }
         }
 
-        val objectAttributes = mutableMapOf<String, Any>()
-        for ((key, value) in finalAttributes) {
-            if (value.isNotEmpty() &&
-                key != RoktKit.SCREEN_VIEW_ID &&
+        val profileWrites = finalAttributes.filterKeys { key ->
+            key != RoktKit.SCREEN_VIEW_ID &&
+                !key.equals(NO_TARGETING_USER_ATTRIBUTE, ignoreCase = true) &&
                 !isTransactionScopedAttribute(key, scopedMappedNames)
-            ) {
-                objectAttributes[key] = value
-            }
         }
-        if (objectAttributes.isNotEmpty()) {
-            user?.setUserAttributes(objectAttributes)
+        val nonEmptyWrites = profileWrites.filterValues { it.isNotEmpty() }
+        if (nonEmptyWrites.isNotEmpty()) {
+            user?.setUserAttributes(nonEmptyWrites)
         }
 
         resolveUserAttributes(user) { profileAttributes ->
+            // shortcut: checks the profile snapshot, move to an atomic write if concurrent updates need ordering
+            val newEmptyWrites = profileWrites.filter { (key, value) ->
+                value.isEmpty() && profileAttributes?.keys?.none { it.equals(key, ignoreCase = true) } == true
+            }
+            if (newEmptyWrites.isNotEmpty()) {
+                user?.setUserAttributes(newEmptyWrites)
+            }
             clearOverriddenPrivacyAttributes(user, callerPrivacy, profileAttributes)
 
             val profilePrivacy = extractPrivacyAttributesFromObjects(profileAttributes)
@@ -308,18 +312,33 @@ internal object RoktKitRequestHelper {
             onResolved(null)
             return
         }
+        val callerThread = Thread.currentThread()
+        val stateLock = Any()
         var completed = false
+        var inSyncCall = true
+        var syncResult: Map<String, Any?>? = null
         val listener = object : TypedUserAttributeListener {
             override fun onUserAttributesReceived(
                 userAttributes: Map<String, Any?>,
                 userAttributeLists: Map<String, List<String?>?>,
                 mpid: Long,
             ) {
-                if (!completed) {
+                val merged = LinkedHashMap<String, Any?>()
+                merged.putAll(userAttributes)
+                merged.putAll(userAttributeLists)
+                val runNow = synchronized(stateLock) {
+                    if (completed) {
+                        return
+                    }
                     completed = true
-                    val merged = LinkedHashMap<String, Any?>()
-                    merged.putAll(userAttributes)
-                    merged.putAll(userAttributeLists)
+                    if (inSyncCall && Thread.currentThread() === callerThread) {
+                        syncResult = merged
+                        false
+                    } else {
+                        true
+                    }
+                }
+                if (runNow) {
                     onResolved(merged)
                 }
             }
@@ -327,27 +346,54 @@ internal object RoktKitRequestHelper {
         var readScheduled = true
         val immediate = try {
             user.getUserAttributes(listener)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Logger.error(e, "RoktKit: Failed to read user attributes asynchronously")
             readScheduled = false
             null
         }
-        if (!completed) {
-            val mainLooper = try {
-                Looper.getMainLooper()
-            } catch (_: Exception) {
+        var alreadyCompleted = false
+        val pendingSyncResult = synchronized(stateLock) {
+            inSyncCall = false
+            alreadyCompleted = completed
+            if (completed) {
+                val result = syncResult
+                syncResult = null
+                result
+            } else {
                 null
             }
-            // On the main looper the core queues the read behind pending writes and returns null.
-            val asyncScheduledOnMainLooper = readScheduled &&
-                immediate == null &&
-                mainLooper != null &&
-                mainLooper === Looper.myLooper() &&
-                MParticle.getInstance() != null
-            if (!asyncScheduledOnMainLooper) {
-                completed = true
+        }
+        if (alreadyCompleted) {
+            if (pendingSyncResult != null) {
+                onResolved(pendingSyncResult)
+            }
+            return
+        }
+        val mainLooper = try {
+            Looper.getMainLooper()
+        } catch (_: Exception) {
+            null
+        }
+        // On the main looper the core queues the read behind pending writes and returns null.
+        val asyncScheduledOnMainLooper = readScheduled &&
+            immediate == null &&
+            mainLooper != null &&
+            mainLooper === Looper.myLooper() &&
+            MParticle.getInstance() != null
+        if (!asyncScheduledOnMainLooper) {
+            val shouldResolve = synchronized(stateLock) {
+                if (completed) {
+                    false
+                } else {
+                    completed = true
+                    true
+                }
+            }
+            if (shouldResolve) {
                 val fallback = try {
                     user.userAttributes
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    Logger.error(e, "RoktKit: Failed to read cached user attributes")
                     immediate
                 }
                 onResolved(fallback ?: immediate)

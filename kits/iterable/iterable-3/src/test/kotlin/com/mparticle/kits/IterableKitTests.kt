@@ -123,6 +123,7 @@ class IterableKitTests {
         val session = Mockito.mock(IterableSession::class.java)
         val testKit = kitWith(true, session)
         val user = Mockito.mock(MParticleUser::class.java)
+        testKit.currentUserProvider = { user }
         Mockito.`when`(user.userIdentities).thenReturn(mapOf(IdentityType.Email to "test-user@example.com"))
 
         testKit.handleOnSuccess("test-user-id", user)
@@ -131,7 +132,7 @@ class IterableKitTests {
     }
 
     @Test
-    fun testOptOutMarkIsWrittenAtOptOutAndTakenOnce() {
+    fun testOptInRetriesUntilIdentityIsRestored() {
         val preferences = Mockito.mock(SharedPreferences::class.java)
         val editor = Mockito.mock(SharedPreferences.Editor::class.java)
         Mockito.`when`(preferences.edit()).thenReturn(editor)
@@ -140,18 +141,96 @@ class IterableKitTests {
         val context = Mockito.mock(Context::class.java)
         Mockito.`when`(context.getSharedPreferences(IterableKit.OPT_OUT_PREFERENCES, Context.MODE_PRIVATE)).thenReturn(preferences)
         val session = Mockito.mock(IterableSession::class.java)
-        val testKit = kitWith(true, session, context)
-
-        testKit.setOptOut(true)
+        kitWith(true, session, context).setOptOut(true)
 
         Mockito.verify(editor).putBoolean(IterableKit.LOGGED_OUT_BY_KIT, true)
-
         Mockito.`when`(preferences.getBoolean(IterableKit.LOGGED_OUT_BY_KIT, false)).thenReturn(true)
-        Assert.assertTrue(IterableKit().takeOptOutMark(context))
-        Mockito.verify(editor).remove(IterableKit.LOGGED_OUT_BY_KIT)
 
-        Mockito.`when`(preferences.getBoolean(IterableKit.LOGGED_OUT_BY_KIT, false)).thenReturn(false)
-        Assert.assertFalse(IterableKit().takeOptOutMark(context))
-        Assert.assertFalse(IterableKit().takeOptOutMark(null))
+        val restartedKit = kitWith(true, session, context)
+        restartedKit.setOptOut(false)
+        Mockito.verify(editor, Mockito.never()).remove(IterableKit.LOGGED_OUT_BY_KIT)
+
+        val user = Mockito.mock(MParticleUser::class.java)
+        val email = "test-user@example.com"
+        Mockito.`when`(user.userIdentities).thenReturn(mapOf(IdentityType.Email to email))
+        restartedKit.currentUserProvider = { user }
+        restartedKit.updateIdentityAction = { restartedKit.handleOnSuccess(null, it) }
+        Mockito.doThrow(IllegalStateException("session unavailable")).doNothing().`when`(session).setEmail(email)
+
+        restartedKit.setOptOut(false)
+        Mockito.verify(editor, Mockito.never()).remove(IterableKit.LOGGED_OUT_BY_KIT)
+
+        restartedKit.setOptOut(false)
+        Mockito.verify(session, Mockito.times(2)).setEmail(email)
+        Mockito.verify(editor).remove(IterableKit.LOGGED_OUT_BY_KIT)
+    }
+
+    @Test
+    fun testSetOptOutFalseAfterOptOutClearsOptOutAndLogsUserBackIn() {
+        val preferences = Mockito.mock(SharedPreferences::class.java)
+        val editor = Mockito.mock(SharedPreferences.Editor::class.java)
+        Mockito.`when`(preferences.edit()).thenReturn(editor)
+        Mockito.`when`(editor.putBoolean(IterableKit.LOGGED_OUT_BY_KIT, true)).thenReturn(editor)
+        Mockito.`when`(editor.remove(IterableKit.LOGGED_OUT_BY_KIT)).thenReturn(editor)
+        val context = Mockito.mock(Context::class.java)
+        Mockito.`when`(context.getSharedPreferences(IterableKit.OPT_OUT_PREFERENCES, Context.MODE_PRIVATE)).thenReturn(preferences)
+
+        val session = Mockito.mock(IterableSession::class.java)
+        val testKit = kitWith(true, session, context)
+        val user = Mockito.mock(MParticleUser::class.java)
+        Mockito.`when`(user.id).thenReturn(101L)
+        Mockito.`when`(user.userIdentities).thenReturn(mapOf(IdentityType.Email to "test-user@example.com"))
+        testKit.currentUserProvider = { user }
+        val updatedUsers = mutableListOf<MParticleUser>()
+        testKit.updateIdentityAction = { updatedUser ->
+            updatedUsers.add(updatedUser)
+            testKit.handleOnSuccess("test-user-id", updatedUser)
+        }
+
+        testKit.setOptOut(true)
+        Mockito.`when`(preferences.getBoolean(IterableKit.LOGGED_OUT_BY_KIT, false)).thenReturn(true)
+
+        val messages = testKit.setOptOut(false)
+
+        Assert.assertEquals(1, messages.size)
+        Assert.assertEquals(listOf(user), updatedUsers)
+        Mockito.verify(editor).remove(IterableKit.LOGGED_OUT_BY_KIT)
+        Mockito.verify(session).setEmail("test-user@example.com")
+    }
+
+    @Test
+    fun testStaleIdentityCallbackForPreviousUserIsIgnoredAfterOptIn() {
+        val session = Mockito.mock(IterableSession::class.java)
+        val testKit = kitWith(true, session)
+        val previousUser = Mockito.mock(MParticleUser::class.java)
+        Mockito.`when`(previousUser.id).thenReturn(101L)
+        Mockito.`when`(previousUser.userIdentities).thenReturn(mapOf(IdentityType.Email to "previous@example.com"))
+        val currentUser = Mockito.mock(MParticleUser::class.java)
+        Mockito.`when`(currentUser.id).thenReturn(202L)
+        Mockito.`when`(currentUser.userIdentities).thenReturn(mapOf(IdentityType.Email to "current@example.com"))
+        testKit.currentUserProvider = { currentUser }
+        testKit.updateIdentityAction = { }
+
+        testKit.setOptOut(true)
+        testKit.setOptOut(false)
+        testKit.handleOnSuccess("stale-id", previousUser)
+
+        Mockito.verify(session, Mockito.never()).setEmail("previous@example.com")
+    }
+
+    @Test
+    fun testSetOptOutFalseLeavesIterableAloneWhenKitDoesNotHonorOptOut() {
+        val session = Mockito.mock(IterableSession::class.java)
+        val testKit = kitWith(false, session)
+        val user = Mockito.mock(MParticleUser::class.java)
+        testKit.currentUserProvider = { user }
+        var identityUpdated = false
+        testKit.updateIdentityAction = { identityUpdated = true }
+
+        val messages = testKit.setOptOut(false)
+
+        Assert.assertFalse(identityUpdated)
+        Mockito.verifyZeroInteractions(session)
+        Assert.assertTrue(messages.isEmpty())
     }
 }

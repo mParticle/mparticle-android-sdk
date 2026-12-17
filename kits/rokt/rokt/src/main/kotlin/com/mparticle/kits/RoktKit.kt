@@ -191,6 +191,13 @@ internal fun extractPrivacyAttributesFromObjects(attributes: Map<String, Any?>?)
     return extractPrivacyAttributesFromStrings(stringMap)
 }
 
+/**
+ * Merges two privacy attribute maps with opt-out precedence: `"true"` in [base] is never
+ * overwritten by a non-`"true"` value in [override]. This ensures a profile-level opt-out
+ * (such as a stored `noTargeting="true"`) cannot be weakened by a per-call `"false"` default.
+ * Apps upgrading from older SDK versions that want to opt a user back in must remove the stored
+ * `noTargeting` profile attribute via `user.removeUserAttribute("noTargeting")`.
+ */
 internal fun mergePrivacyMapsWithOptOutPrecedence(
     base: Map<String, String>,
     override: Map<String, String>,

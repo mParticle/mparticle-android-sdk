@@ -2,6 +2,7 @@ package com.mparticle.kits
 
 import android.app.Application
 import android.content.Context
+import android.content.SharedPreferences
 import apptentive.com.android.feedback.Apptentive
 import apptentive.com.android.feedback.ApptentiveConfiguration
 import apptentive.com.android.feedback.RegisterResult
@@ -27,10 +28,13 @@ class ApptentiveKit :
     IdentityListener,
     UserAttributeListener {
     private var enableTypeDetection = true
+    private var encryptStorage = false
     private var lastKnownFirstName: String? = null
     private var lastKnownLastName: String? = null
     private var boundMpid: Long? = null
     private val addedPersonDataKeys = mutableSetOf<String>()
+    private var personStateLoaded = false
+    private var personNameNeedsRefresh = false
 
     //region KitIntegration
     override fun getName(): String = NAME
@@ -52,8 +56,11 @@ class ApptentiveKit :
             configuration.distributionName = "mParticle"
             configuration.shouldSanitizeLogMessages =
                 StringUtils.tryParseSettingFlag(settings, SHOULD_SANITIZE_LOG_MESSAGES, true)
-            configuration.shouldEncryptStorage =
-                StringUtils.tryParseSettingFlag(settings, SHOULD_ENCRYPT_STORAGE, false)
+            encryptStorage = StringUtils.tryParseSettingFlag(settings, SHOULD_ENCRYPT_STORAGE, false)
+            configuration.shouldEncryptStorage = encryptStorage
+            if (encryptStorage) {
+                personPreferences()?.edit()?.clear()?.apply()
+            }
             configuration.shouldInheritAppTheme =
                 StringUtils.tryParseSettingFlag(settings, SHOULD_INHERIT_APP_THEME, true)
             configuration.customAppStoreURL = settings[CUSTOM_APP_STORE_URL]
@@ -68,7 +75,7 @@ class ApptentiveKit :
                 configuration,
             ) { registerResult ->
                 if (registerResult is RegisterResult.Success) {
-                    currentUser?.id?.let { Apptentive.setMParticleId(it.toString()) }
+                    currentUser?.id?.let { bindUser(it, forceSetMParticleId = true) }
                 }
             }
         }
@@ -132,6 +139,7 @@ class ApptentiveKit :
             if (fullName.isNotBlank()) {
                 Logger.debug("Setting user name $fullName")
                 Apptentive.setPersonName(fullName)
+                personNameNeedsRefresh = false
             }
         }
     }
@@ -164,13 +172,15 @@ class ApptentiveKit :
             if (fullName.isNotBlank()) {
                 Logger.debug("Setting user name $fullName")
                 Apptentive.setPersonName(fullName)
+                personNameNeedsRefresh = false
             }
             userAttribute
                 .filterKeys { key ->
                     key != MParticle.UserAttributes.FIRSTNAME && key != MParticle.UserAttributes.LASTNAME
-                }.map {
-                    addCustomPersonData(it.key, it.value)
+                }.forEach {
+                    addCustomPersonData(it.key, it.value, persist = false)
                 }
+            persistPersonStateSnapshot()
         }
     }
 
@@ -284,16 +294,19 @@ class ApptentiveKit :
         if (!isCurrentUser(user)) {
             return
         }
-        bindUser(user?.id)
+        val userChanged = bindUser(user?.id)
         user?.userIdentities?.entries?.let {
             for (i in it.indices) {
                 val entry = it.elementAt(i)
                 when (entry.key) {
                     IdentityType.CustomerId -> {
-                        if (KitUtils.isEmpty(Apptentive.getPersonName())) {
-                            // Use id as customer name if no full name is set yet.
-                            Logger.debug("Setting customer id as user name ${entry.value}")
+                        if (!KitUtils.isEmpty(entry.value) &&
+                            (userChanged || personNameNeedsRefresh || KitUtils.isEmpty(Apptentive.getPersonName()))
+                        ) {
+                            // Use id as customer name when switching users or if no full name is set yet.
+                            Logger.debug("Setting customer id as user name")
                             Apptentive.setPersonName(entry.value)
+                            personNameNeedsRefresh = false
                         }
                     }
                     IdentityType.Email -> {
@@ -308,35 +321,106 @@ class ApptentiveKit :
 
     /**
      * Ties the Apptentive person to the current mParticle user. When the user changes, for
-     * example on logout, the custom person data this kit added for the previous user is removed
-     * and the remembered name parts are reset, so they do not carry over to the next user.
-     * Apptentive keeps the person's name and email until new values are set, because its API
-     * cannot clear them.
+     * example on logout (including after an app restart), the custom person data this kit added
+     * for the previous user is removed and the remembered name parts are reset, so they do not
+     * carry over to the next user. Apptentive keeps the person's name and email until new values
+     * are set, because its API cannot clear them.
+     *
+     * @return true when this call switched from a previously bound user to a different user.
      */
     @Synchronized
-    private fun bindUser(mpid: Long?) {
-        if (mpid == null || mpid == 0L || mpid == boundMpid) {
-            return
+    private fun bindUser(
+        mpid: Long?,
+        forceSetMParticleId: Boolean = false,
+    ): Boolean {
+        if (mpid == null || mpid == 0L) {
+            return false
+        }
+        loadPersonStateIfNeeded()
+        if (mpid == boundMpid) {
+            if (forceSetMParticleId) {
+                Apptentive.setMParticleId(mpid.toString())
+            }
+            return false
         }
         val previousMpid = boundMpid
         boundMpid = mpid
-        if (previousMpid != null) {
+        val userChanged = previousMpid != null
+        if (userChanged) {
             addedPersonDataKeys.forEach { Apptentive.removeCustomPersonData(it) }
             addedPersonDataKeys.clear()
             lastKnownFirstName = null
             lastKnownLastName = null
+            personNameNeedsRefresh = true
         }
+        persistPersonState()
         Apptentive.setMParticleId(mpid.toString())
+        return userChanged
     }
 
     @Synchronized
-    private fun trackPersonDataKey(key: String) {
-        addedPersonDataKeys.add(key)
+    private fun trackPersonDataKey(
+        key: String,
+        persist: Boolean = true,
+    ) {
+        loadPersonStateIfNeeded()
+        if (addedPersonDataKeys.add(key) && persist) {
+            persistPersonState()
+        }
+    }
+
+    @Synchronized
+    private fun persistPersonStateSnapshot() {
+        loadPersonStateIfNeeded()
+        persistPersonState()
     }
 
     @Synchronized
     private fun untrackPersonDataKey(key: String) {
-        addedPersonDataKeys.remove(key)
+        loadPersonStateIfNeeded()
+        if (addedPersonDataKeys.remove(key)) {
+            persistPersonState()
+        }
+    }
+
+    private fun personPreferences(): SharedPreferences? =
+        kitManager?.context?.getSharedPreferences(PERSON_STATE_PREFERENCES, Context.MODE_PRIVATE)
+
+    private fun loadPersonStateIfNeeded() {
+        if (personStateLoaded || encryptStorage) {
+            return
+        }
+        val prefs = personPreferences() ?: return
+        personStateLoaded = true
+        if (boundMpid == null && prefs.contains(KEY_BOUND_MPID)) {
+            val storedMpid = prefs.getLong(KEY_BOUND_MPID, 0L)
+            if (storedMpid != 0L) {
+                boundMpid = storedMpid
+            }
+        }
+        prefs.getStringSet(KEY_ADDED_PERSON_DATA_KEYS, null)?.let {
+            addedPersonDataKeys.addAll(it)
+        }
+    }
+
+    private fun persistPersonState() {
+        if (encryptStorage) {
+            return
+        }
+        val prefs = personPreferences() ?: return
+        val editor = prefs.edit()
+        val currentBound = boundMpid
+        if (currentBound != null && currentBound != 0L) {
+            editor.putLong(KEY_BOUND_MPID, currentBound)
+        } else {
+            editor.remove(KEY_BOUND_MPID)
+        }
+        if (addedPersonDataKeys.isEmpty()) {
+            editor.remove(KEY_ADDED_PERSON_DATA_KEYS)
+        } else {
+            editor.putStringSet(KEY_ADDED_PERSON_DATA_KEYS, HashSet(addedPersonDataKeys))
+        }
+        editor.apply()
     }
 
     private fun engage(
@@ -350,11 +434,12 @@ class ApptentiveKit :
     private fun addCustomPersonData(
         key: String,
         value: String,
+        persist: Boolean = true,
     ) {
         // original key
         Logger.debug("Adding custom person data $key to $value")
         Apptentive.addCustomPersonData(key, value)
-        trackPersonDataKey(key)
+        trackPersonDataKey(key, persist = persist)
 
         // typed key
         if (enableTypeDetection) {
@@ -364,11 +449,11 @@ class ApptentiveKit :
                 }
                 is Boolean -> {
                     Apptentive.addCustomPersonData(key + SUFFIX_KEY_FLAG, typedValue)
-                    trackPersonDataKey(key + SUFFIX_KEY_FLAG)
+                    trackPersonDataKey(key + SUFFIX_KEY_FLAG, persist = persist)
                 }
                 is Number -> {
                     Apptentive.addCustomPersonData(key + SUFFIX_KEY_NUMBER, typedValue)
-                    trackPersonDataKey(key + SUFFIX_KEY_NUMBER)
+                    trackPersonDataKey(key + SUFFIX_KEY_NUMBER, persist = persist)
                 }
                 else -> {
                     Logger.error(
@@ -423,6 +508,9 @@ class ApptentiveKit :
         private const val CUSTOM_APP_STORE_URL = "customAppStoreURL"
         private const val SUFFIX_KEY_FLAG = "_flag"
         private const val SUFFIX_KEY_NUMBER = "_number"
+        internal const val PERSON_STATE_PREFERENCES = "mp::kit::apptentive::person"
+        internal const val KEY_BOUND_MPID = "boundMpid"
+        internal const val KEY_ADDED_PERSON_DATA_KEYS = "addedPersonDataKeys"
         private const val KEY_REQUIRED =
             "Apptentive App Key is required. If you are migrating from a previous version, you may need to enter the new Apptentive App Key and Signature on the mParticle website."
         private const val SIGNATURE_REQUIRED =
