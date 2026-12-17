@@ -14,6 +14,22 @@
 
 - Report the MAUI wrapper to the Rokt SDK, and report a wrapper set before the kit started
 
+## [6.2.1] - 2026-12-16
+
+### Core
+
+#### Added
+
+- Scaffold empty android-compose module
+
+### Kits
+
+#### Braze
+
+##### Added
+
+- Add braze-44 standalone kit module
+
 ## [6.2.0] - 2026-12-16
 
 ### Core
