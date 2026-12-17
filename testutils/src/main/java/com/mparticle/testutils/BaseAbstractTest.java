@@ -87,7 +87,20 @@ public abstract class BaseAbstractTest {
     @After
     public void afterImpl() {
         // Run callbacks already queued on the main looper, so a failure in one fails this test.
-        InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            InstrumentationRegistry.getInstrumentation().waitForIdleSync();
+        } else {
+            MPLatch drainLatch = new MPLatch(1);
+            if (!new Handler(Looper.getMainLooper()).post(drainLatch::countDown)) {
+                throw new AssertionError("Failed to post main-looper drain runnable in @After");
+            }
+            try {
+                drainLatch.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("Interrupted waiting for main looper drain in @After", e);
+            }
+        }
         MockServer.throwCallbackFailure();
     }
 

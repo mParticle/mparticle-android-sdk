@@ -497,7 +497,7 @@ class MParticleITest : BaseCleanStartedEachTest() {
                 if (MParticle.getInstance() === instance1) {
                     return@MessageListener
                 }
-                when (message.messageType) {
+                when (message?.messageType) {
                     Constants.MessageType.APP_STATE_TRANSITION ->
                         if (message.optString(Constants.MessageKey.STATE_TRANSITION_TYPE) == Constants.StateTransitionType.STATE_TRANS_INIT) {
                             appInitFirstRun = message.optBoolean(Constants.MessageKey.APP_INIT_FIRST_RUN)

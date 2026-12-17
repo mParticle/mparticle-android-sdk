@@ -363,6 +363,25 @@ class MessageManagerTest {
 
     @Test
     @Throws(Exception::class)
+    fun testLogScreenReplacesNullScreenViewIdAttribute() {
+        appStateManager.session.start(context)
+        manager.attachScreenViewId = true
+        val info: MutableMap<String, String?> = HashMap()
+        info["screen_view_id"] = null
+        info["other"] = "value"
+        val message =
+            manager.logScreen(
+                MPEvent.Builder("screen name").customAttributes(info).build(),
+                true,
+                "minted-screen-view-id",
+            )!!
+        val attrs = message.getJSONObject(MessageKey.ATTRIBUTES)
+        Assert.assertEquals("minted-screen-view-id", attrs.getString("screen_view_id"))
+        Assert.assertEquals("value", attrs.getString("other"))
+    }
+
+    @Test
+    @Throws(Exception::class)
     fun testLogBreadcrumb() {
         appStateManager.session.start(context)
         manager.logBreadcrumb(null)

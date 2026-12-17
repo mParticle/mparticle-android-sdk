@@ -50,7 +50,7 @@ class AppStateManagerInstrumentedTest : BaseCleanStartedEachTest() {
         val latch: CountDownLatch = MPLatch(1)
         AccessUtils.setMessageStoredListener(
             MParticleDBManager.MessageListener { message ->
-                if (message.messageType == Constants.MessageType.SESSION_END) {
+                if (message?.messageType == Constants.MessageType.SESSION_END) {
                     try {
                         val mpidsArray =
                             message.getJSONArray(Constants.MessageKey.SESSION_SPANNING_MPIDS)
@@ -89,7 +89,7 @@ class AppStateManagerInstrumentedTest : BaseCleanStartedEachTest() {
         val checked = MutableBoolean(false)
         AccessUtils.setMessageStoredListener(
             MParticleDBManager.MessageListener { message ->
-                if (message.messageType == Constants.MessageType.SESSION_END) {
+                if (message?.messageType == Constants.MessageType.SESSION_END) {
                     try {
                         val mpidsArray =
                             message.getJSONArray(Constants.MessageKey.SESSION_SPANNING_MPIDS)

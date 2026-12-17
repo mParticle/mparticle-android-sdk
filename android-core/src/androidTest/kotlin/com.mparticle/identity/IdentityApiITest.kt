@@ -8,7 +8,6 @@ import com.mparticle.MParticle
 import com.mparticle.MParticle.IdentityType
 import com.mparticle.internal.ConfigManager
 import com.mparticle.internal.KitFrameworkWrapperITest
-import com.mparticle.internal.Logger
 import com.mparticle.networking.Matcher
 import com.mparticle.testutils.AndroidUtils
 import com.mparticle.testutils.BaseCleanStartedEachTest
@@ -64,15 +63,10 @@ class IdentityApiITest : BaseCleanStartedEachTest() {
         val isLoggedIn = ran.nextBoolean()
         mServer.addConditionalLoginResponse(mStartingMpid, mpid1, isLoggedIn)
         val latch: CountDownLatch = MPLatch(2)
+        val listenerUser = AndroidUtils.Mutable<MParticleUser?>(null)
         MParticle.getInstance()!!.Identity().addIdentityStateListener { user, previousUser ->
             if (user.id == mpid1) {
-                try {
-                    com.mparticle.internal.AccessUtils
-                        .awaitMessageHandler()
-                } catch (e: InterruptedException) {
-                    Logger.error(e)
-                }
-                assertMParticleUserEquals(user, mpid1, identities, null, isLoggedIn)
+                listenerUser.value = user
                 latch.countDown()
             }
         }
@@ -86,6 +80,8 @@ class IdentityApiITest : BaseCleanStartedEachTest() {
             latch.countDown()
         }
         latch.await()
+        com.mparticle.internal.AccessUtils.awaitMessageHandler()
+        assertMParticleUserEquals(listenerUser.value, mpid1, identities, null, isLoggedIn)
     }
 
     /**

@@ -14,42 +14,44 @@ import org.json.JSONObject
 open class MParticleDatabaseHelper(context: Context?) : SQLiteOpenHelperWrapper {
     private val mContext: Context? = context
 
-    override fun onCreate(database: SQLiteDatabase) {
-        database.execSQL(SessionTable.CREATE_SESSIONS_DDL)
-        database.execSQL(MessageTable.CREATE_MESSAGES_DDL)
-        database.execSQL(UploadTable.CREATE_UPLOADS_DDL)
-        database.execSQL(BreadcrumbTable.CREATE_BREADCRUMBS_DDL)
-        database.execSQL(ReportingTable.CREATE_REPORTING_DDL)
-        database.execSQL(UserAttributesTable.CREATE_USER_ATTRIBUTES_DDL)
+    override fun onCreate(database: SQLiteDatabase?) {
+        val db = database!!
+        db.execSQL(SessionTable.CREATE_SESSIONS_DDL)
+        db.execSQL(MessageTable.CREATE_MESSAGES_DDL)
+        db.execSQL(UploadTable.CREATE_UPLOADS_DDL)
+        db.execSQL(BreadcrumbTable.CREATE_BREADCRUMBS_DDL)
+        db.execSQL(ReportingTable.CREATE_REPORTING_DDL)
+        db.execSQL(UserAttributesTable.CREATE_USER_ATTRIBUTES_DDL)
     }
 
-    override fun onUpgrade(database: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        database.execSQL(SessionTable.CREATE_SESSIONS_DDL)
-        database.execSQL(MessageTable.CREATE_MESSAGES_DDL)
-        database.execSQL(UploadTable.CREATE_UPLOADS_DDL)
-        database.execSQL(BreadcrumbTable.CREATE_BREADCRUMBS_DDL)
-        database.execSQL(ReportingTable.CREATE_REPORTING_DDL)
-        database.execSQL(UserAttributesTable.CREATE_USER_ATTRIBUTES_DDL)
+    override fun onUpgrade(database: SQLiteDatabase?, oldVersion: Int, newVersion: Int) {
+        val db = database!!
+        db.execSQL(SessionTable.CREATE_SESSIONS_DDL)
+        db.execSQL(MessageTable.CREATE_MESSAGES_DDL)
+        db.execSQL(UploadTable.CREATE_UPLOADS_DDL)
+        db.execSQL(BreadcrumbTable.CREATE_BREADCRUMBS_DDL)
+        db.execSQL(ReportingTable.CREATE_REPORTING_DDL)
+        db.execSQL(UserAttributesTable.CREATE_USER_ATTRIBUTES_DDL)
         try {
             if (oldVersion < 5) {
-                upgradeUserAttributes(database)
+                upgradeUserAttributes(db)
             }
             if (oldVersion < 6) {
-                upgradeSessionTable(database)
-                upgradeReportingTable(database)
+                upgradeSessionTable(db)
+                upgradeReportingTable(db)
             }
             if (oldVersion < 7) {
-                upgradeMpId(database)
+                upgradeMpId(db)
                 ConfigManager.setNeedsToMigrate(mContext, true)
             }
             if (oldVersion < 8) {
-                removeGcmTable(database)
+                removeGcmTable(db)
             }
             if (oldVersion < 9) {
-                upgradeMessageTable(database)
+                upgradeMessageTable(db)
             }
             if (oldVersion < 10) {
-                upgradeUploadsTable(database)
+                upgradeUploadsTable(db)
             }
         } catch (e: Exception) {
             Logger.warning(
@@ -58,14 +60,15 @@ open class MParticleDatabaseHelper(context: Context?) : SQLiteOpenHelperWrapper 
         }
     }
 
-    override fun onDowngrade(database: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        database.execSQL("DROP TABLE IF EXISTS ${SessionTable.SessionTableColumns.TABLE_NAME}")
-        database.execSQL("DROP TABLE IF EXISTS ${MessageTable.MessageTableColumns.TABLE_NAME}")
-        database.execSQL("DROP TABLE IF EXISTS ${UploadTable.UploadTableColumns.TABLE_NAME}")
-        database.execSQL("DROP TABLE IF EXISTS ${BreadcrumbTable.BreadcrumbTableColumns.TABLE_NAME}")
-        database.execSQL("DROP TABLE IF EXISTS ${ReportingTable.ReportingTableColumns.TABLE_NAME}")
-        database.execSQL("DROP TABLE IF EXISTS ${UserAttributesTable.UserAttributesTableColumns.TABLE_NAME}")
-        onCreate(database)
+    override fun onDowngrade(database: SQLiteDatabase?, oldVersion: Int, newVersion: Int) {
+        val db = database!!
+        db.execSQL("DROP TABLE IF EXISTS ${SessionTable.SessionTableColumns.TABLE_NAME}")
+        db.execSQL("DROP TABLE IF EXISTS ${MessageTable.MessageTableColumns.TABLE_NAME}")
+        db.execSQL("DROP TABLE IF EXISTS ${UploadTable.UploadTableColumns.TABLE_NAME}")
+        db.execSQL("DROP TABLE IF EXISTS ${BreadcrumbTable.BreadcrumbTableColumns.TABLE_NAME}")
+        db.execSQL("DROP TABLE IF EXISTS ${ReportingTable.ReportingTableColumns.TABLE_NAME}")
+        db.execSQL("DROP TABLE IF EXISTS ${UserAttributesTable.UserAttributesTableColumns.TABLE_NAME}")
+        onCreate(db)
     }
 
     private fun upgradeSessionTable(db: SQLiteDatabase) {

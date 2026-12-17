@@ -20,13 +20,13 @@ class UpgradeMessageTableTest : BaseTableTest() {
         // test to make sure it doesn't crash when there is an FcmMessages table to delete
         runTest(
             object : SQLiteOpenHelperWrapper {
-                override fun onCreate(database: SQLiteDatabase) {
-                    database.execSQL(CREATE_MESSAGES_DDL)
+                override fun onCreate(database: SQLiteDatabase?) {
+                    database!!.execSQL(CREATE_MESSAGES_DDL)
                     helper.onCreate(database)
                 }
 
                 override fun onUpgrade(
-                    database: SQLiteDatabase,
+                    database: SQLiteDatabase?,
                     oldVersion: Int,
                     newVersion: Int,
                 ) {
@@ -34,7 +34,7 @@ class UpgradeMessageTableTest : BaseTableTest() {
                 }
 
                 override fun onDowngrade(
-                    database: SQLiteDatabase,
+                    database: SQLiteDatabase?,
                     oldVersion: Int,
                     newVersion: Int,
                 ) {

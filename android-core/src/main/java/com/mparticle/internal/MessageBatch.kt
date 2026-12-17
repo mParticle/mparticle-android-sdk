@@ -172,7 +172,7 @@ open class MessageBatch protected constructor() : JSONObject() {
             uploadMessage.put(Constants.MessageKey.MPARTICLE_VERSION, Constants.MPARTICLE_VERSION)
             uploadMessage.put(Constants.MessageKey.OPT_OUT_HEADER, configManager!!.optedOut)
             uploadMessage.put(Constants.MessageKey.CONFIG_UPLOAD_INTERVAL, configManager.uploadInterval / 1000)
-            uploadMessage.put(Constants.MessageKey.MPARTICLE_CONFIG_VERSION, configManager.etag)
+            configManager.etag?.let { uploadMessage.put(Constants.MessageKey.MPARTICLE_CONFIG_VERSION, it) }
             uploadMessage.put(Constants.MessageKey.CONFIG_SESSION_TIMEOUT, configManager.sessionTimeout / 1000)
             uploadMessage.put(Constants.MessageKey.MPID, batchId!!.mpid.toString())
             uploadMessage.put(Constants.MessageKey.SANDBOX, ConfigManager.getEnvironment() == MParticle.Environment.Development)

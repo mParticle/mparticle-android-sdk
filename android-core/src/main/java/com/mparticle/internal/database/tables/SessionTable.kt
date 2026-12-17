@@ -39,30 +39,27 @@ open class SessionTable : MpIdDependentTable() {
     }
 
     companion object {
-        internal const val SESSION_ADD_DEVICE_INFO_COLUMN: String = """
-            ALTER TABLE ${SessionTableColumns.TABLE_NAME}
-            ADD COLUMN ${SessionTableColumns.DEVICE_INFO} TEXT
-        """
+        internal const val SESSION_ADD_DEVICE_INFO_COLUMN: String =
+            "ALTER TABLE " + SessionTableColumns.TABLE_NAME +
+                " ADD COLUMN " + SessionTableColumns.DEVICE_INFO + " TEXT"
 
-        internal const val SESSION_ADD_APP_INFO_COLUMN: String = """
-            ALTER TABLE ${SessionTableColumns.TABLE_NAME}
-            ADD COLUMN ${SessionTableColumns.APP_INFO} TEXT
-        """
+        internal const val SESSION_ADD_APP_INFO_COLUMN: String =
+            "ALTER TABLE " + SessionTableColumns.TABLE_NAME +
+                " ADD COLUMN " + SessionTableColumns.APP_INFO + " TEXT"
 
-        internal const val CREATE_SESSIONS_DDL: String = """
-            CREATE TABLE IF NOT EXISTS ${SessionTableColumns.TABLE_NAME} (
-                ${BaseColumns._ID} INTEGER PRIMARY KEY AUTOINCREMENT,
-                ${SessionTableColumns.SESSION_ID} STRING NOT NULL,
-                ${SessionTableColumns.API_KEY} STRING NOT NULL,
-                ${SessionTableColumns.START_TIME} INTEGER NOT NULL,
-                ${SessionTableColumns.END_TIME} INTEGER NOT NULL,
-                ${SessionTableColumns.SESSION_FOREGROUND_LENGTH} INTEGER NOT NULL,
-                ${SessionTableColumns.ATTRIBUTES} TEXT,
-                ${SessionTableColumns.STATUS} TEXT,
-                ${SessionTableColumns.APP_INFO} TEXT,
-                ${SessionTableColumns.DEVICE_INFO} TEXT,
-                ${SessionTableColumns.MP_ID} INTEGER
-            );
-        """
+        internal const val CREATE_SESSIONS_DDL: String =
+            "CREATE TABLE IF NOT EXISTS " + SessionTableColumns.TABLE_NAME + " (" + BaseColumns._ID +
+                " INTEGER PRIMARY KEY AUTOINCREMENT, " +
+                SessionTableColumns.SESSION_ID + " STRING NOT NULL, " +
+                SessionTableColumns.API_KEY + " STRING NOT NULL, " +
+                SessionTableColumns.START_TIME + " INTEGER NOT NULL," +
+                SessionTableColumns.END_TIME + " INTEGER NOT NULL," +
+                SessionTableColumns.SESSION_FOREGROUND_LENGTH + " INTEGER NOT NULL," +
+                SessionTableColumns.ATTRIBUTES + " TEXT, " +
+                SessionTableColumns.STATUS + " TEXT," +
+                SessionTableColumns.APP_INFO + " TEXT, " +
+                SessionTableColumns.DEVICE_INFO + " TEXT, " +
+                SessionTableColumns.MP_ID + " INTEGER" +
+                ");"
     }
 }

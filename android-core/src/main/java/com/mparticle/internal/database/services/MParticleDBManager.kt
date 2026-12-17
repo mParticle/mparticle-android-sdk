@@ -111,7 +111,7 @@ open class MParticleDBManager {
     }
 
     fun interface MessageListener {
-        fun onMessageStored(message: BaseMPMessage)
+        fun onMessageStored(message: BaseMPMessage?)
     }
 
     // Prepare Messages for Upload.
@@ -309,7 +309,7 @@ open class MParticleDBManager {
                         batch = batchCreationListener.onBatchCreated(uploadMessage)
                         if (batch == null || batch.length() == 0) {
                             Logger.error("Not uploading batch due to 'onCreateBatch' handler being empty")
-                            return
+                            continue
                         } else {
                             batch.put(Constants.MessageKey.MODIFIED_BATCH, true)
                         }
@@ -539,7 +539,7 @@ open class MParticleDBManager {
 
     open fun deleteUpload(id: Int): Int = UploadService.deleteUpload(getDatabase(), id)
 
-    open fun insertAliasRequest(request: JSONObject, uploadSettings: UploadSettings) {
+    open fun insertAliasRequest(request: JSONObject?, uploadSettings: UploadSettings?) {
         UploadService.insertAliasRequest(getDatabase(), request, uploadSettings)
     }
 

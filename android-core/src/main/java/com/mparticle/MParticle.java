@@ -772,13 +772,13 @@ public class MParticle {
             return;
         }
         mAppStateManager.ensureActiveSession();
+        String screenViewId = null;
+        if (screenEvent.getNavigationDirection()) {
+            Map<String, String> customAttributes = screenEvent.getCustomAttributeStrings();
+            String callerScreenViewId = customAttributes != null ? customAttributes.get("screen_view_id") : null;
+            screenViewId = mAppStateManager.mintOrAdoptScreenViewId(callerScreenViewId);
+        }
         if (mConfigManager.isEnabled() && screenEvent.isShouldUploadEvent()) {
-            String screenViewId = null;
-            if (screenEvent.getNavigationDirection()) {
-                Map<String, String> customAttributes = screenEvent.getCustomAttributeStrings();
-                String callerScreenViewId = customAttributes != null ? customAttributes.get("screen_view_id") : null;
-                screenViewId = mAppStateManager.mintOrAdoptScreenViewId(callerScreenViewId);
-            }
             mMessageManager.logScreen(screenEvent, screenEvent.getNavigationDirection(), screenViewId);
             Logger.debug("Logged screen: ", screenEvent.toString());
         }

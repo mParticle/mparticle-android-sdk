@@ -22,29 +22,26 @@ open class MessageTable : MpIdDependentTable() {
     }
 
     companion object {
-        const val ADD_DATAPLAN_VERSION_COLUMN: String = """
-            ALTER TABLE ${MessageTableColumns.TABLE_NAME}
-            ADD COLUMN ${MessageTableColumns.DATAPLAN_VERSION} NUMBER
-        """
-        const val ADD_DATAPLAN_ID_COLUMN: String = """
-            ALTER TABLE ${MessageTableColumns.TABLE_NAME}
-            ADD COLUMN ${MessageTableColumns.DATAPLAN_ID} TEXT
-        """
+        const val ADD_DATAPLAN_VERSION_COLUMN: String =
+            "ALTER TABLE " + MessageTableColumns.TABLE_NAME +
+                " ADD COLUMN " + MessageTableColumns.DATAPLAN_VERSION + " NUMBER"
+        const val ADD_DATAPLAN_ID_COLUMN: String =
+            "ALTER TABLE " + MessageTableColumns.TABLE_NAME +
+                " ADD COLUMN " + MessageTableColumns.DATAPLAN_ID + " TEXT"
 
-        internal const val CREATE_MESSAGES_DDL: String = """
-            CREATE TABLE IF NOT EXISTS ${MessageTableColumns.TABLE_NAME} (
-                ${BaseColumns._ID} INTEGER PRIMARY KEY AUTOINCREMENT,
-                ${MessageTableColumns.SESSION_ID} STRING NOT NULL,
-                ${MessageTableColumns.API_KEY} STRING NOT NULL,
-                ${MessageTableColumns.MESSAGE} TEXT,
-                ${MessageTableColumns.STATUS} INTEGER,
-                ${MessageTableColumns.CREATED_AT} INTEGER NOT NULL,
-                ${MessageTableColumns.MESSAGE_TYPE} TEXT,
-                ${MessageTableColumns.CF_UUID} TEXT,
-                ${MessageTableColumns.MP_ID} INTEGER,
-                ${MessageTableColumns.DATAPLAN_ID} TEXT,
-                ${MessageTableColumns.DATAPLAN_VERSION} INTEGER
-            );
-        """
+        internal const val CREATE_MESSAGES_DDL: String =
+            "CREATE TABLE IF NOT EXISTS " + MessageTableColumns.TABLE_NAME + " (" + BaseColumns._ID +
+                " INTEGER PRIMARY KEY AUTOINCREMENT, " +
+                MessageTableColumns.SESSION_ID + " STRING NOT NULL, " +
+                MessageTableColumns.API_KEY + " STRING NOT NULL, " +
+                MessageTableColumns.MESSAGE + " TEXT, " +
+                MessageTableColumns.STATUS + " INTEGER, " +
+                MessageTableColumns.CREATED_AT + " INTEGER NOT NULL, " +
+                MessageTableColumns.MESSAGE_TYPE + " TEXT, " +
+                MessageTableColumns.CF_UUID + " TEXT, " +
+                MessageTableColumns.MP_ID + " INTEGER, " +
+                MessageTableColumns.DATAPLAN_ID + " TEXT," +
+                MessageTableColumns.DATAPLAN_VERSION + " INTEGER" +
+                ");"
     }
 }

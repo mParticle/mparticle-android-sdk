@@ -64,8 +64,8 @@ class MessageHandlerTest {
         val database: MParticleDBManager =
             object : MParticleDBManager(MockContext()) {
                 override fun insertAliasRequest(
-                    request: JSONObject,
-                    uploadSettings: UploadSettings,
+                    request: JSONObject?,
+                    uploadSettings: UploadSettings?,
                 ) {
                     insertedAliasRequest.value = request
                 }

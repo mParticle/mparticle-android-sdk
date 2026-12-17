@@ -304,7 +304,7 @@ open class MessageManager :
                     if (attributes == null) {
                         attributes = JSONObject()
                     }
-                    if (attributes.optString(SCREEN_VIEW_ID_KEY, "").isBlank()) {
+                    if (attributes.isNull(SCREEN_VIEW_ID_KEY) || attributes.optString(SCREEN_VIEW_ID_KEY, "").isBlank()) {
                         attributes.put(SCREEN_VIEW_ID_KEY, screenViewId)
                     }
                 }

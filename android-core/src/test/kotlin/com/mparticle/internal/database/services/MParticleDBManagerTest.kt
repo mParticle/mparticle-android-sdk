@@ -187,7 +187,7 @@ class MParticleDBManagerTest {
         Mockito.`when`(message.sessionId).thenReturn("session-1")
         Mockito.`when`(message.getString("dt")).thenReturn("e")
         Mockito.`when`(message.toString()).thenReturn("{\"dt\":\"e\"}")
-        val stored = ArrayList<BaseMPMessage>()
+        val stored = ArrayList<BaseMPMessage?>()
         MParticleDBManager.setMessageListener(MParticleDBManager.MessageListener { stored.add(it) })
         Mockito.mockConstruction(ContentValues::class.java).use { contentValues ->
             manager.insertMessage("apiKey", message, "plan", 2)
@@ -205,7 +205,7 @@ class MParticleDBManagerTest {
 
     @Test
     fun testInsertMessageWithoutAMessageThrowsBeforeAnyWrite() {
-        val stored = ArrayList<BaseMPMessage>()
+        val stored = ArrayList<BaseMPMessage?>()
         MParticleDBManager.setMessageListener(MParticleDBManager.MessageListener { stored.add(it) })
 
         Assert.assertThrows(NullPointerException::class.java) { manager.insertMessage("apiKey", null, null, null) }
@@ -481,6 +481,37 @@ class MParticleDBManagerTest {
         logger.verify { Logger.error("Not uploading batch due to 'onCreateBatch' handler being empty") }
         Mockito.verify(database).delete("messages", "_id <= ? and mp_id != ?", arrayOf<String?>("12", "0"))
         Mockito.verify(database).setTransactionSuccessful()
+    }
+
+    @Test
+    fun testCreateMessagesForUploadMessageContinuesToNextBatchWhenListenerDropsOne() {
+        val cursor = Mockito.mock(Cursor::class.java)
+        Mockito.`when`(cursor.getColumnIndexOrThrow("_id")).thenReturn(0)
+        Mockito.`when`(cursor.getColumnIndexOrThrow("message")).thenReturn(1)
+        Mockito.`when`(cursor.getColumnIndexOrThrow("session_id")).thenReturn(2)
+        Mockito.`when`(cursor.getColumnIndexOrThrow("mp_id")).thenReturn(3)
+        Mockito.`when`(cursor.getColumnIndexOrThrow("dataplan_id")).thenReturn(4)
+        Mockito.`when`(cursor.getColumnIndexOrThrow("dataplan_version")).thenReturn(5)
+        Mockito.`when`(cursor.moveToNext()).thenReturn(true, true, false)
+        Mockito.`when`(cursor.getInt(0)).thenReturn(12, 13)
+        Mockito.`when`(cursor.getString(1)).thenReturn("{\"dt\":\"e\",\"n\":\"dropped\"}", "{\"dt\":\"e\",\"n\":\"kept\"}")
+        Mockito.`when`(cursor.getString(2)).thenReturn("session-1", "session-2")
+        Mockito.`when`(cursor.getLong(3)).thenReturn(7L, 7L)
+        Mockito.`when`(cursor.isNull(5)).thenReturn(true, true)
+        stubQuery("messages", cursor)
+
+        val options = Mockito.mock(MParticleOptions::class.java)
+        Mockito.`when`(options.batchCreationListener).thenReturn(
+            MParticleOptions.BatchCreationListener { batch ->
+                val name = batch.getJSONArray("msgs").getJSONObject(0).getString("n")
+                if (name == "dropped") null else batch
+            },
+        )
+
+        val upload = createUploads(managerOn(database, options))
+
+        Assert.assertNotNull(upload)
+        Assert.assertEquals("kept", upload!!.getJSONArray("msgs").getJSONObject(0).getString("n"))
     }
 
     @Test

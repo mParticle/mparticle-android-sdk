@@ -52,13 +52,13 @@ class UpgradeVersionTest : BaseTableTest() {
         // test to make sure it doesn't crash when there is an FcmMessages table to delete
         runTest(
             object : SQLiteOpenHelperWrapper {
-                override fun onCreate(database: SQLiteDatabase) {
-                    database.execSQL(CREATE_GCM_MSG_DDL)
+                override fun onCreate(database: SQLiteDatabase?) {
+                    database!!.execSQL(CREATE_GCM_MSG_DDL)
                     helper.onCreate(database)
                 }
 
                 override fun onUpgrade(
-                    database: SQLiteDatabase,
+                    database: SQLiteDatabase?,
                     oldVersion: Int,
                     newVersion: Int,
                 ) {
@@ -66,7 +66,7 @@ class UpgradeVersionTest : BaseTableTest() {
                 }
 
                 override fun onDowngrade(
-                    database: SQLiteDatabase,
+                    database: SQLiteDatabase?,
                     oldVersion: Int,
                     newVersion: Int,
                 ) {
@@ -160,8 +160,8 @@ class UpgradeVersionTest : BaseTableTest() {
     fun testAddMpidColumns() {
         val sqLiteOpenHelperWrapper: SQLiteOpenHelperWrapper =
             object : SQLiteOpenHelperWrapper {
-                override fun onCreate(db: SQLiteDatabase) {
-                    db.execSQL(SessionTableTest.OLD_CREATE_SESSION_DDL)
+                override fun onCreate(db: SQLiteDatabase?) {
+                    db!!.execSQL(SessionTableTest.OLD_CREATE_SESSION_DDL)
                     db.execSQL(MessageTableTest.OLD_NO_MPID_CREATE_MESSAGES_DDL)
                     db.execSQL(BreadcrumbTableTest.OLD_CREATE_BREADCRUMBS_DDL)
                     db.execSQL(ReportingTableTest.OLD_CREATE_REPORTING_DDL)
@@ -169,7 +169,7 @@ class UpgradeVersionTest : BaseTableTest() {
                 }
 
                 override fun onUpgrade(
-                    database: SQLiteDatabase,
+                    database: SQLiteDatabase?,
                     oldVersion: Int,
                     newVersion: Int,
                 ) {
@@ -177,7 +177,7 @@ class UpgradeVersionTest : BaseTableTest() {
                 }
 
                 override fun onDowngrade(
-                    database: SQLiteDatabase,
+                    database: SQLiteDatabase?,
                     oldVersion: Int,
                     newVersion: Int,
                 ) {

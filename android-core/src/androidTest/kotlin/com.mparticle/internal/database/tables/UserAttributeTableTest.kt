@@ -14,18 +14,18 @@ class UserAttributeTableTest : BaseTableTest() {
     fun createTableTest() {
         runTest(
             object : SQLiteOpenHelperWrapper {
-                override fun onCreate(database: SQLiteDatabase) {
-                    database.execSQL(UserAttributesTable.CREATE_USER_ATTRIBUTES_DDL)
+                override fun onCreate(database: SQLiteDatabase?) {
+                    database!!.execSQL(UserAttributesTable.CREATE_USER_ATTRIBUTES_DDL)
                 }
 
                 override fun onUpgrade(
-                    database: SQLiteDatabase,
+                    database: SQLiteDatabase?,
                     oldVersion: Int,
                     newVersion: Int,
                 ) {}
 
                 override fun onDowngrade(
-                    database: SQLiteDatabase,
+                    database: SQLiteDatabase?,
                     oldVersion: Int,
                     newVersion: Int,
                 ) {}

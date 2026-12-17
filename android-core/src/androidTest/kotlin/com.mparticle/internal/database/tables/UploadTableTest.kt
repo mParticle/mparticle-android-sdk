@@ -13,12 +13,12 @@ class UploadTableTest : BaseTableTest() {
     fun createTableTest() {
         runTest(
             object : SQLiteOpenHelperWrapper {
-                override fun onCreate(database: SQLiteDatabase) {
-                    database.execSQL(UploadTable.CREATE_UPLOADS_DDL)
+                override fun onCreate(database: SQLiteDatabase?) {
+                    database!!.execSQL(UploadTable.CREATE_UPLOADS_DDL)
                 }
 
                 override fun onUpgrade(
-                    database: SQLiteDatabase,
+                    database: SQLiteDatabase?,
                     oldVersion: Int,
                     newVersion: Int,
                 ) {
@@ -26,7 +26,7 @@ class UploadTableTest : BaseTableTest() {
                 }
 
                 override fun onDowngrade(
-                    database: SQLiteDatabase,
+                    database: SQLiteDatabase?,
                     oldVersion: Int,
                     newVersion: Int,
                 ) {}

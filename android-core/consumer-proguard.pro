@@ -55,8 +55,8 @@
 -keep,allowshrinking class com.mparticle.internal.listeners.InternalListenerManager {
     *** onKitApiCalled(...);
 }
-# Preserve AppStateManager screen_view_id entry points invoked across core and the Rokt kit.
--keep,allowoptimization class com.mparticle.internal.AppStateManager {
+# Allow shrinking and obfuscation of AppStateManager screen_view_id entry points when unused.
+-keep,allowoptimization,allowshrinking,allowobfuscation class com.mparticle.internal.AppStateManager {
     public java.lang.String getCurrentScreenViewId();
     public java.lang.String reservePendingScreenViewId();
     public java.lang.String mintOrAdoptScreenViewId();

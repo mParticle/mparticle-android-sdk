@@ -14,12 +14,12 @@ class MessageTableTest : BaseTableTest() {
     fun createTableTest() {
         runTest(
             object : SQLiteOpenHelperWrapper {
-                override fun onCreate(database: SQLiteDatabase) {
-                    database.execSQL(MessageTable.CREATE_MESSAGES_DDL)
+                override fun onCreate(database: SQLiteDatabase?) {
+                    database!!.execSQL(MessageTable.CREATE_MESSAGES_DDL)
                 }
 
                 override fun onUpgrade(
-                    database: SQLiteDatabase,
+                    database: SQLiteDatabase?,
                     oldVersion: Int,
                     newVersion: Int,
                 ) {
@@ -27,7 +27,7 @@ class MessageTableTest : BaseTableTest() {
                 }
 
                 override fun onDowngrade(
-                    database: SQLiteDatabase,
+                    database: SQLiteDatabase?,
                     oldVersion: Int,
                     newVersion: Int,
                 ) {}
@@ -40,21 +40,21 @@ class MessageTableTest : BaseTableTest() {
     fun addDataplanColumnsTest() {
         runTest(
             object : SQLiteOpenHelperWrapper {
-                override fun onCreate(database: SQLiteDatabase) {
-                    database.execSQL(OLD_NO_DP_CREATE_MESSAGES_DDL)
+                override fun onCreate(database: SQLiteDatabase?) {
+                    database!!.execSQL(OLD_NO_DP_CREATE_MESSAGES_DDL)
                 }
 
                 override fun onUpgrade(
-                    database: SQLiteDatabase,
+                    database: SQLiteDatabase?,
                     oldVersion: Int,
                     newVersion: Int,
                 ) {
-                    database.execSQL(MessageTable.ADD_DATAPLAN_ID_COLUMN)
+                    database!!.execSQL(MessageTable.ADD_DATAPLAN_ID_COLUMN)
                     database.execSQL(MessageTable.ADD_DATAPLAN_VERSION_COLUMN)
                 }
 
                 override fun onDowngrade(
-                    database: SQLiteDatabase,
+                    database: SQLiteDatabase?,
                     oldVersion: Int,
                     newVersion: Int,
                 ) {}
