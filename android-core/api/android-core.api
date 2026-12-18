@@ -313,6 +313,13 @@ public final class com/mparticle/MParticle$LogLevel : java/lang/Enum {
 	public static fun values ()[Lcom/mparticle/MParticle$LogLevel;
 }
 
+public final class com/mparticle/MParticle$Navigation {
+	public static fun excludeActivities ([Ljava/lang/Class;)V
+	public static fun excludeRoutes ([Ljava/lang/String;)V
+	public static fun track (Landroidx/navigation/NavController;)V
+	public static fun untrack (Landroidx/navigation/NavController;)V
+}
+
 public final class com/mparticle/MParticle$OperatingSystem : java/lang/Enum {
 	public static final field ANDROID Lcom/mparticle/MParticle$OperatingSystem;
 	public static final field FIRE_OS Lcom/mparticle/MParticle$OperatingSystem;

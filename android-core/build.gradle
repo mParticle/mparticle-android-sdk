@@ -136,6 +136,7 @@ dependencies {
     testImplementation 'junit:junit:4.13.2'
     testImplementation files('libs/java-json.jar')
     testImplementation 'org.mockito:mockito-core:5.25.0'
+    testImplementation 'androidx.navigation:navigation-runtime:2.4.0'
     testImplementation project(':testutils')
     testImplementation "org.jetbrains.kotlin:kotlin-stdlib:$kotlin_version"
     testImplementation "org.jetbrains.kotlin:kotlin-test-junit:$kotlin_version"
@@ -143,6 +144,7 @@ dependencies {
     testImplementation "org.jetbrains.kotlinx:kotlinx-coroutines-test:$coroutines_version"
 
     androidTestImplementation project(':testutils')
+    androidTestImplementation 'androidx.navigation:navigation-fragment:2.4.0'
     if (useOrchestrator()) {
         androidTestImplementation 'androidx.test:runner:1.7.0'
         androidTestUtil 'androidx.test:orchestrator:1.6.1'

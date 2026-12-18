@@ -18,6 +18,7 @@ import android.webkit.WebView;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
+import androidx.annotation.RestrictTo;
 
 import com.mparticle.commerce.CommerceEvent;
 import com.mparticle.commerce.Impression;
@@ -33,6 +34,8 @@ import com.mparticle.identity.MParticleUser;
 import com.mparticle.identity.TaskFailureListener;
 import com.mparticle.identity.TaskSuccessListener;
 import com.mparticle.internal.AppStateManager;
+import com.mparticle.internal.AutoScreenSkipList;
+import com.mparticle.internal.AutoScreenTracker;
 import com.mparticle.internal.ConfigManager;
 import com.mparticle.internal.Constants;
 import com.mparticle.internal.Constants.MessageKey;
@@ -123,6 +126,9 @@ public class MParticle {
     protected MParticle() {
     }
 
+    @Nullable
+    private AutoScreenTracker mAutoScreenTracker;
+
     private MParticle(MParticleOptions options) {
         ConfigManager configManager = new ConfigManager(options);
         configManager.setUploadInterval(options.getUploadInterval());
@@ -130,10 +136,13 @@ public class MParticle {
         configManager.setIdentityConnectionTimeout(options.getConnectionTimeout());
         AppStateManager appStateManager = new AppStateManager(options.getContext());
         appStateManager.setConfigManager(configManager);
+        AutoScreenTracker autoScreenTracker = new AutoScreenTracker(options.getContext(), configManager, appStateManager);
+        appStateManager.setAutoScreenTracker(autoScreenTracker);
 
         mAppContext = options.getContext();
         mConfigManager = configManager;
         mAppStateManager = appStateManager;
+        mAutoScreenTracker = autoScreenTracker;
         mDatabaseManager = new MParticleDBManager(mAppContext, options);
         if (options.isUncaughtExceptionLoggingEnabled()) {
             enableUncaughtExceptionLogging();
@@ -755,28 +764,65 @@ public class MParticle {
     }
 
 
+    private enum ScreenLogOrigin {
+        NATIVE_MANUAL,
+        BRIDGE,
+        AUTO
+    }
+
     /**
      * Logs a screen view event.
      *
      * @param screenEvent an event object, the name of the event will be used as the screen name
      */
     public void logScreen(@NonNull MPEvent screenEvent) {
-        MParticle.logRoktApiUsage("LOG_SCREEN");
+        logScreenInternal(screenEvent, ScreenLogOrigin.NATIVE_MANUAL);
+    }
+
+    @Nullable
+    private String logScreenInternal(@NonNull MPEvent screenEvent, @NonNull ScreenLogOrigin origin) {
+        return logScreenInternal(screenEvent, origin, true);
+    }
+
+    @Nullable
+    private String logScreenInternal(@NonNull MPEvent screenEvent, @NonNull ScreenLogOrigin origin, boolean adoptPending) {
+        if (origin != ScreenLogOrigin.AUTO) {
+            MParticle.logRoktApiUsage("LOG_SCREEN");
+        }
         screenEvent.setScreenEvent(true);
         if (MPUtility.isEmpty(screenEvent.getEventName())) {
             Logger.error("screenName is required for logScreen.");
-            return;
+            return null;
         }
         if (screenEvent.getEventName().length() > Constants.LIMIT_ATTR_KEY) {
             Logger.error("The screen name was too long. Discarding event.");
-            return;
+            return null;
         }
         mAppStateManager.ensureActiveSession();
+        boolean willBindScreenViewId = mConfigManager.isEnabled() && !mConfigManager.getOptedOut();
         String screenViewId = null;
         if (screenEvent.getNavigationDirection()) {
             Map<String, String> customAttributes = screenEvent.getCustomAttributeStrings();
             String callerScreenViewId = customAttributes != null ? customAttributes.get("screen_view_id") : null;
-            screenViewId = mAppStateManager.mintOrAdoptScreenViewId(callerScreenViewId);
+            String reusedAutoScreenViewId = null;
+            if (mAutoScreenTracker != null) {
+                if (origin == ScreenLogOrigin.NATIVE_MANUAL) {
+                    reusedAutoScreenViewId = mAutoScreenTracker.onNativeManualScreenLogged(
+                            screenEvent.getEventName(),
+                            callerScreenViewId,
+                            willBindScreenViewId
+                    );
+                } else if (origin == ScreenLogOrigin.BRIDGE) {
+                    mAutoScreenTracker.onBridgeScreenLogged(willBindScreenViewId);
+                }
+            }
+            String effectiveId = !AutoScreenTracker.isBlankScreenViewId(callerScreenViewId)
+                    ? callerScreenViewId
+                    : reusedAutoScreenViewId;
+            screenViewId = mAppStateManager.mintOrAdoptScreenViewId(effectiveId, adoptPending);
+            if (origin == ScreenLogOrigin.BRIDGE && mAutoScreenTracker != null && screenViewId != null) {
+                mAutoScreenTracker.onBridgeScreenViewIdBound(screenViewId);
+            }
         }
         if (mConfigManager.isEnabled() && screenEvent.isShouldUploadEvent()) {
             mMessageManager.logScreen(screenEvent, screenEvent.getNavigationDirection(), screenViewId);
@@ -785,6 +831,7 @@ public class MParticle {
         if (screenEvent.getNavigationDirection()) {
             mKitManager.logScreen(screenEvent);
         }
+        return screenViewId;
     }
 
     /**
@@ -1106,6 +1153,9 @@ public class MParticle {
                 mConfigManager.setOptOut(optOutStatus);
                 if (optOutStatus && mConfigManager.getOptedOut()) {
                     mAppStateManager.clearScreenViewIds();
+                }
+                if (mAutoScreenTracker != null) {
+                    mAutoScreenTracker.onOptOutChanged(optOutStatus);
                 }
 
                 Logger.debug("Set opt-out: " + optOutStatus);
@@ -1474,10 +1524,17 @@ public class MParticle {
                     instance.disableLocationTracking();
                 }
                 instance.mKitManager.reset();
+                if (instance.mAutoScreenTracker != null) {
+                    instance.mAutoScreenTracker.reset(!switchingWorkspaces);
+                } else {
+                    AutoScreenTracker.clearNavigationEntryState();
+                }
                 instance.mAppStateManager.shutdown();
                 instance.mMessageManager.disable();
                 instance.mIdentityApi.Internal().reset();
                 MParticle.setInstance(null);
+            } else {
+                AutoScreenTracker.clearNavigationEntryState();
             }
             MessageManager.destroy();
 
@@ -1485,6 +1542,9 @@ public class MParticle {
             Set<String> prefFiles = new HashSet<String>();
             prefFiles.add(ConfigManager.PREFERENCES_FILE);
             prefFiles.add(Constants.PREFS_FILE);
+            if (!switchingWorkspaces) {
+                prefFiles.add(AutoScreenTracker.MANUAL_LATCH_PREFS_FILE);
+            }
             prefFiles.add(ConfigManager.KIT_CONFIG_PREFERENCES);
             prefFiles.add(ConfigManager.CONFIG_JSON);
             //urban airship kit shared preference file
@@ -2043,6 +2103,122 @@ public class MParticle {
         @NonNull
         public MessageManager getMessageManager() {
             return mMessageManager;
+        }
+
+        @Nullable
+        @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+        public AutoScreenTracker getAutoScreenTracker() {
+            return mAutoScreenTracker;
+        }
+
+        @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+        public void logScreenFromBridge(@NonNull MPEvent screenEvent) {
+            logScreenInternal(screenEvent, ScreenLogOrigin.BRIDGE);
+        }
+
+        @Nullable
+        @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+        public String logAutoScreen(@NonNull String screenName, @Nullable Map<String, String> eventData) {
+            return logAutoScreen(screenName, eventData, true);
+        }
+
+        @Nullable
+        @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+        public String logAutoScreen(@NonNull String screenName, @Nullable Map<String, String> eventData, boolean adoptPending) {
+            if (!mConfigManager.isEnabled() || mConfigManager.getOptedOut()) {
+                return null;
+            }
+            MPEvent event = new MPEvent.Builder(screenName)
+                    .shouldUploadEvent(true)
+                    .customAttributes(eventData)
+                    .build()
+                    .setScreenEvent(true);
+            return logScreenInternal(event, ScreenLogOrigin.AUTO, adoptPending);
+        }
+    }
+
+    /**
+     * Automatic screen tracking helpers for AndroidX Navigation and Activity/route exclusions.
+     *
+     * <p>Automatic screen tracking covers {@link Activity} transitions and destinations managed by
+     * an AndroidX {@link androidx.navigation.NavController} registered via {@link #track}.
+     * AndroidX Navigation integration requires {@code androidx.navigation:navigation-runtime}
+     * 2.4.0 or later at runtime; on older Navigation runtimes, {@link #track} logs a warning and
+     * falls back safely to Activity-only automatic screen tracking without throwing. Apps that
+     * manage raw {@code FragmentManager} transactions without AndroidX Navigation should continue
+     * logging screens manually with {@link MParticle#logScreen(String)}; a manual
+     * {@code logScreen} call trips the native manual-logging latch and disables automatic screen
+     * tracking for the current app version.
+     */
+    public static final class Navigation {
+        private Navigation() {
+        }
+
+        /**
+         * Registers an AndroidX {@link androidx.navigation.NavController} for automatic screen
+         * tracking. Requires {@code androidx.navigation:navigation-runtime} 2.4.0 or later at
+         * runtime; on older Navigation runtimes this method logs a warning and falls back to
+         * Activity-only tracking. Call once when the controller is created (for example in
+         * {@code Activity.onCreate} or when initializing a Navigation host), including before
+         * {@link MParticle#start}. In Jetpack Compose, call this inside a
+         * {@code DisposableEffect} keyed to the {@code NavController} (with {@link #untrack} in
+         * {@code onDispose}) rather than a {@code LaunchedEffect}, so the controller is registered
+         * before the first-frame Activity fallback runs. Calling {@link MParticle#logScreen(String)} manually for raw
+         * {@code FragmentManager} screens trips the native manual-logging latch and turns off
+         * automatic screen tracking for the current app version.
+         *
+         * @param navController the Navigation controller whose destinations should be tracked
+         */
+        public static void track(@NonNull androidx.navigation.NavController navController) {
+            try {
+                com.mparticle.internal.NavigationScreenBridge.track(navController);
+            } catch (LinkageError e) {
+                Logger.warning(
+                        e,
+                        "AndroidX Navigation integration requires androidx.navigation:navigation-runtime 2.4.0 or later; "
+                                + "falling back to Activity-only automatic screen tracking."
+                );
+            }
+        }
+
+        /**
+         * Unregisters a previously tracked AndroidX {@link androidx.navigation.NavController}.
+         * Call when tearing down the Navigation host (for example in {@code onDestroy} or when
+         * detaching a dynamically created controller) to remove the destination listener.
+         *
+         * @param navController the Navigation controller to stop tracking
+         */
+        public static void untrack(@NonNull androidx.navigation.NavController navController) {
+            try {
+                com.mparticle.internal.NavigationScreenBridge.untrack(navController);
+            } catch (LinkageError e) {
+                Logger.warning(
+                        e,
+                        "AndroidX Navigation integration requires androidx.navigation:navigation-runtime 2.4.0 or later; "
+                                + "ignoring untrack."
+                );
+            }
+        }
+
+        /**
+         * Excludes one or more {@link Activity} classes from automatic screen tracking. Works with
+         * or without AndroidX Navigation on the application classpath.
+         *
+         * @param activities the Activity classes to skip during automatic screen tracking
+         */
+        @SafeVarargs
+        public static void excludeActivities(@NonNull Class<? extends Activity>... activities) {
+            AutoScreenSkipList.excludeActivities(activities);
+        }
+
+        /**
+         * Excludes one or more AndroidX Navigation routes (or resolved destination names) from
+         * automatic screen tracking.
+         *
+         * @param routes the route or destination names to skip during automatic screen tracking
+         */
+        public static void excludeRoutes(@NonNull String... routes) {
+            AutoScreenSkipList.excludeRoutes(routes);
         }
     }
 }

@@ -71,6 +71,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
     var mUnitTesting: Boolean = false
     internal var clockOverrideMs: (() -> Long)? = null
     internal var overlayActivityPredicate: ((Activity) -> Boolean)? = null
+    private var mAutoScreenTracker: AutoScreenTracker? = null
     private var mMessageManager: MessageManager? = null
     open var launchUri: Uri? = null
         set
@@ -88,7 +89,9 @@ constructor(context: Context, unitTesting: Boolean = false) {
     private var pausedActivity: WeakReference<Activity>? = null
     private var pendingPausedExplicitScreenViewId: BoundScreenViewId? = null
     private val recreatedActivities: MutableList<WeakReference<Activity>> = ArrayList()
+    private var lastResumedRecreatedActivityRef: WeakReference<Activity>? = null
     private val suppressedPlacementActivities: MutableList<WeakReference<Activity>> = ArrayList()
+    private val earlyManualLogActivities: MutableList<WeakReference<Activity>> = ArrayList()
     private val overlayPartnerBindings: MutableList<OverlayPartnerBinding> = ArrayList()
 
     private class OverlayPartnerBinding(
@@ -126,6 +129,49 @@ constructor(context: Context, unitTesting: Boolean = false) {
 
     fun setMessageManager(manager: MessageManager?) {
         mMessageManager = manager
+    }
+
+    @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+    fun setAutoScreenTracker(tracker: AutoScreenTracker?) {
+        mAutoScreenTracker = tracker
+    }
+
+    internal fun getBoundScreenViewIdForActivity(activity: Activity): String? = synchronized(this) {
+        getBoundScreenViewId(activity)
+    }
+
+    internal fun clearBoundScreenViewIdForActivity(activity: Activity) {
+        synchronized(this) {
+            removeBoundScreenViewId(activity)
+            removeOverlayBindings(activity)
+            if (pendingScreenViewId?.activityRef?.get() === activity) {
+                pendingScreenViewId = null
+            }
+            if (pendingPausedExplicitScreenViewId?.activityRef?.get() === activity) {
+                pendingPausedExplicitScreenViewId = null
+            }
+        }
+    }
+
+    internal fun isOverlayOrNestedOverlayForAutoTracking(activity: Activity): Boolean = synchronized(this) {
+        isOverlayOrNestedOverlay(activity)
+    }
+
+    internal fun isEarlyManualLogRecordedForActivity(activity: Activity): Boolean = synchronized(this) {
+        containsWeakActivity(earlyManualLogActivities, activity)
+    }
+
+    internal fun wasLastResumedActivityRecreated(activity: Activity): Boolean = synchronized(this) {
+        lastResumedRecreatedActivityRef?.get() === activity
+    }
+
+    internal fun carryOverConfigChangeScreenViewId(activity: Activity, screenViewId: String) {
+        synchronized(this) {
+            removeWeakActivity(recreatedActivities, activity)
+            removeWeakActivity(suppressedPlacementActivities, activity)
+            lastPartnerActivityByTask[activity.taskId] = WeakReference(activity)
+            putBoundScreenViewId(activity, screenViewId)
+        }
     }
 
     private val time: Long
@@ -421,6 +467,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
             pendingPausedExplicitScreenViewId = null
             overlayPartnerBindings.clear()
         }
+        mAutoScreenTracker?.onScreenViewIdsCleared()
     }
 
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
@@ -435,7 +482,9 @@ constructor(context: Context, unitTesting: Boolean = false) {
             pausedActivity = null
             pendingPausedExplicitScreenViewId = null
             recreatedActivities.clear()
+            lastResumedRecreatedActivityRef = null
             suppressedPlacementActivities.clear()
+            earlyManualLogActivities.clear()
             overlayPartnerBindings.clear()
         }
     }
@@ -456,6 +505,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
                 pendingScreenViewId = null
             }
         }
+        mAutoScreenTracker?.onScreenViewIdsCleared()
     }
 
     private fun reconcileScreenViewIdsOnActivityResumed(activity: Activity?) {
@@ -515,6 +565,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
             }
             lastPartnerActivityByTask[activity.taskId] = WeakReference(activity)
             val isRecreated = removeWeakActivity(recreatedActivities, activity)
+            lastResumedRecreatedActivityRef = if (isRecreated) WeakReference(activity) else null
             if (isRecreated) {
                 addWeakActivity(suppressedPlacementActivities, activity)
             }
@@ -581,17 +632,24 @@ constructor(context: Context, unitTesting: Boolean = false) {
     @Nullable
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
     @JvmOverloads
-    open fun mintOrAdoptScreenViewId(callerScreenViewId: String? = null): String? = synchronized(this) {
+    open fun mintOrAdoptScreenViewId(callerScreenViewId: String? = null): String? = mintOrAdoptScreenViewId(callerScreenViewId, adoptPending = true)
+
+    @Nullable
+    @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+    open fun mintOrAdoptScreenViewId(callerScreenViewId: String?, adoptPending: Boolean): String? = synchronized(this) {
         if (isScreenViewIdBlockedByConfig()) {
             return null
         }
         val nowMs = time
-        val nonBlankCallerId = callerScreenViewId?.takeIf { it.isNotBlank() && it.length <= Constants.LIMIT_ATTR_VALUE }
+        val nonBlankCallerId = callerScreenViewId?.takeIf {
+            !AutoScreenTracker.isBlankScreenViewId(it) && it.length <= Constants.LIMIT_ATTR_VALUE
+        }
         val activeActivity = currentActivity?.get()
         if (activeActivity == null) {
             val earlyActivity = startingActivity?.get() ?: creatingActivity?.get()
             if (earlyActivity != null) {
                 if (!isOverlayActivity(earlyActivity)) {
+                    addWeakActivity(earlyManualLogActivities, earlyActivity)
                     if (pendingScreenViewId?.activityRef?.get() === earlyActivity) {
                         pendingScreenViewId = null
                     }
@@ -640,7 +698,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
         val resolved =
             if (nonBlankCallerId != null) {
                 nonBlankCallerId
-            } else if (pending != null && isPendingScreenViewIdValid(pending, activeActivity, nowMs)) {
+            } else if (adoptPending && pending != null && isPendingScreenViewIdValid(pending, activeActivity, nowMs)) {
                 pending.id
             } else {
                 UUID.randomUUID().toString()
@@ -784,6 +842,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
                 }
                 instance.Internal().kitManager.onActivityResumed(activity)
             }
+            mAutoScreenTracker?.onActivityResumed(activity)
         } catch (e: Exception) {
             Logger.verbose("Failed while trying to track activity resume: " + e.message)
         }
@@ -820,6 +879,8 @@ constructor(context: Context, unitTesting: Boolean = false) {
                 },
                 ACTIVITY_DELAY,
             )
+
+            mAutoScreenTracker?.onActivityPaused(activity)
 
             val instance = MParticle.getInstance()
             if (instance != null) {
@@ -1061,6 +1122,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
     }
 
     fun onActivityDestroyed(activity: Activity?) {
+        mAutoScreenTracker?.onActivityDestroyed(activity)
         if (activity != null) {
             synchronized(this) {
                 if (creatingActivity?.get() === activity) {
@@ -1077,6 +1139,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
                 }
                 removeWeakActivity(recreatedActivities, activity)
                 removeWeakActivity(suppressedPlacementActivities, activity)
+                removeWeakActivity(earlyManualLogActivities, activity)
                 removeOverlayBindings(activity)
                 removeLastPartnerActivity(activity)
                 removeLastResumedActivity(activity)

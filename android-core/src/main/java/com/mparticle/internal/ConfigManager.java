@@ -62,6 +62,7 @@ public class ConfigManager {
     static final String KEY_SESSION_TIMEOUT = "stl";
     public static final String KEY_FLAGS = "flags";
     public static final String KEY_AUDIENCE_API = "AudienceAPI";
+    static final String KEY_AUTO_LOG_PAGE_VIEW = "AutoLogPageView";
     public static final String VALUE_APP_DEFINED = "appdefined";
     public static final String VALUE_CUE_CATCH = "forcecatch";
     public static final String PREFERENCES_FILE = "mp_preferences";
@@ -94,6 +95,7 @@ public class ConfigManager {
     private volatile UserStorage mUserStorage;
     private String mLogUnhandledExceptions = VALUE_APP_DEFINED;
     private boolean audienceAPIFlag = false;
+    private volatile boolean autoLogPageViewFlag = false;
     private boolean mDeviceBasedConsentEnabled = false;
 
     private boolean mSendOoEvents;
@@ -491,6 +493,7 @@ public class ConfigManager {
 
     public void clearConfig() {
         synchronized (this) {
+            autoLogPageViewFlag = false;
             sPreferences.edit()
                     .remove(CONFIG_JSON)
                     .remove(CONFIG_JSON_TIMESTAMP)
@@ -505,9 +508,10 @@ public class ConfigManager {
                     .apply();
             mHasUnappliedKitConfig = false;
         }
+        notifyAutoScreenTrackerConfigUpdated();
     }
 
-    public synchronized void updateConfig(JSONObject responseJSON) throws JSONException {
+    public void updateConfig(JSONObject responseJSON) throws JSONException {
         updateConfig(responseJSON, null, null);
     }
 
@@ -545,26 +549,48 @@ public class ConfigManager {
         }
     }
 
-    public synchronized void updateConfig(JSONObject responseJSON, String etag, String
+    public void updateConfig(JSONObject responseJSON, String etag, String
             lastModified) throws JSONException {
-        if (responseJSON == null) {
-            responseJSON = new JSONObject();
+        boolean autoLogChanged;
+        synchronized (this) {
+            if (responseJSON == null) {
+                responseJSON = new JSONObject();
+            }
+            JSONArray kitConfig = responseJSON.has(KEY_EMBEDDED_KITS) ? (JSONArray) responseJSON.remove(KEY_EMBEDDED_KITS) : null;
+            JSONArray trustedOut = new JSONArray();
+            JSONArray combinedKitConfig = SideloadedKitsUtils.INSTANCE.combineConfig(
+                    kitConfig,
+                    sideloadedKits,
+                    getTrustedSideloadedConfigArray(),
+                    trustedOut
+            );
+            saveCombinedConfigJson(responseJSON, kitConfig, combinedKitConfig, trustedOut, etag, lastModified, System.currentTimeMillis());
+            autoLogChanged = updateCoreConfig(responseJSON, true);
+            updateKitConfig(combinedKitConfig);
         }
-        JSONArray kitConfig = responseJSON.has(KEY_EMBEDDED_KITS) ? (JSONArray) responseJSON.remove(KEY_EMBEDDED_KITS) : null;
-        JSONArray trustedOut = new JSONArray();
-        JSONArray combinedKitConfig = SideloadedKitsUtils.INSTANCE.combineConfig(
-                kitConfig,
-                sideloadedKits,
-                getTrustedSideloadedConfigArray(),
-                trustedOut
-        );
-        saveCombinedConfigJson(responseJSON, kitConfig, combinedKitConfig, trustedOut, etag, lastModified, System.currentTimeMillis());
-        updateCoreConfig(responseJSON, true);
-        updateKitConfig(combinedKitConfig);
+        if (autoLogChanged) {
+            notifyAutoScreenTrackerConfigUpdated();
+        }
     }
 
-    public synchronized void reloadCoreConfig(JSONObject responseJSON) throws JSONException {
-        updateCoreConfig(responseJSON, false);
+    public void reloadCoreConfig(JSONObject responseJSON) throws JSONException {
+        boolean autoLogChanged;
+        synchronized (this) {
+            autoLogChanged = updateCoreConfig(responseJSON, false);
+        }
+        if (autoLogChanged) {
+            notifyAutoScreenTrackerConfigUpdated();
+        }
+    }
+
+    private void notifyAutoScreenTrackerConfigUpdated() {
+        MParticle mpInstance = MParticle.getInstance();
+        if (mpInstance != null) {
+            AutoScreenTracker tracker = mpInstance.Internal().getAutoScreenTracker();
+            if (tracker != null) {
+                tracker.onConfigUpdated();
+            }
+        }
     }
 
     private synchronized void updateKitConfig(@Nullable JSONArray combinedKitConfigs) {
@@ -577,7 +603,7 @@ public class ConfigManager {
         }
     }
 
-    private synchronized void updateCoreConfig(JSONObject responseJSON, boolean newConfig) throws
+    private synchronized boolean updateCoreConfig(JSONObject responseJSON, boolean newConfig) throws
             JSONException {
         SharedPreferences.Editor editor = sPreferences.edit();
         if (responseJSON.has(KEY_UNHANDLED_EXCEPTIONS)) {
@@ -594,8 +620,11 @@ public class ConfigManager {
             editor.putBoolean(KEY_DIRECT_URL_ROUTING, directUrlRouting);
         }
 
+        boolean nextAutoLogPageView = false;
         if (responseJSON.has(KEY_FLAGS)) {
             JSONObject items = responseJSON.getJSONObject(KEY_FLAGS);
+            Object rawAutoLog = items.opt(KEY_AUTO_LOG_PAGE_VIEW);
+            nextAutoLogPageView = rawAutoLog instanceof String && "True".equals(rawAutoLog);
             if (items.has(KEY_AUDIENCE_API)) {
                 audienceAPIFlag = items.getBoolean(KEY_AUDIENCE_API);
             }
@@ -661,9 +690,12 @@ public class ConfigManager {
                 instance.Internal().getKitManager().updateDataplan(mDataplanOptions);
             }
         }
+        boolean previousAutoLogPageView = autoLogPageViewFlag;
+        autoLogPageViewFlag = nextAutoLogPageView;
         editor.apply();
         applyConfig();
         onConfigLoaded(ConfigType.CORE, newConfig);
+        return previousAutoLogPageView != nextAutoLogPageView;
     }
 
     public String getActiveModuleIds() {
@@ -1504,6 +1536,10 @@ public class ConfigManager {
 
     public boolean isAudienceFeatureFlagEnabled() {
         return audienceAPIFlag;
+    }
+
+    boolean isAutoLogPageViewEnabled() {
+        return autoLogPageViewFlag;
     }
 
     public ConsentState getConsentState(long mpid) {

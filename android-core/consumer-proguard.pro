@@ -106,10 +106,17 @@
 -dontwarn com.google.firebase.messaging.FirebaseMessagingService
 
 # Optional compileOnly androidx.navigation:navigation-runtime (guarded by MParticle.Navigation).
+-dontwarn androidx.lifecycle.Lifecycle
+-dontwarn androidx.lifecycle.Lifecycle$Event
+-dontwarn androidx.lifecycle.Lifecycle$State
+-dontwarn androidx.lifecycle.LifecycleObserver
+-dontwarn androidx.lifecycle.LifecycleEventObserver
+-dontwarn androidx.lifecycle.LifecycleOwner
 -dontwarn androidx.navigation.NavController
 -dontwarn androidx.navigation.NavController$OnDestinationChangedListener
 -dontwarn androidx.navigation.NavDestination
 -dontwarn androidx.navigation.NavBackStackEntry
+-dontwarn androidx.navigation.NavGraph
 -keep,allowshrinking class com.mparticle.MParticle$Navigation {
     public <methods>;
 }

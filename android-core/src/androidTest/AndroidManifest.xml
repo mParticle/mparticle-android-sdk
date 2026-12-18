@@ -22,6 +22,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:exported="true"
+            android:name="com.mparticle.internal.NavHostTestActivity" />
         <service
             android:exported="false"
             android:name="com.mparticle.MPService" />

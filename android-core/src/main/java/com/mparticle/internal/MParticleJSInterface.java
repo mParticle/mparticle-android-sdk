@@ -470,7 +470,10 @@ public class MParticleJSInterface {
 
     //for testing
     protected void logScreen(MPEvent event) {
-        MParticle.getInstance().logScreen(event);
+        MParticle instance = MParticle.getInstance();
+        if (instance != null) {
+            instance.Internal().logScreenFromBridge(event);
+        }
     }
 
     protected CommerceEvent toCommerceEvent(JSONObject jsonObject) {
