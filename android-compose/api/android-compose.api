@@ -1,0 +1,9 @@
+public final class com/mparticle/compose/TrackScreenKt {
+	public static final fun ExcludeFromScreenTracking (Lkotlin/jvm/functions/Function2;Landroidx/compose/runtime/Composer;I)V
+	public static final fun TrackScreen (Ljava/lang/String;Ljava/util/Map;Ljava/lang/Object;Landroidx/compose/runtime/Composer;II)V
+}
+
+public final class com/mparticle/compose/TrackedNavControllerKt {
+	public static final fun rememberTrackedNavController ([Landroidx/navigation/Navigator;Landroidx/compose/runtime/Composer;I)Landroidx/navigation/NavHostController;
+}
+

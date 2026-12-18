@@ -18,6 +18,7 @@ ktlint_code_style = intellij_idea
 max_line_length = 150
 ij_kotlin_allow_trailing_comma = true
 ij_kotlin_allow_trailing_comma_on_call_site = true
+ktlint_function_naming_ignore_when_annotated_with = Composable
 
 # Android default ktlint rules for kits
 # Uses android_studio code style with Android's default standard rules

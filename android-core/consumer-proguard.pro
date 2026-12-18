@@ -120,3 +120,5 @@
 -keep,allowshrinking class com.mparticle.MParticle$Navigation {
     public <methods>;
 }
+-keepnames class androidx.navigation.fragment.FragmentNavigator$Destination
+-keepnames class androidx.navigation.fragment.DialogFragmentNavigator$Destination

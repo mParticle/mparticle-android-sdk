@@ -632,11 +632,22 @@ constructor(context: Context, unitTesting: Boolean = false) {
     @Nullable
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
     @JvmOverloads
-    open fun mintOrAdoptScreenViewId(callerScreenViewId: String? = null): String? = mintOrAdoptScreenViewId(callerScreenViewId, adoptPending = true)
+    open fun mintOrAdoptScreenViewId(callerScreenViewId: String? = null): String? =
+        mintOrAdoptScreenViewId(callerScreenViewId, adoptPending = true, targetActivity = null, preservePending = false)
 
     @Nullable
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
-    open fun mintOrAdoptScreenViewId(callerScreenViewId: String?, adoptPending: Boolean): String? = synchronized(this) {
+    open fun mintOrAdoptScreenViewId(callerScreenViewId: String?, adoptPending: Boolean): String? =
+        mintOrAdoptScreenViewId(callerScreenViewId, adoptPending, targetActivity = null, preservePending = false)
+
+    @Nullable
+    @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+    open fun mintOrAdoptScreenViewId(
+        callerScreenViewId: String?,
+        adoptPending: Boolean,
+        targetActivity: Activity?,
+        preservePending: Boolean = false,
+    ): String? = synchronized(this) {
         if (isScreenViewIdBlockedByConfig()) {
             return null
         }
@@ -644,7 +655,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
         val nonBlankCallerId = callerScreenViewId?.takeIf {
             !AutoScreenTracker.isBlankScreenViewId(it) && it.length <= Constants.LIMIT_ATTR_VALUE
         }
-        val activeActivity = currentActivity?.get()
+        val activeActivity = targetActivity ?: currentActivity?.get()
         if (activeActivity == null) {
             val earlyActivity = startingActivity?.get() ?: creatingActivity?.get()
             if (earlyActivity != null) {
@@ -685,14 +696,23 @@ constructor(context: Context, unitTesting: Boolean = false) {
             return nonBlankCallerId
         }
         removeOverlayBindingForOverlay(activeActivity)
-        val previousPartner = lastPartnerActivityByTask[activeActivity.taskId]?.get()
-        if (previousPartner != null && previousPartner !== activeActivity) {
-            removeBoundScreenViewId(previousPartner)
-            removeWeakActivity(suppressedPlacementActivities, previousPartner)
+        val isTargetCurrent = targetActivity == null || currentActivity?.get() === activeActivity
+        if (isTargetCurrent) {
+            val previousPartner = lastPartnerActivityByTask[activeActivity.taskId]?.get()
+            if (previousPartner != null && previousPartner !== activeActivity) {
+                removeBoundScreenViewId(previousPartner)
+                removeWeakActivity(suppressedPlacementActivities, previousPartner)
+            }
         }
         val pending = pendingScreenViewId
-        pendingScreenViewId = null
-        lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
+        val clearsPending = (!preservePending || adoptPending || nonBlankCallerId != null) &&
+            (isTargetCurrent || pending?.activityRef?.get() === activeActivity)
+        if (clearsPending) {
+            pendingScreenViewId = null
+        }
+        if (isTargetCurrent) {
+            lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
+        }
         removeWeakActivity(suppressedPlacementActivities, activeActivity)
         removeWeakActivity(recreatedActivities, activeActivity)
         val resolved =
@@ -854,6 +874,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
             mLastStoppedTime = AtomicLong(time)
             val wasCurrent = currentActivity != null && activity === currentActivity?.get()
             if (wasCurrent) {
+                mAutoScreenTracker?.flushPendingNavLogsForActivity(activity)
                 currentActivity?.clear()
                 currentActivity = null
             }

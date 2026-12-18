@@ -16,6 +16,8 @@ import java.lang.ref.WeakReference
 import java.util.WeakHashMap
 
 internal object NavigationScreenBridge {
+    private const val FRAGMENT_DESTINATION_CLASS = "androidx.navigation.fragment.FragmentNavigator\$Destination"
+    private const val DIALOG_FRAGMENT_DESTINATION_CLASS = "androidx.navigation.fragment.DialogFragmentNavigator\$Destination"
     private val lock = Any()
     private val dispatchSequence = java.util.concurrent.atomic.AtomicLong(0L)
     private val trackedControllers: WeakHashMap<NavController, TrackedController> = WeakHashMap()
@@ -189,6 +191,8 @@ internal object NavigationScreenBridge {
             controllerId = controllerId,
             deferredPriorBridgeClaimId = deferredPriorBridgeClaimId,
             isDeferredReplay = fromDeferredResume,
+            destinationOwner = entry,
+            requiresExactDestinationOwner = !isFragmentBackedDestination(destination),
             onLogged = advanceEntry,
         )
         if (advanced) {
@@ -569,6 +573,20 @@ internal object NavigationScreenBridge {
             }
         }
     }
+
+    internal fun isFragmentBackedDestination(destination: NavDestination): Boolean {
+        var current: Class<*>? = destination.javaClass
+        while (current != null && current != NavDestination::class.java && current != Any::class.java) {
+            if (isFragmentDestinationClassName(current.name)) {
+                return true
+            }
+            current = current.superclass
+        }
+        return false
+    }
+
+    internal fun isFragmentDestinationClassName(className: String?): Boolean =
+        className == FRAGMENT_DESTINATION_CLASS || className == DIALOG_FRAGMENT_DESTINATION_CLASS
 
     private fun isNavGraphContainer(destination: NavDestination): Boolean = destination is NavGraph
 

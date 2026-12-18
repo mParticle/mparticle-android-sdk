@@ -39,6 +39,10 @@ android {
     lint {
         abortOnError true
     }
+
+    testOptions {
+        unitTests.returnDefaultValues = true
+    }
 }
 
 kotlin {
@@ -53,6 +57,9 @@ dependencies {
     implementation 'androidx.lifecycle:lifecycle-runtime-compose:2.7.0'
 
     testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.mockito:mockito-core:5.25.0'
+    testImplementation 'androidx.navigation:navigation-compose:2.4.0'
+    testImplementation "org.jetbrains.kotlinx:kotlinx-coroutines-test:$coroutines_version"
 }
 
 // Local-only publication for size-report-rokt while Maven Central publishing remains disabled.

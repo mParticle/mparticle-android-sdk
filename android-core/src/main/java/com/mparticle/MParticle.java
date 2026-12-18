@@ -786,6 +786,17 @@ public class MParticle {
 
     @Nullable
     private String logScreenInternal(@NonNull MPEvent screenEvent, @NonNull ScreenLogOrigin origin, boolean adoptPending) {
+        return logScreenInternal(screenEvent, origin, adoptPending, null, false);
+    }
+
+    @Nullable
+    private String logScreenInternal(
+            @NonNull MPEvent screenEvent,
+            @NonNull ScreenLogOrigin origin,
+            boolean adoptPending,
+            @Nullable Activity targetActivity,
+            boolean preservePending
+    ) {
         if (origin != ScreenLogOrigin.AUTO) {
             MParticle.logRoktApiUsage("LOG_SCREEN");
         }
@@ -819,7 +830,9 @@ public class MParticle {
             String effectiveId = !AutoScreenTracker.isBlankScreenViewId(callerScreenViewId)
                     ? callerScreenViewId
                     : reusedAutoScreenViewId;
-            screenViewId = mAppStateManager.mintOrAdoptScreenViewId(effectiveId, adoptPending);
+            screenViewId = (targetActivity != null || preservePending)
+                    ? mAppStateManager.mintOrAdoptScreenViewId(effectiveId, adoptPending, targetActivity, preservePending)
+                    : mAppStateManager.mintOrAdoptScreenViewId(effectiveId, adoptPending);
             if (origin == ScreenLogOrigin.BRIDGE && mAutoScreenTracker != null && screenViewId != null) {
                 mAutoScreenTracker.onBridgeScreenViewIdBound(screenViewId);
             }
@@ -2125,6 +2138,18 @@ public class MParticle {
         @Nullable
         @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
         public String logAutoScreen(@NonNull String screenName, @Nullable Map<String, String> eventData, boolean adoptPending) {
+            return logAutoScreen(screenName, eventData, adoptPending, null, false);
+        }
+
+        @Nullable
+        @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+        public String logAutoScreen(
+                @NonNull String screenName,
+                @Nullable Map<String, String> eventData,
+                boolean adoptPending,
+                @Nullable Activity targetActivity,
+                boolean preservePending
+        ) {
             if (!mConfigManager.isEnabled() || mConfigManager.getOptedOut()) {
                 return null;
             }
@@ -2133,7 +2158,7 @@ public class MParticle {
                     .customAttributes(eventData)
                     .build()
                     .setScreenEvent(true);
-            return logScreenInternal(event, ScreenLogOrigin.AUTO, adoptPending);
+            return logScreenInternal(event, ScreenLogOrigin.AUTO, adoptPending, targetActivity, preservePending);
         }
     }
 

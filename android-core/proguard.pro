@@ -147,6 +147,21 @@
 -keep class com.mparticle.internal.PushRegistrationHelper { *; }
 -keep class com.mparticle.internal.PushRegistrationHelper$PushRegistration { *; }
 -keep class com.mparticle.internal.PushRegistrationHelper$Companion { *; }
+-keep class com.mparticle.internal.AutoScreenTracker {
+    public static final com.mparticle.internal.AutoScreenTracker$Companion Companion;
+    public static void registerComposeScreenClaim(...);
+    public static void unregisterComposeScreenClaim(...);
+    public static void registerComposeScreenExclusion(...);
+    public static void unregisterComposeScreenExclusion(...);
+}
+-keep class com.mparticle.internal.AutoScreenTracker$Companion {
+    public void registerComposeScreenClaim(...);
+    public void registerComposeScreenClaim$default(...);
+    public void unregisterComposeScreenClaim(...);
+    public void registerComposeScreenExclusion(...);
+    public void registerComposeScreenExclusion$default(...);
+    public void unregisterComposeScreenExclusion(...);
+}
 -keep class com.mparticle.internal.MParticleJSInterface { *; }
 -keep class com.mparticle.internal.Logger { *; }
 -keep class com.mparticle.internal.Logger$* { *; }

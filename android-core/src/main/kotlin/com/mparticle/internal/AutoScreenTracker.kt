@@ -1,11 +1,14 @@
 package com.mparticle.internal
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Choreographer
 import android.view.View
 import androidx.annotation.RestrictTo
 import com.mparticle.MParticle
@@ -24,9 +27,15 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
     private var pendingActivityRef: WeakReference<Activity>? = null
     private var pendingDecorViewRef: WeakReference<View>? = null
     private var pendingDecorGateRunnable: Runnable? = null
+    private var pendingNavLogRunnable: Runnable? = null
+    private var pendingNavChoreographerCallback: Choreographer.FrameCallback? = null
+    private var pendingNavHopRunnable: Runnable? = null
+    private val pendingNavLogs: MutableList<PendingNavLog> = ArrayList()
     private var pendingConfigUpdateRunnable: Runnable? = null
     private val autoLoggedVisits: MutableList<AutoActivityVisit> = ArrayList()
     private val bridgeOwnedClaims: MutableList<BridgeActivityClaim> = ArrayList()
+    private val composeScreenClaims: MutableList<ComposeScreenClaim> = ArrayList()
+    private val composeScreenExclusions: MutableList<ComposeScreenExclusion> = ArrayList()
     private val pendingNavigationDestinations: MutableList<PendingNavigationDestination> = ArrayList()
     private var pendingConfigChangeVisit: PendingConfigChangeVisit? = null
     private var lastPausedActiveVisit: SkippedInterstitialReturnVisit? = null
@@ -39,6 +48,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
     internal var mainThreadCanceller: ((Runnable) -> Unit)? = null
     internal var frameScheduler: ((Runnable) -> Unit)? = null
     internal var frameCanceller: ((Runnable) -> Unit)? = null
+    internal var choreographerProvider: (() -> Choreographer?)? = null
     internal var clockOverrideMs: (() -> Long)? = null
     internal var appVersionProvider: (() -> String?)? = null
 
@@ -68,12 +78,52 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         val controllerId: Int = 0,
     )
 
+    private class ComposeScreenClaim(
+        val claimToken: Any,
+        val controllerId: Int,
+        val activityRef: WeakReference<Activity>?,
+        val screenName: String,
+        val attributesProvider: () -> Map<String, String>?,
+        val claimIdentity: String,
+        var logged: Boolean = false,
+        var screenViewId: String? = null,
+        var supersededControllerId: Int = 0,
+        var supersededNavVisit: Boolean = false,
+    ) {
+        fun readAttributes(): Map<String, String>? = attributesProvider()?.takeIf { it.isNotEmpty() }?.let { HashMap(it) }
+    }
+
+    private class ComposeScreenExclusion(val exclusionToken: Any, val activityRef: WeakReference<Activity>?)
+
+    init {
+        adoptRegisteredComposeState()
+    }
+
     private class PendingNavigationDestination(
         val activityRef: WeakReference<Activity>,
         val controllerId: Int,
         val screenName: String,
         val destinationIdentity: String,
         val onLogged: (() -> Unit)? = null,
+    )
+
+    private class PendingNavLog(
+        val activityRef: WeakReference<Activity>,
+        val controllerId: Int,
+        val screenName: String,
+        val destinationIdentity: String,
+        val onLogged: (() -> Unit)? = null,
+        val destinationOwnerRef: WeakReference<Any>? = null,
+        val requiresExactDestinationOwner: Boolean = true,
+        val displacedVisit: AutoActivityVisit? = null,
+        val displacedBridgeClaim: BridgeActivityClaim? = null,
+    )
+
+    private class CancelledNavLogs(
+        val callbacks: List<() -> Unit>,
+        val displacedVisit: AutoActivityVisit?,
+        val displacedBridgeClaim: BridgeActivityClaim?,
+        val removedAny: Boolean = false,
     )
 
     private class PendingConfigChangeVisit(
@@ -194,6 +244,107 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             if (existing == null || existing === activity) {
                 iterator.remove()
             }
+        }
+    }
+
+    private fun adoptRegisteredComposeState() {
+        val (claimsSnapshot, exclusionsSnapshot) = snapshotRegisteredComposeState()
+        if (claimsSnapshot.isEmpty() && exclusionsSnapshot.isEmpty()) {
+            return
+        }
+        synchronized(this) {
+            for (entry in exclusionsSnapshot) {
+                if (composeScreenExclusions.none { it.exclusionToken === entry.exclusionToken }) {
+                    composeScreenExclusions.add(
+                        ComposeScreenExclusion(
+                            exclusionToken = entry.exclusionToken,
+                            activityRef = entry.activityRef,
+                        ),
+                    )
+                }
+            }
+            for (entry in claimsSnapshot) {
+                if (composeScreenClaims.none { it.claimToken === entry.claimToken }) {
+                    composeScreenClaims.add(
+                        ComposeScreenClaim(
+                            claimToken = entry.claimToken,
+                            controllerId = entry.controllerId,
+                            activityRef = entry.activityRef,
+                            screenName = entry.screenName,
+                            attributesProvider = entry.attributesProvider,
+                            claimIdentity = entry.claimIdentity,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun pruneComposeClaimsLocked() {
+        val iterator = composeScreenClaims.iterator()
+        while (iterator.hasNext()) {
+            val claim = iterator.next()
+            if (claim.activityRef != null && claim.activityRef.get() == null) {
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun pruneComposeExclusionsLocked() {
+        val iterator = composeScreenExclusions.iterator()
+        while (iterator.hasNext()) {
+            val exclusion = iterator.next()
+            if (exclusion.activityRef != null && exclusion.activityRef.get() == null) {
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun hasActiveComposeExclusionForActivityLocked(activity: Activity): Boolean {
+        pruneComposeExclusionsLocked()
+        return composeScreenExclusions.any { it.activityRef?.get() === activity }
+    }
+
+    private fun removeComposeExclusionsForActivityLocked(activity: Activity) {
+        val iterator = composeScreenExclusions.iterator()
+        while (iterator.hasNext()) {
+            val ref = iterator.next().activityRef
+            if (ref != null && (ref.get() == null || ref.get() === activity)) {
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun findActiveComposeClaimForActivityLocked(activity: Activity): ComposeScreenClaim? {
+        pruneComposeClaimsLocked()
+        var found: ComposeScreenClaim? = null
+        for (claim in composeScreenClaims) {
+            if (claim.activityRef?.get() === activity) {
+                found = claim
+            }
+        }
+        return found
+    }
+
+    private fun hasActiveComposeClaimForActivityLocked(activity: Activity): Boolean = findActiveComposeClaimForActivityLocked(activity) != null
+
+    private fun removeComposeClaimsForActivityLocked(activity: Activity) {
+        val iterator = composeScreenClaims.iterator()
+        while (iterator.hasNext()) {
+            val ref = iterator.next().activityRef
+            if (ref != null && (ref.get() == null || ref.get() === activity)) {
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun resetComposeClaimLoggedStateLocked() {
+        pruneComposeClaimsLocked()
+        for (claim in composeScreenClaims) {
+            claim.logged = false
+            claim.screenViewId = null
+            claim.supersededControllerId = 0
+            claim.supersededNavVisit = false
         }
     }
 
@@ -333,6 +484,288 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         } else {
             mainHandler?.removeCallbacks(pending)
         }
+    }
+
+    private fun hasPendingNavLogForActivityLocked(activity: Activity): Boolean = pendingNavLogs.any { it.activityRef.get() === activity }
+
+    private fun cancelPendingNavScheduleLocked(pending: Runnable) {
+        val choreographerCallback = pendingNavChoreographerCallback
+        pendingNavChoreographerCallback = null
+        if (choreographerCallback != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN) {
+            try {
+                resolveChoreographer()?.removeFrameCallback(choreographerCallback)
+            } catch (_: RuntimeException) {
+                // Ignore when called off a Looper thread or in JVM unit tests.
+            }
+        }
+        val hopRunnable = pendingNavHopRunnable
+        pendingNavHopRunnable = null
+        if (hopRunnable != null) {
+            mainHandler?.removeCallbacks(hopRunnable)
+        }
+        val canceller = frameCanceller
+        if (canceller != null) {
+            canceller(pending)
+        } else {
+            mainHandler?.removeCallbacks(pending)
+        }
+    }
+
+    private fun cancelPendingNavLogLocked(onlyForActivity: Activity? = null, onlyForControllerId: Int = 0): CancelledNavLogs {
+        if (pendingNavLogs.isEmpty() && pendingNavLogRunnable == null) {
+            return CancelledNavLogs(emptyList(), null, null)
+        }
+        val callbacks = ArrayList<() -> Unit>()
+        var displacedVisit: AutoActivityVisit? = null
+        var displacedBridgeClaim: BridgeActivityClaim? = null
+        var removedAny = false
+        val iterator = pendingNavLogs.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            val entryActivity = entry.activityRef.get()
+            val matchesActivity = onlyForActivity == null || entryActivity == null || entryActivity === onlyForActivity
+            val matchesController = onlyForControllerId == 0 || entry.controllerId == onlyForControllerId
+            if (matchesActivity && matchesController) {
+                if (entryActivity != null) {
+                    removedAny = true
+                    entry.onLogged?.let { callbacks.add(it) }
+                    if (displacedVisit == null && entry.displacedVisit != null) {
+                        displacedVisit = entry.displacedVisit
+                    }
+                    if (displacedBridgeClaim == null && entry.displacedBridgeClaim != null) {
+                        displacedBridgeClaim = entry.displacedBridgeClaim
+                    }
+                }
+                iterator.remove()
+            }
+        }
+        if (pendingNavLogs.isEmpty()) {
+            val pending = pendingNavLogRunnable
+            if (pending != null) {
+                pendingNavLogRunnable = null
+                cancelPendingNavScheduleLocked(pending)
+            }
+        }
+        return CancelledNavLogs(callbacks, displacedVisit, displacedBridgeClaim, removedAny)
+    }
+
+    private fun drainPendingNavLogsLocked(onlyForActivity: Activity? = null, onlyForControllerId: Int = 0): List<PendingNavLog> {
+        if (pendingNavLogs.isEmpty()) {
+            return emptyList()
+        }
+        val drained = ArrayList<PendingNavLog>()
+        val iterator = pendingNavLogs.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            val entryActivity = entry.activityRef.get()
+            val matchesActivity = onlyForActivity == null || entryActivity == null || entryActivity === onlyForActivity
+            val matchesController = onlyForControllerId == 0 || entry.controllerId == onlyForControllerId
+            if (matchesActivity && matchesController) {
+                if (entryActivity != null) {
+                    drained.add(entry)
+                }
+                iterator.remove()
+            }
+        }
+        if (pendingNavLogs.isEmpty()) {
+            val pending = pendingNavLogRunnable
+            if (pending != null) {
+                pendingNavLogRunnable = null
+                cancelPendingNavScheduleLocked(pending)
+            }
+        }
+        return drained
+    }
+
+    internal fun flushPendingNavLogsForActivity(activity: Activity?) {
+        if (activity != null) {
+            flushPendingNavLogs(onlyForActivity = activity, allowFinishing = true)
+        }
+    }
+
+    private fun flushPendingNavLogs(onlyForActivity: Activity? = null, onlyForControllerId: Int = 0, allowFinishing: Boolean = false) {
+        val (drained, hasRemainingForActivity) = synchronized(this) {
+            val list = drainPendingNavLogsLocked(onlyForActivity = onlyForActivity, onlyForControllerId = onlyForControllerId)
+            val remaining = onlyForActivity != null && hasPendingNavLogForActivityLocked(onlyForActivity)
+            list to remaining
+        }
+        if (drained.isNotEmpty()) {
+            flushPendingNavLogEntries(
+                drained,
+                allowAdoptPendingOnLast = !hasRemainingForActivity,
+                allowFinishing = allowFinishing,
+                preservePendingOnNonAdopt = true,
+            )
+        }
+    }
+
+    private fun matchesPendingNavOwner(activity: Activity, entry: PendingNavLog, owner: Any?): Boolean {
+        val ownerRef = entry.destinationOwnerRef
+        if (ownerRef == null) {
+            return owner == null
+        }
+        val entryOwner = ownerRef.get() ?: return false
+        if (owner == null) {
+            return false
+        }
+        if (entryOwner === owner) {
+            return true
+        }
+        if (entry.requiresExactDestinationOwner || owner === activity) {
+            return false
+        }
+        // Fragment-backed destinations (FragmentNavigator / DialogFragmentNavigator) do not install
+        // the NavBackStackEntry as LocalLifecycleOwner; inside a Fragment's ComposeView the owner
+        // is FragmentViewLifecycleOwner. Reject another NavBackStackEntry while letting a
+        // Fragment/view LifecycleOwner supersede the queued route.
+        if (entryOwner.javaClass != Any::class.java && entryOwner.javaClass.isInstance(owner)) {
+            return false
+        }
+        return true
+    }
+
+    private fun popPendingNavLogsForComposeLocked(activity: Activity, owner: Any?): Pair<List<PendingNavLog>, (() -> Unit)?> {
+        var lastIndex = -1
+        for (i in pendingNavLogs.indices) {
+            if (pendingNavLogs[i].activityRef.get() === activity) {
+                lastIndex = i
+            }
+        }
+        if (lastIndex < 0) {
+            return emptyList<PendingNavLog>() to null
+        }
+        if (!matchesPendingNavOwner(activity, pendingNavLogs[lastIndex], owner)) {
+            return emptyList<PendingNavLog>() to null
+        }
+        val supersededOnLogged = pendingNavLogs.removeAt(lastIndex).onLogged
+        val toFlush = ArrayList<PendingNavLog>()
+        val iterator = pendingNavLogs.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.activityRef.get() === activity) {
+                toFlush.add(entry)
+                iterator.remove()
+            }
+        }
+        if (pendingNavLogs.isEmpty()) {
+            val pending = pendingNavLogRunnable
+            if (pending != null) {
+                pendingNavLogRunnable = null
+                cancelPendingNavScheduleLocked(pending)
+            }
+        }
+        return toFlush to supersededOnLogged
+    }
+
+    private fun resolveChoreographer(): Choreographer? {
+        val provider = choreographerProvider
+        if (provider != null) {
+            return provider()
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.JELLY_BEAN) {
+            return null
+        }
+        val mainLooper = Looper.getMainLooper() ?: return null
+        if (Looper.myLooper() !== mainLooper) {
+            return null
+        }
+        return Choreographer.getInstance()
+    }
+
+    private fun scheduleNavChoreographer(runnable: Runnable): Boolean {
+        val choreographer = try {
+            resolveChoreographer()
+        } catch (_: RuntimeException) {
+            null
+        } ?: return false
+        lateinit var callback: Choreographer.FrameCallback
+        callback = Choreographer.FrameCallback {
+            val shouldPost = synchronized(this) {
+                if (pendingNavChoreographerCallback === callback) {
+                    pendingNavChoreographerCallback = null
+                }
+                pendingNavLogRunnable === runnable
+            }
+            if (shouldPost) {
+                getOrCreateHandler().post(runnable)
+            }
+        }
+        val shouldSchedule = synchronized(this) {
+            if (pendingNavLogRunnable !== runnable) {
+                false
+            } else {
+                pendingNavChoreographerCallback = callback
+                true
+            }
+        }
+        if (!shouldSchedule) {
+            return true
+        }
+        return try {
+            postChoreographerFrameCallback(choreographer, callback)
+            true
+        } catch (_: RuntimeException) {
+            synchronized(this) {
+                if (pendingNavChoreographerCallback === callback) {
+                    pendingNavChoreographerCallback = null
+                }
+            }
+            false
+        }
+    }
+
+    // Production callers only obtain a Choreographer via resolveChoreographer() on API 16+;
+    // JVM unit tests inject choreographerProvider while Build.VERSION.SDK_INT == 0.
+    @SuppressLint("NewApi")
+    private fun postChoreographerFrameCallback(choreographer: Choreographer, callback: Choreographer.FrameCallback) {
+        choreographer.postFrameCallback(callback)
+    }
+
+    private fun postNavNextFrame(runnable: Runnable) {
+        val scheduler = frameScheduler
+        if (scheduler != null) {
+            scheduler(runnable)
+            return
+        }
+        if (scheduleNavChoreographer(runnable)) {
+            return
+        }
+        val mainLooper = try {
+            Looper.getMainLooper()
+        } catch (_: RuntimeException) {
+            null
+        }
+        if (choreographerProvider == null && mainLooper != null && Looper.myLooper() !== mainLooper) {
+            lateinit var hop: Runnable
+            hop = Runnable {
+                val stillPending = synchronized(this) {
+                    if (pendingNavHopRunnable === hop) {
+                        pendingNavHopRunnable = null
+                    }
+                    pendingNavLogRunnable === runnable
+                }
+                if (stillPending && !scheduleNavChoreographer(runnable)) {
+                    getOrCreateHandler().postDelayed(runnable, ONE_FRAME_DELAY_MS)
+                }
+            }
+            val shouldHop = synchronized(this) {
+                if (pendingNavLogRunnable !== runnable) {
+                    false
+                } else {
+                    pendingNavHopRunnable = hop
+                    true
+                }
+            }
+            if (shouldHop) {
+                getOrCreateHandler().post(hop)
+            }
+            return
+        }
+        val stillPending = synchronized(this) { pendingNavLogRunnable === runnable }
+        if (!stillPending) {
+            return
+        }
+        getOrCreateHandler().postDelayed(runnable, ONE_FRAME_DELAY_MS)
     }
 
     private fun cancelPendingConfigUpdateLocked() {
@@ -490,7 +923,8 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
     }
 
     private fun isActivitySkipped(activity: Activity): Boolean = appStateManager.isOverlayOrNestedOverlayForAutoTracking(activity) ||
-        AutoScreenSkipList.shouldSkipActivity(activity)
+        AutoScreenSkipList.shouldSkipActivity(activity) ||
+        hasActiveComposeExclusionForActivityLocked(activity)
 
     private fun getActiveAutoLoggedVisitLocked(activity: Activity): AutoActivityVisit? {
         val visit = getAutoLoggedVisitLocked(activity) ?: return null
@@ -530,6 +964,9 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         if (activity == null) {
             return
         }
+        if (configManager.isAutoLogPageViewEnabled) {
+            flushPendingNavLogs(onlyForActivity = activity)
+        }
         val controllerState = if (configManager.isAutoLogPageViewEnabled) {
             querySingleNavigationController(activity)
         } else {
@@ -537,23 +974,27 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         }
         var clearNavEntries = false
         var navToLog: PendingNavigationDestination? = null
+        var composeClaimToLog: ComposeScreenClaim? = null
         var carriedOverNavCallback: (() -> Unit)? = null
         var fallbackDelayMs = ONE_FRAME_DELAY_MS
         val runnableToSchedule: Runnable? = synchronized(this) {
             cancelPendingConfigUpdateLocked()
             if (!configManager.isAutoLogPageViewEnabled) {
                 cancelPendingActivityLocked()
+                cancelPendingNavLogLocked()
                 pendingConfigChangeVisit = null
                 lastPausedActiveVisit = null
                 skippedInterstitialReturnVisit = null
                 clearAllAutoBoundVisitsLocked()
                 pruneStaleBridgeClaimsLocked()
+                resetComposeClaimLoggedStateLocked()
                 pendingNavigationDestinations.clear()
                 clearNavEntries = true
                 return@synchronized null
             }
             ensureManualLatchSynced()
             cancelPendingActivityLocked()
+            cancelPendingNavLogLocked(onlyForActivity = activity)
             if (isActivitySkipped(activity)) {
                 if (isTrackingPermitted() && !manualScreenLoggingDetected) {
                     val paused = lastPausedActiveVisit
@@ -586,6 +1027,8 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 SingleControllerState.None -> rawQueued?.takeIf { it.controllerId == 0 }
             }
 
+            val activeComposeClaim = findActiveComposeClaimForActivityLocked(activity)
+
             // Configuration-change carry-over: keep visit ID only when auto-tracking is permitted,
             // manual latch is not set, and the restored destination matches.
             val configChange = pendingConfigChangeVisit
@@ -613,18 +1056,18 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     } else {
                         val currentNavIdentity = queuedNav?.destinationIdentity
                             ?: (controllerState as? SingleControllerState.Destination)?.destinationIdentity
+                            ?: activeComposeClaim?.claimIdentity
                         if (
                             configChange.destinationIdentity != null &&
                             currentNavIdentity == null &&
                             queuedNav == null &&
                             controllerState is SingleControllerState.None
                         ) {
-                            // Compose Navigation creates and tracks its NavController during the first
-                            // traversal after onActivityResumed; retain the pending visit until TTL so
-                            // onNavigationDestinationChanged can carry it over, and schedule the
-                            // Activity fallback right after TTL in case no controller attaches.
+                            // Compose Navigation or TrackScreen may claim during the first traversal
+                            // after onActivityResumed; retain the pending visit until TTL and schedule
+                            // a bounded fallback for the remaining TTL + 1 ms if no claim arrives.
                             configChange.resumedActivityRef = WeakReference(activity)
-                            fallbackDelayMs = CONFIG_CHANGE_TTL_MS + 1L
+                            fallbackDelayMs = (CONFIG_CHANGE_TTL_MS - elapsed).coerceAtLeast(0L) + 2L
                         } else {
                             pendingConfigChangeVisit = null
                             val canCarryOver = when {
@@ -639,9 +1082,19 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                                 carriedOverNavCallback = queuedNav?.onLogged
                                     ?: (controllerState as? SingleControllerState.Destination)?.onLogged
                                 appStateManager.carryOverConfigChangeScreenViewId(activity, configChange.screenViewId)
+                                val composeMatched =
+                                    queuedNav == null &&
+                                        controllerState !is SingleControllerState.Destination &&
+                                        activeComposeClaim != null &&
+                                        activeComposeClaim.claimIdentity == configChange.destinationIdentity
                                 val carriedControllerId = queuedNav?.controllerId
                                     ?: (controllerState as? SingleControllerState.Destination)?.controllerId
+                                    ?: (if (composeMatched) activeComposeClaim?.controllerId else null)
                                     ?: configChange.controllerId
+                                if (composeMatched) {
+                                    activeComposeClaim?.logged = true
+                                    activeComposeClaim?.screenViewId = configChange.screenViewId
+                                }
                                 if (configChange.isBridgeClaim) {
                                     putBridgeClaimLocked(
                                         activity,
@@ -654,7 +1107,9 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                                         WeakReference(activity),
                                         configChange.screenViewId,
                                         configChange.destinationIdentity,
-                                        queuedNav?.screenName ?: configChange.screenName,
+                                        queuedNav?.screenName
+                                            ?: (if (composeMatched) activeComposeClaim?.screenName else null)
+                                            ?: configChange.screenName,
                                         carriedControllerId,
                                     )
                                     putAutoLoggedVisitLocked(visit)
@@ -696,6 +1151,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             ) {
                 val currentNavIdentity = queuedNav?.destinationIdentity
                     ?: (controllerState as? SingleControllerState.Destination)?.destinationIdentity
+                    ?: activeComposeClaim?.claimIdentity
                 val canRestoreSkippedReturn = when {
                     queuedNav != null ->
                         skippedReturn.destinationIdentity != null &&
@@ -708,9 +1164,19 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     carriedOverNavCallback = queuedNav?.onLogged
                         ?: (controllerState as? SingleControllerState.Destination)?.onLogged
                     appStateManager.carryOverConfigChangeScreenViewId(activity, skippedReturn.screenViewId)
+                    val composeMatched =
+                        queuedNav == null &&
+                            controllerState !is SingleControllerState.Destination &&
+                            activeComposeClaim != null &&
+                            activeComposeClaim.claimIdentity == skippedReturn.destinationIdentity
                     val restoredControllerId = queuedNav?.controllerId
                         ?: (controllerState as? SingleControllerState.Destination)?.controllerId
+                        ?: (if (composeMatched) activeComposeClaim?.controllerId else null)
                         ?: skippedReturn.controllerId
+                    if (composeMatched) {
+                        activeComposeClaim?.logged = true
+                        activeComposeClaim?.screenViewId = skippedReturn.screenViewId
+                    }
                     if (skippedReturn.isBridgeClaim) {
                         putBridgeClaimLocked(
                             activity,
@@ -723,7 +1189,9 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                             WeakReference(activity),
                             skippedReturn.screenViewId,
                             skippedReturn.destinationIdentity,
-                            queuedNav?.screenName ?: skippedReturn.screenName,
+                            queuedNav?.screenName
+                                ?: (if (composeMatched) activeComposeClaim?.screenName else null)
+                                ?: skippedReturn.screenName,
                             restoredControllerId,
                         )
                         putAutoLoggedVisitLocked(visit)
@@ -751,6 +1219,33 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 }
             }
 
+            val activeVisit = getActiveAutoLoggedVisitLocked(activity)
+            val navOwnsActiveVisit = activeComposeClaim != null &&
+                activeComposeClaim.logged &&
+                activeVisit != null &&
+                activeVisit.controllerId != activeComposeClaim.controllerId &&
+                activeVisit.controllerId != 0 &&
+                (queuedNav != null || controllerState is SingleControllerState.Destination)
+
+            if (activeComposeClaim != null && !navOwnsActiveVisit) {
+                if (controllerState is SingleControllerState.Suppressed) {
+                    clearAutoBoundVisitLocked(activity)
+                    return@synchronized null
+                }
+                if (hasActiveBridgeClaimLocked(activity)) {
+                    return@synchronized null
+                }
+                val liveBoundId = appStateManager.getBoundScreenViewIdForActivity(activity)
+                val stillBound = activeComposeClaim.logged &&
+                    activeComposeClaim.screenViewId != null &&
+                    liveBoundId == activeComposeClaim.screenViewId
+                if (stillBound) {
+                    return@synchronized null
+                }
+                composeClaimToLog = activeComposeClaim
+                return@synchronized null
+            }
+
             if (queuedNav != null) {
                 if (AutoScreenSkipList.isRouteExcluded(queuedNav.screenName)) {
                     clearAutoBoundVisitLocked(activity)
@@ -760,7 +1255,6 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 return@synchronized null
             }
 
-            val activeVisit = getActiveAutoLoggedVisitLocked(activity)
             when (controllerState) {
                 is SingleControllerState.Suppressed -> {
                     clearAutoBoundVisitLocked(activity)
@@ -809,6 +1303,12 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
 
         carriedOverNavCallback?.invoke()
 
+        composeClaimToLog?.let { claim ->
+            val adoptPending = synchronized(this) { getActiveAutoLoggedVisitLocked(activity) == null }
+            logComposeClaimNow(activity, claim, adoptPending = adoptPending)
+            return
+        }
+
         navToLog?.let { nav ->
             val screenViewId = logAutoScreenEvent(nav.screenName, adoptPending = false)
             if (screenViewId != null) {
@@ -847,7 +1347,12 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             if (act.isFinishing || appStateManager.currentActivity?.get() !== act) {
                 return
             }
-            if (isActivitySkipped(act) || getActiveAutoLoggedVisitLocked(act) != null || hasActiveBridgeClaimLocked(act)) {
+            if (
+                isActivitySkipped(act) ||
+                getActiveAutoLoggedVisitLocked(act) != null ||
+                hasActiveBridgeClaimLocked(act) ||
+                hasActiveComposeClaimForActivityLocked(act)
+            ) {
                 return
             }
             act
@@ -936,20 +1441,94 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         }
     }
 
-    private fun logAutoScreenEvent(screenName: String, adoptPending: Boolean = true): String? {
+    private fun logAutoScreenEvent(
+        screenName: String,
+        adoptPending: Boolean = true,
+        customAttributes: Map<String, String>? = null,
+        includeAutoPageViewAttribute: Boolean = true,
+        targetActivity: Activity? = null,
+        preservePending: Boolean = false,
+    ): String? {
         val instance = MParticle.getInstance() ?: return null
         if (instance.Internal().autoScreenTracker !== this) {
             return null
         }
-        val attrs = HashMap<String, String>(1)
-        attrs[IS_AUTO_PAGE_VIEW_KEY] = IS_AUTO_PAGE_VIEW_VALUE
-        return instance.Internal().logAutoScreen(screenName, attrs, adoptPending)
+        val attrs: MutableMap<String, String>? = if (includeAutoPageViewAttribute) {
+            HashMap<String, String>((customAttributes?.size ?: 0) + 1).apply {
+                if (customAttributes != null) {
+                    putAll(customAttributes)
+                }
+                this[IS_AUTO_PAGE_VIEW_KEY] = IS_AUTO_PAGE_VIEW_VALUE
+            }
+        } else {
+            customAttributes
+                ?.filterKeys { it != IS_AUTO_PAGE_VIEW_KEY }
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { HashMap(it) }
+        }
+        return if (targetActivity != null || preservePending) {
+            instance.Internal().logAutoScreen(screenName, attrs, adoptPending, targetActivity, preservePending)
+        } else {
+            instance.Internal().logAutoScreen(screenName, attrs, adoptPending)
+        }
+    }
+
+    private fun logComposeClaimNow(
+        activity: Activity?,
+        claim: ComposeScreenClaim,
+        adoptPending: Boolean,
+        preservePending: Boolean = false,
+    ): Boolean {
+        val supersededVisit = activity?.let { target ->
+            synchronized(this) {
+                getActiveAutoLoggedVisitLocked(target)?.takeIf { it.controllerId != claim.controllerId }
+            }
+        }
+        val attrs = claim.readAttributes()
+        val screenViewId = logAutoScreenEvent(
+            screenName = claim.screenName,
+            adoptPending = adoptPending,
+            customAttributes = attrs,
+            includeAutoPageViewAttribute = false,
+            preservePending = preservePending,
+        )
+        if (screenViewId != null) {
+            synchronized(this) {
+                if (composeScreenClaims.any { it === claim }) {
+                    if (supersededVisit != null) {
+                        claim.supersededControllerId = supersededVisit.controllerId
+                        claim.supersededNavVisit = supersededVisit.controllerId != 0 &&
+                            supersededVisit.destinationIdentity != null &&
+                            !supersededVisit.destinationIdentity.startsWith(COMPOSE_IDENTITY_PREFIX)
+                    } else {
+                        claim.supersededControllerId = 0
+                        claim.supersededNavVisit = false
+                    }
+                    claim.logged = true
+                    claim.screenViewId = screenViewId
+                    activity?.let { target ->
+                        putAutoLoggedVisitLocked(
+                            AutoActivityVisit(
+                                WeakReference(target),
+                                screenViewId,
+                                claim.claimIdentity,
+                                claim.screenName,
+                                claim.controllerId,
+                            ),
+                        )
+                    }
+                }
+            }
+            return true
+        }
+        return false
     }
 
     fun onActivityPaused(activity: Activity?) {
         if (activity == null) {
             return
         }
+        flushPendingNavLogs(onlyForActivity = activity, allowFinishing = true)
         synchronized(this) {
             cancelPendingActivityLocked(onlyForActivity = activity)
             clearPendingConfigChangeForActivityLocked(activity)
@@ -989,6 +1568,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         if (activity == null) {
             return
         }
+        flushPendingNavLogs(onlyForActivity = activity, allowFinishing = true)
         synchronized(this) {
             cancelPendingActivityLocked(onlyForActivity = activity)
             clearPendingConfigChangeForActivityLocked(activity)
@@ -1031,6 +1611,8 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             }
             removeAutoLoggedVisitLocked(activity)
             removeBridgeClaimLocked(activity)
+            removeComposeClaimsForActivityLocked(activity)
+            removeComposeExclusionsForActivityLocked(activity)
             clearPendingNavigationForLocked(activity, 0)
         }
     }
@@ -1042,10 +1624,12 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
      * Rule 2 reuse on first-launch late manual calls whose screen name matches the automatic visit.
      */
     @JvmOverloads
-    fun onNativeManualScreenLogged(screenName: String?, callerScreenViewId: String?, willBindScreenViewId: Boolean = true): String? =
-        synchronized(this) {
+    fun onNativeManualScreenLogged(screenName: String?, callerScreenViewId: String?, willBindScreenViewId: Boolean = true): String? {
+        flushPendingNavLogs()
+        return synchronized(this) {
             ensureManualLatchSynced()
             cancelPendingActivityLocked()
+            cancelPendingNavLogLocked()
             pendingConfigChangeVisit = null
             lastPausedActiveVisit = null
             skippedInterstitialReturnVisit = null
@@ -1066,6 +1650,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             }
             clearAllAutoBoundVisitsLocked(excludeActivity = if (willBindScreenViewId) activeActivity else null)
             bridgeOwnedClaims.clear()
+            resetComposeClaimLoggedStateLocked()
             if (willBindScreenViewId && activeActivity != null) {
                 removeAutoLoggedVisitLocked(activeActivity)
             }
@@ -1080,6 +1665,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             }
             reusedId
         }
+    }
 
     /**
      * Called when a WebView bridge page view runs. Cancels any pending 1-frame Activity claim
@@ -1087,8 +1673,10 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
      */
     @JvmOverloads
     fun onBridgeScreenLogged(willBindScreenViewId: Boolean = true) {
+        flushPendingNavLogs()
         synchronized(this) {
             cancelPendingActivityLocked()
+            cancelPendingNavLogLocked()
             val activeActivity = appStateManager.currentActivity?.get()
             if (activeActivity != null) {
                 clearPendingConfigChangeForActivityLocked(activeActivity)
@@ -1156,14 +1744,80 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
     }
 
     internal fun clearPendingNavigation(activity: Activity?, controllerId: Int) {
+        var visitToRelog: AutoActivityVisit? = null
+        var composeClaimToRelog: ComposeScreenClaim? = null
         synchronized(this) {
             clearPendingNavigationForLocked(activity, controllerId)
+            val cancelled = cancelPendingNavLogLocked(onlyForActivity = activity, onlyForControllerId = controllerId)
+            val displaced = cancelled.displacedVisit
+            val displacedBridge = cancelled.displacedBridgeClaim
+            if (
+                activity != null &&
+                !activity.isFinishing &&
+                isTrackingPermitted() &&
+                !manualScreenLoggingDetected &&
+                !isActivitySkipped(activity) &&
+                appStateManager.currentActivity?.get() === activity &&
+                getActiveAutoLoggedVisitLocked(activity) == null &&
+                !hasActiveBridgeClaimLocked(activity) &&
+                !hasPendingNavLogForActivityLocked(activity)
+            ) {
+                if (displaced != null && displaced.activityRef.get() === activity) {
+                    if (appStateManager.getBoundScreenViewIdForActivity(activity) == null) {
+                        appStateManager.carryOverConfigChangeScreenViewId(activity, displaced.screenViewId)
+                        putAutoLoggedVisitLocked(displaced)
+                    } else {
+                        visitToRelog = displaced
+                        composeClaimToRelog = composeScreenClaims.firstOrNull { it.controllerId == displaced.controllerId }
+                    }
+                } else if (displacedBridge != null && displacedBridge.activityRef.get() === activity) {
+                    if (appStateManager.getBoundScreenViewIdForActivity(activity) == null) {
+                        appStateManager.carryOverConfigChangeScreenViewId(activity, displacedBridge.screenViewId)
+                        putBridgeClaimLocked(
+                            activity,
+                            displacedBridge.screenViewId,
+                            displacedBridge.destinationIdentity,
+                            displacedBridge.controllerId,
+                        )
+                    }
+                }
+            }
+        }
+        val relog = visitToRelog ?: return
+        val target = activity ?: return
+        val claim = composeClaimToRelog
+        if (claim != null) {
+            logComposeClaimNow(target, claim, adoptPending = true)
+        } else {
+            val isComposeVisit = relog.destinationIdentity?.startsWith(COMPOSE_IDENTITY_PREFIX) == true
+            val screenViewId = logAutoScreenEvent(
+                screenName = relog.screenName,
+                adoptPending = true,
+                includeAutoPageViewAttribute = !isComposeVisit,
+            )
+            if (screenViewId != null) {
+                synchronized(this) {
+                    putAutoLoggedVisitLocked(
+                        AutoActivityVisit(
+                            WeakReference(target),
+                            screenViewId,
+                            relog.destinationIdentity,
+                            relog.screenName,
+                            relog.controllerId,
+                        ),
+                    )
+                }
+            }
         }
     }
 
     internal fun onNavigationControllerUntracked(activity: Activity?, controllerId: Int) {
+        if (activity != null) {
+            flushPendingNavLogs(onlyForActivity = activity, onlyForControllerId = controllerId, allowFinishing = true)
+        }
         synchronized(this) {
             clearPendingNavigationForLocked(activity, controllerId)
+            cancelPendingNavLogLocked(onlyForActivity = activity, onlyForControllerId = controllerId)
             if (activity != null && !activity.isChangingConfigurations && isTrackingPermitted() && !manualScreenLoggingDetected) {
                 clearAutoBoundVisitLocked(activity, controllerId)
             }
@@ -1175,12 +1829,14 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
      * Returns `true` when tracking is active and suppression was applied (so the bridge can
      * advance `lastBackStackEntryId`), or `false` when tracking is off or manual-latched.
      */
-    internal fun onNavigationDestinationSuppressed(activity: Activity?, controllerId: Int = 0, clearOnlyOwnVisit: Boolean = false): Boolean =
-        synchronized(this) {
-            if (activity == null) {
-                return@synchronized false
-            }
+    internal fun onNavigationDestinationSuppressed(activity: Activity?, controllerId: Int = 0, clearOnlyOwnVisit: Boolean = false): Boolean {
+        if (activity == null) {
+            return false
+        }
+        flushPendingNavLogs(onlyForActivity = activity)
+        return synchronized(this) {
             clearPendingNavigationForLocked(activity, controllerId)
+            cancelPendingNavLogLocked(onlyForActivity = activity, onlyForControllerId = controllerId)
             clearPendingConfigChangeForActivityLocked(activity)
             removeBridgeClaimLocked(activity)
             ensureManualLatchSynced()
@@ -1191,6 +1847,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             clearAutoBoundVisitLocked(activity, if (clearOnlyOwnVisit) controllerId else 0)
             true
         }
+    }
 
     internal fun activeBridgeClaimId(activity: Activity?): String? {
         if (activity == null) {
@@ -1203,10 +1860,12 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
 
     /**
      * Outcome returned to `NavigationScreenBridge`:
-     * - `true`: screen view was logged (or intentionally excluded while tracking is enabled),
-     *   so the bridge should advance `lastBackStackEntryId`.
-     * - `false`: tracking is off, manual-latched, or host Activity is not yet resumed (a deferred
-     *   start destination invokes `onLogged` once resumed and logged).
+     * - `true`: screen view was carried over or immediately suppressed/excluded while tracking is
+     *   enabled, so the bridge should advance `lastBackStackEntryId`.
+     * - `false`: tracking is off, manual-latched, host Activity is not yet resumed, or route
+     *   logging was deferred to the next frame so destination-scoped Compose `TrackScreen` claims
+     *   and `ExcludeFromScreenTracking` exclusions can take effect first (`onLogged` is invoked
+     *   once the deferred destination is logged, superseded by a Compose claim, or suppressed).
      */
     internal fun onNavigationDestinationChanged(
         activity: Activity?,
@@ -1215,6 +1874,8 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         controllerId: Int = 0,
         deferredPriorBridgeClaimId: String? = null,
         isDeferredReplay: Boolean = false,
+        destinationOwner: Any? = null,
+        requiresExactDestinationOwner: Boolean = true,
         onLogged: (() -> Unit)? = null,
     ): Boolean {
         if (screenName.isNullOrBlank() || destinationIdentity.isBlank()) {
@@ -1223,7 +1884,10 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         if (screenName.length > Constants.LIMIT_ATTR_KEY) {
             return onNavigationDestinationSuppressed(activity, controllerId)
         }
-        val target: Activity? = synchronized(this) {
+        if (activity != null && AutoScreenSkipList.isRouteExcluded(screenName)) {
+            flushPendingNavLogs(onlyForActivity = activity)
+        }
+        val runnableToSchedule: Runnable? = synchronized(this) {
             val resolved = activity ?: return@synchronized null
             clearPendingNavigationForLocked(resolved, controllerId)
             if (isDeferredReplay) {
@@ -1237,6 +1901,9 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     return true
                 }
             }
+            val displacedBridgeClaim = getActiveBridgeClaimLocked(resolved)?.takeIf {
+                it.destinationIdentity != destinationIdentity
+            }
             invalidateBridgeClaimForDestinationChangeLocked(resolved, destinationIdentity)
             ensureManualLatchSynced()
             if (!isTrackingPermitted() || manualScreenLoggingDetected) {
@@ -1244,6 +1911,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             }
             cancelPendingActivityLocked(onlyForActivity = resolved)
             if (isActivitySkipped(resolved) || AutoScreenSkipList.isRouteExcluded(screenName)) {
+                cancelPendingNavLogLocked(onlyForActivity = resolved)
                 clearPendingConfigChangeForActivityLocked(resolved)
                 clearAutoBoundVisitLocked(resolved)
                 return true
@@ -1263,25 +1931,505 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             if (tryCarryOverNavigationConfigChangeLocked(resolved, destinationIdentity, screenName, controllerId)) {
                 return true
             }
-            resolved
-        }
-        if (target == null) {
-            return false
-        }
-        val screenViewId = logAutoScreenEvent(screenName, adoptPending = false)
-        if (screenViewId != null) {
-            synchronized(this) {
-                putAutoLoggedVisitLocked(
-                    AutoActivityVisit(WeakReference(target), screenViewId, destinationIdentity, screenName, controllerId),
-                )
+            val lastQueuedForController = pendingNavLogs.lastOrNull {
+                it.activityRef.get() === resolved && it.controllerId == controllerId
             }
-            return true
+            if (lastQueuedForController != null && lastQueuedForController.destinationIdentity == destinationIdentity) {
+                return false
+            }
+            // Clear the previous route's bound ID and any stale pending placement ID now so a
+            // placement requested immediately after navigate() mints a fresh pending ID that the
+            // deferred destination (or its TrackScreen claim) adopts on the next frame.
+            // Save the displaced visit on the queued entry so an immediate 1-frame popBackStack
+            // back to the already-logged route can restore its binding without losing screen_view_id.
+            val displacedVisit = getActiveAutoLoggedVisitLocked(resolved)
+            clearAutoBoundVisitLocked(resolved)
+            appStateManager.clearBoundScreenViewIdForActivity(resolved)
+            pendingNavLogs.add(
+                PendingNavLog(
+                    activityRef = WeakReference(resolved),
+                    controllerId = controllerId,
+                    screenName = screenName,
+                    destinationIdentity = destinationIdentity,
+                    onLogged = onLogged,
+                    destinationOwnerRef = destinationOwner?.let { WeakReference(it) },
+                    requiresExactDestinationOwner = requiresExactDestinationOwner,
+                    displacedVisit = displacedVisit,
+                    displacedBridgeClaim = displacedBridgeClaim,
+                ),
+            )
+            if (pendingNavLogRunnable != null) {
+                null
+            } else {
+                lateinit var runnable: Runnable
+                runnable = Runnable { evaluatePendingNavigationLogs(runnable) }
+                pendingNavLogRunnable = runnable
+                runnable
+            }
+        }
+        if (runnableToSchedule != null) {
+            postNavNextFrame(runnableToSchedule)
         }
         return false
     }
 
-    internal fun onExclusionsUpdated() {
+    private fun evaluatePendingNavigationLogs(expectedRunnable: Runnable) {
+        val entries: List<PendingNavLog> = synchronized(this) {
+            if (pendingNavLogRunnable !== expectedRunnable) {
+                return
+            }
+            pendingNavLogRunnable = null
+            if (pendingNavLogs.isEmpty()) {
+                return
+            }
+            val drained = ArrayList(pendingNavLogs)
+            pendingNavLogs.clear()
+            drained
+        }
+        flushPendingNavLogEntries(entries, allowAdoptPendingOnLast = true, allowFinishing = true)
+    }
+
+    private fun flushPendingNavLogEntries(
+        entries: List<PendingNavLog>,
+        allowAdoptPendingOnLast: Boolean,
+        allowFinishing: Boolean = false,
+        preservePendingOnNonAdopt: Boolean = true,
+    ) {
+        for (i in entries.indices) {
+            val entry = entries[i]
+            val isLastForActivity = allowAdoptPendingOnLast &&
+                (i == entries.lastIndex || entries.subList(i + 1, entries.size).none { it.activityRef.get() === entry.activityRef.get() })
+            var shouldAdvanceOnly = false
+            val target: Activity? = synchronized(this) {
+                val candidate = entry.activityRef.get() ?: return@synchronized null
+                if (!allowFinishing && candidate.isFinishing) {
+                    return@synchronized null
+                }
+                ensureManualLatchSynced()
+                if (!isTrackingPermitted() || manualScreenLoggingDetected) {
+                    return@synchronized null
+                }
+                if (!allowFinishing && appStateManager.currentActivity?.get() !== candidate) {
+                    return@synchronized null
+                }
+                if (isActivitySkipped(candidate) || AutoScreenSkipList.isRouteExcluded(entry.screenName)) {
+                    clearPendingConfigChangeForActivityLocked(candidate)
+                    clearAutoBoundVisitLocked(candidate)
+                    shouldAdvanceOnly = true
+                    return@synchronized null
+                }
+                if (hasActiveBridgeClaimLocked(candidate, entry.destinationIdentity)) {
+                    shouldAdvanceOnly = true
+                    return@synchronized null
+                }
+                if (getActiveAutoLoggedVisitLocked(candidate)?.destinationIdentity == entry.destinationIdentity) {
+                    shouldAdvanceOnly = true
+                    return@synchronized null
+                }
+                if (tryCarryOverNavigationConfigChangeLocked(candidate, entry.destinationIdentity, entry.screenName, entry.controllerId)) {
+                    shouldAdvanceOnly = true
+                    return@synchronized null
+                }
+                candidate
+            }
+            if (shouldAdvanceOnly) {
+                entry.onLogged?.invoke()
+                continue
+            }
+            if (target == null) {
+                continue
+            }
+            val targetForBinding = if (appStateManager.currentActivity?.get() === target) null else target
+            val screenViewId = logAutoScreenEvent(
+                screenName = entry.screenName,
+                adoptPending = isLastForActivity,
+                targetActivity = targetForBinding,
+                preservePending = preservePendingOnNonAdopt && !isLastForActivity,
+            )
+            if (screenViewId != null) {
+                synchronized(this) {
+                    putAutoLoggedVisitLocked(
+                        AutoActivityVisit(
+                            WeakReference(target),
+                            screenViewId,
+                            entry.destinationIdentity,
+                            entry.screenName,
+                            entry.controllerId,
+                        ),
+                    )
+                }
+                entry.onLogged?.invoke()
+            }
+        }
+    }
+
+    /**
+     * Claims a visible Jetpack Compose screen surface for automatic screen tracking without
+     * setting `manualScreenLoggingDetected` or adding `is_auto_page_view=true`. Returns `true` if
+     * a screen view was logged or carried over across a configuration change for this claim.
+     */
+    fun onComposeScreenClaimed(
+        activity: Activity?,
+        claimToken: Any,
+        screenName: String?,
+        attributes: Map<String, String>? = null,
+        id: Any? = null,
+        attributesProvider: (() -> Map<String, String>?)? = null,
+        owner: Any? = null,
+    ): Boolean {
+        if (screenName.isNullOrBlank() || screenName.length > Constants.LIMIT_ATTR_KEY) {
+            return false
+        }
+        val attrsSnapshot = if (attributesProvider == null) {
+            attributes?.takeIf { it.isNotEmpty() }?.let { HashMap(it) }
+        } else {
+            null
+        }
+        val effectiveProvider: () -> Map<String, String>? = attributesProvider ?: { attrsSnapshot }
+        val claimIdentity = buildComposeClaimIdentity(screenName, id)
+        val controllerId = nextComposeClaimControllerId()
+        var resolvedActivity: Activity? = null
+        var adoptPending = false
+        var preservePending = false
+        var earlierPendingNavLogs: List<PendingNavLog> = emptyList()
+        var supersededNavOnLogged: (() -> Unit)? = null
+        var carriedOver = false
+        lateinit var claim: ComposeScreenClaim
+        val shouldLogNow: Boolean = synchronized(this) {
+            pruneComposeClaimsLocked()
+            resolvedActivity = activity ?: appStateManager.currentActivity?.get()
+            val iterator = composeScreenClaims.iterator()
+            while (iterator.hasNext()) {
+                if (iterator.next().claimToken === claimToken) {
+                    iterator.remove()
+                }
+            }
+            claim = ComposeScreenClaim(
+                claimToken = claimToken,
+                controllerId = controllerId,
+                activityRef = resolvedActivity?.let { WeakReference(it) },
+                screenName = screenName,
+                attributesProvider = effectiveProvider,
+                claimIdentity = claimIdentity,
+            )
+            composeScreenClaims.add(claim)
+            val target = resolvedActivity
+            if (target != null) {
+                cancelPendingActivityLocked(onlyForActivity = target)
+            }
+            ensureManualLatchSynced()
+            if (!isTrackingPermitted() || manualScreenLoggingDetected) {
+                if (target != null) {
+                    cancelPendingNavLogLocked(onlyForActivity = target)
+                }
+                return@synchronized false
+            }
+            if (target != null) {
+                if (target.isFinishing || isActivitySkipped(target)) {
+                    cancelPendingNavLogLocked(onlyForActivity = target)
+                    clearPendingConfigChangeForActivityLocked(target)
+                    clearAutoBoundVisitLocked(target)
+                    return@synchronized false
+                }
+                if (appStateManager.currentActivity?.get() !== target) {
+                    return@synchronized false
+                }
+                if (hasActiveBridgeClaimLocked(target)) {
+                    return@synchronized false
+                }
+                val (earlier, latestCallback) = popPendingNavLogsForComposeLocked(
+                    activity = target,
+                    owner = owner,
+                )
+                earlierPendingNavLogs = earlier
+                supersededNavOnLogged = latestCallback
+                val hasUnmatchedPendingNav = hasPendingNavLogForActivityLocked(target)
+                if (tryCarryOverNavigationConfigChangeLocked(target, claimIdentity, screenName, controllerId)) {
+                    claim.logged = true
+                    claim.screenViewId = appStateManager.getBoundScreenViewIdForActivity(target)
+                    carriedOver = true
+                    return@synchronized false
+                }
+                clearPendingConfigChangeForActivityLocked(target)
+                adoptPending = !hasUnmatchedPendingNav && getActiveAutoLoggedVisitLocked(target) == null
+                preservePending = hasUnmatchedPendingNav
+            }
+            true
+        }
+        if (earlierPendingNavLogs.isNotEmpty()) {
+            flushPendingNavLogEntries(
+                earlierPendingNavLogs,
+                allowAdoptPendingOnLast = false,
+                preservePendingOnNonAdopt = true,
+            )
+        }
+        if (carriedOver) {
+            supersededNavOnLogged?.invoke()
+            return true
+        }
+        if (!shouldLogNow) {
+            return false
+        }
+        val logged = logComposeClaimNow(
+            resolvedActivity,
+            claim,
+            adoptPending = adoptPending,
+            preservePending = preservePending,
+        )
+        if (logged) {
+            supersededNavOnLogged?.invoke()
+        }
+        return logged
+    }
+
+    /**
+     * Releases a previously claimed Jetpack Compose screen surface on disposal. When the released
+     * claim owned the active visit on the current Activity, defers hand-back to the main thread
+     * so an immediate replacement claim in the same composition commit (such as an `id` change)
+     * takes precedence without spuriously re-logging an underlying claim.
+     */
+    fun onComposeScreenReleased(activity: Activity?, claimToken: Any) {
+        var handbackTarget: Activity? = null
+        var preferNavHandback = false
+        var preferredNavControllerId = 0
         synchronized(this) {
+            pruneComposeClaimsLocked()
+            var removed: ComposeScreenClaim? = null
+            val iterator = composeScreenClaims.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if (entry.claimToken === claimToken) {
+                    removed = entry
+                    iterator.remove()
+                    break
+                }
+            }
+            val released = removed ?: return
+            val target = activity ?: released.activityRef?.get()
+            if (target != null && !target.isChangingConfigurations && isTrackingPermitted() && !manualScreenLoggingDetected) {
+                val ownedActiveVisit = getActiveAutoLoggedVisitLocked(target)?.controllerId == released.controllerId
+                clearAutoBoundVisitLocked(target, released.controllerId)
+                if (
+                    ownedActiveVisit &&
+                    !target.isFinishing &&
+                    !isActivitySkipped(target) &&
+                    appStateManager.currentActivity?.get() === target &&
+                    !hasActiveBridgeClaimLocked(target)
+                ) {
+                    handbackTarget = target
+                    preferNavHandback = released.supersededNavVisit
+                    preferredNavControllerId = released.supersededControllerId
+                }
+            }
+        }
+        val target = handbackTarget ?: return
+        val targetRef = WeakReference(target)
+        postToMainThread {
+            val liveTarget = targetRef.get() ?: return@postToMainThread
+            val remainingToLog: ComposeScreenClaim? = synchronized(this) {
+                if (
+                    liveTarget.isFinishing ||
+                    !isTrackingPermitted() ||
+                    manualScreenLoggingDetected ||
+                    isActivitySkipped(liveTarget) ||
+                    appStateManager.currentActivity?.get() !== liveTarget ||
+                    hasActiveBridgeClaimLocked(liveTarget) ||
+                    getActiveAutoLoggedVisitLocked(liveTarget) != null ||
+                    hasPendingNavLogForActivityLocked(liveTarget)
+                ) {
+                    return@postToMainThread
+                }
+                findActiveComposeClaimForActivityLocked(liveTarget)
+            }
+            val controllerState = querySingleNavigationController(liveTarget)
+            if (
+                preferNavHandback &&
+                controllerState is SingleControllerState.Destination &&
+                (preferredNavControllerId == 0 || controllerState.controllerId == preferredNavControllerId)
+            ) {
+                if (!AutoScreenSkipList.isRouteExcluded(controllerState.screenName)) {
+                    val canLogNav = synchronized(this) {
+                        !liveTarget.isFinishing &&
+                            isTrackingPermitted() &&
+                            !manualScreenLoggingDetected &&
+                            !isActivitySkipped(liveTarget) &&
+                            appStateManager.currentActivity?.get() === liveTarget &&
+                            !hasActiveBridgeClaimLocked(liveTarget) &&
+                            getActiveAutoLoggedVisitLocked(liveTarget) == null &&
+                            !hasPendingNavLogForActivityLocked(liveTarget)
+                    }
+                    if (canLogNav) {
+                        val screenViewId = logAutoScreenEvent(controllerState.screenName, adoptPending = false)
+                        if (screenViewId != null) {
+                            synchronized(this) {
+                                putAutoLoggedVisitLocked(
+                                    AutoActivityVisit(
+                                        WeakReference(liveTarget),
+                                        screenViewId,
+                                        controllerState.destinationIdentity,
+                                        controllerState.screenName,
+                                        controllerState.controllerId,
+                                    ),
+                                )
+                            }
+                            controllerState.onLogged()
+                        }
+                    }
+                }
+                return@postToMainThread
+            }
+            if (remainingToLog != null) {
+                if (controllerState is SingleControllerState.Suppressed) {
+                    return@postToMainThread
+                }
+                logComposeClaimNow(liveTarget, remainingToLog, adoptPending = false)
+                return@postToMainThread
+            }
+            if (controllerState is SingleControllerState.Destination && !AutoScreenSkipList.isRouteExcluded(controllerState.screenName)) {
+                val canLogNav = synchronized(this) {
+                    !liveTarget.isFinishing &&
+                        isTrackingPermitted() &&
+                        !manualScreenLoggingDetected &&
+                        !isActivitySkipped(liveTarget) &&
+                        appStateManager.currentActivity?.get() === liveTarget &&
+                        !hasActiveBridgeClaimLocked(liveTarget) &&
+                        !hasActiveComposeClaimForActivityLocked(liveTarget) &&
+                        getActiveAutoLoggedVisitLocked(liveTarget) == null &&
+                        !hasPendingNavLogForActivityLocked(liveTarget)
+                }
+                if (canLogNav) {
+                    val screenViewId = logAutoScreenEvent(controllerState.screenName, adoptPending = false)
+                    if (screenViewId != null) {
+                        synchronized(this) {
+                            putAutoLoggedVisitLocked(
+                                AutoActivityVisit(
+                                    WeakReference(liveTarget),
+                                    screenViewId,
+                                    controllerState.destinationIdentity,
+                                    controllerState.screenName,
+                                    controllerState.controllerId,
+                                ),
+                            )
+                        }
+                        controllerState.onLogged()
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Suppresses automatic screen tracking for the hosting [activity] while [exclusionToken] is
+     * registered (matching iOS `.mpNoTrack()`). Reference-counted per Activity; manual `logScreen`
+     * calls are unaffected.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    fun onComposeScreenExcluded(activity: Activity?, exclusionToken: Any, owner: Any? = null) {
+        val suppressedNavCallbacks = ArrayList<() -> Unit>()
+        synchronized(this) {
+            pruneComposeExclusionsLocked()
+            val resolved = activity ?: appStateManager.currentActivity?.get()
+            val iterator = composeScreenExclusions.iterator()
+            while (iterator.hasNext()) {
+                if (iterator.next().exclusionToken === exclusionToken) {
+                    iterator.remove()
+                }
+            }
+            composeScreenExclusions.add(
+                ComposeScreenExclusion(
+                    exclusionToken = exclusionToken,
+                    activityRef = resolved?.let { WeakReference(it) },
+                ),
+            )
+            if (resolved != null) {
+                cancelPendingActivityLocked(onlyForActivity = resolved)
+                val cancelled = cancelPendingNavLogLocked(onlyForActivity = resolved)
+                if (!resolved.isChangingConfigurations && isTrackingPermitted() && !manualScreenLoggingDetected) {
+                    suppressedNavCallbacks.addAll(cancelled.callbacks)
+                    clearPendingConfigChangeForActivityLocked(resolved)
+                    clearAutoBoundVisitLocked(resolved)
+                    if (cancelled.removedAny) {
+                        appStateManager.clearBoundScreenViewIdForActivity(resolved)
+                    }
+                }
+            }
+        }
+        for (callback in suppressedNavCallbacks) {
+            callback()
+        }
+    }
+
+    /**
+     * Releases a previously registered Compose screen tracking exclusion token. When the final
+     * exclusion on a resumed Activity is released, re-evaluates the visible screen (Compose claim,
+     * Navigation destination, or Activity fallback).
+     */
+    fun onComposeScreenExclusionReleased(activity: Activity?, exclusionToken: Any) {
+        var reevaluateTarget: Activity? = null
+        synchronized(this) {
+            pruneComposeExclusionsLocked()
+            var removed: ComposeScreenExclusion? = null
+            val iterator = composeScreenExclusions.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if (entry.exclusionToken === exclusionToken) {
+                    removed = entry
+                    iterator.remove()
+                    break
+                }
+            }
+            val released = removed ?: return
+            val target = activity ?: released.activityRef?.get()
+            if (
+                target != null &&
+                !target.isChangingConfigurations &&
+                !target.isFinishing &&
+                isTrackingPermitted() &&
+                !manualScreenLoggingDetected &&
+                !isActivitySkipped(target) &&
+                appStateManager.currentActivity?.get() === target &&
+                !hasActiveBridgeClaimLocked(target) &&
+                getActiveAutoLoggedVisitLocked(target) == null
+            ) {
+                reevaluateTarget = target
+            }
+        }
+        val target = reevaluateTarget ?: return
+        val targetRef = WeakReference(target)
+        postToMainThread {
+            val liveTarget = targetRef.get() ?: return@postToMainThread
+            val shouldReevaluate = synchronized(this) {
+                !liveTarget.isFinishing &&
+                    isTrackingPermitted() &&
+                    !manualScreenLoggingDetected &&
+                    !isActivitySkipped(liveTarget) &&
+                    appStateManager.currentActivity?.get() === liveTarget &&
+                    !hasActiveBridgeClaimLocked(liveTarget) &&
+                    getActiveAutoLoggedVisitLocked(liveTarget) == null
+            }
+            if (shouldReevaluate) {
+                onActivityResumed(liveTarget)
+            }
+        }
+    }
+
+    internal fun onExclusionsUpdated() {
+        val suppressedNavCallbacks = ArrayList<() -> Unit>()
+        synchronized(this) {
+            val navLogIter = pendingNavLogs.iterator()
+            while (navLogIter.hasNext()) {
+                val pending = navLogIter.next()
+                val act = pending.activityRef.get()
+                if (act == null || isActivitySkipped(act) || AutoScreenSkipList.isRouteExcluded(pending.screenName)) {
+                    if (act != null && isTrackingPermitted() && !manualScreenLoggingDetected) {
+                        pending.onLogged?.let { suppressedNavCallbacks.add(it) }
+                    }
+                    navLogIter.remove()
+                }
+            }
+            if (pendingNavLogs.isEmpty()) {
+                cancelPendingNavLogLocked()
+            }
             val pendingIter = pendingNavigationDestinations.iterator()
             while (pendingIter.hasNext()) {
                 val pending = pendingIter.next()
@@ -1293,11 +2441,16 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             val visits = ArrayList(autoLoggedVisits)
             for (visit in visits) {
                 val act = visit.activityRef.get() ?: continue
-                val routeExcluded = visit.destinationIdentity != null && AutoScreenSkipList.isRouteExcluded(visit.screenName)
+                val isNavVisit = visit.destinationIdentity != null &&
+                    !visit.destinationIdentity.startsWith(COMPOSE_IDENTITY_PREFIX)
+                val routeExcluded = isNavVisit && AutoScreenSkipList.isRouteExcluded(visit.screenName)
                 if (isActivitySkipped(act) || routeExcluded) {
                     clearAutoBoundVisitLocked(act)
                 }
             }
+        }
+        for (callback in suppressedNavCallbacks) {
+            callback()
         }
     }
 
@@ -1309,11 +2462,13 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             enabledNow = configManager.isAutoLogPageViewEnabled
             if (!enabledNow) {
                 cancelPendingActivityLocked()
+                cancelPendingNavLogLocked()
                 pendingConfigChangeVisit = null
                 lastPausedActiveVisit = null
                 skippedInterstitialReturnVisit = null
                 clearAllAutoBoundVisitsLocked()
                 pruneStaleBridgeClaimsLocked()
+                resetComposeClaimLoggedStateLocked()
                 pendingNavigationDestinations.clear()
                 return@synchronized null
             }
@@ -1363,8 +2518,10 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             synchronized(this) {
                 cancelPendingConfigUpdateLocked()
                 cancelPendingActivityLocked()
+                cancelPendingNavLogLocked()
                 autoLoggedVisits.clear()
                 pruneStaleBridgeClaimsLocked()
+                resetComposeClaimLoggedStateLocked()
                 pendingConfigChangeVisit = null
                 lastPausedActiveVisit = null
                 skippedInterstitialReturnVisit = null
@@ -1378,8 +2535,11 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         synchronized(this) {
             cancelPendingConfigUpdateLocked()
             cancelPendingActivityLocked()
+            cancelPendingNavLogLocked()
             autoLoggedVisits.clear()
             bridgeOwnedClaims.clear()
+            composeScreenClaims.clear()
+            composeScreenExclusions.clear()
             pendingNavigationDestinations.clear()
             pendingConfigChangeVisit = null
             lastPausedActiveVisit = null
@@ -1391,6 +2551,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             }
         }
         clearNavigationEntryState()
+        clearRegisteredComposeClaims()
     }
 
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
@@ -1404,6 +2565,201 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         private const val ONE_FRAME_DELAY_MS: Long = 16L
         private const val DECOR_ATTACH_FALLBACK_MS: Long = 500L
         private const val CONFIG_CHANGE_TTL_MS: Long = 5000L
+        private const val COMPOSE_IDENTITY_PREFIX: String = "compose:"
+
+        private val composeClaimIdSequence: java.util.concurrent.atomic.AtomicInteger =
+            java.util.concurrent.atomic.AtomicInteger(0)
+
+        private val composeRegistryLock = Any()
+
+        private class RegisteredComposeClaim(
+            val claimToken: Any,
+            val controllerId: Int,
+            val activityRef: WeakReference<Activity>?,
+            val screenName: String,
+            val attributesProvider: () -> Map<String, String>?,
+            val claimIdentity: String,
+        )
+
+        private class RegisteredComposeExclusion(val exclusionToken: Any, val activityRef: WeakReference<Activity>?)
+
+        private val registeredComposeClaims: MutableList<RegisteredComposeClaim> = ArrayList()
+        private val registeredComposeExclusions: MutableList<RegisteredComposeExclusion> = ArrayList()
+
+        private fun nextComposeClaimControllerId(): Int {
+            while (true) {
+                val next = composeClaimIdSequence.decrementAndGet()
+                if (next != 0) {
+                    return next
+                }
+            }
+        }
+
+        private fun pruneRegisteredComposeStateLocked() {
+            val claimIter = registeredComposeClaims.iterator()
+            while (claimIter.hasNext()) {
+                val ref = claimIter.next().activityRef
+                if (ref != null && ref.get() == null) {
+                    claimIter.remove()
+                }
+            }
+            val exclusionIter = registeredComposeExclusions.iterator()
+            while (exclusionIter.hasNext()) {
+                val ref = exclusionIter.next().activityRef
+                if (ref != null && ref.get() == null) {
+                    exclusionIter.remove()
+                }
+            }
+        }
+
+        private fun snapshotRegisteredComposeState(): Pair<List<RegisteredComposeClaim>, List<RegisteredComposeExclusion>> =
+            synchronized(composeRegistryLock) {
+                pruneRegisteredComposeStateLocked()
+                ArrayList(registeredComposeClaims) to ArrayList(registeredComposeExclusions)
+            }
+
+        /**
+         * Registers a Compose screen claim in the process-wide registry so claims composed before
+         * [MParticle.start] are adopted when the tracker initializes, and forwards immediately if
+         * a tracker is already active. Claims are cleared by [AutoScreenTracker.reset] so prior
+         * workspace attributes are not leaked across workspace switches.
+         */
+        @JvmStatic
+        @JvmOverloads
+        fun registerComposeScreenClaim(
+            activity: Activity?,
+            claimToken: Any,
+            screenName: String?,
+            attributesProvider: () -> Map<String, String>?,
+            id: Any? = null,
+            owner: Any? = null,
+        ) {
+            if (screenName.isNullOrBlank() || screenName.length > Constants.LIMIT_ATTR_KEY) {
+                return
+            }
+            val claimIdentity = buildComposeClaimIdentity(screenName, id)
+            val controllerId = nextComposeClaimControllerId()
+            synchronized(composeRegistryLock) {
+                pruneRegisteredComposeStateLocked()
+                val iterator = registeredComposeClaims.iterator()
+                while (iterator.hasNext()) {
+                    if (iterator.next().claimToken === claimToken) {
+                        iterator.remove()
+                    }
+                }
+                registeredComposeClaims.add(
+                    RegisteredComposeClaim(
+                        claimToken = claimToken,
+                        controllerId = controllerId,
+                        activityRef = activity?.let { WeakReference(it) },
+                        screenName = screenName,
+                        attributesProvider = attributesProvider,
+                        claimIdentity = claimIdentity,
+                    ),
+                )
+            }
+            MParticle.getInstance()?.Internal()?.autoScreenTracker?.onComposeScreenClaimed(
+                activity = activity,
+                claimToken = claimToken,
+                screenName = screenName,
+                attributes = null,
+                id = id,
+                attributesProvider = attributesProvider,
+                owner = owner,
+            )
+        }
+
+        /**
+         * Unregisters a Compose screen claim from the process-wide registry and releases it on the
+         * active tracker if present.
+         */
+        @JvmStatic
+        fun unregisterComposeScreenClaim(activity: Activity?, claimToken: Any) {
+            synchronized(composeRegistryLock) {
+                pruneRegisteredComposeStateLocked()
+                val iterator = registeredComposeClaims.iterator()
+                while (iterator.hasNext()) {
+                    if (iterator.next().claimToken === claimToken) {
+                        iterator.remove()
+                        break
+                    }
+                }
+            }
+            MParticle.getInstance()?.Internal()?.autoScreenTracker?.onComposeScreenReleased(
+                activity = activity,
+                claimToken = claimToken,
+            )
+        }
+
+        /**
+         * Registers a Compose screen-tracking exclusion in the process-wide registry and applies it
+         * to the active tracker if present.
+         */
+        @JvmStatic
+        @JvmOverloads
+        fun registerComposeScreenExclusion(activity: Activity?, exclusionToken: Any, owner: Any? = null) {
+            synchronized(composeRegistryLock) {
+                pruneRegisteredComposeStateLocked()
+                val iterator = registeredComposeExclusions.iterator()
+                while (iterator.hasNext()) {
+                    if (iterator.next().exclusionToken === exclusionToken) {
+                        iterator.remove()
+                    }
+                }
+                registeredComposeExclusions.add(
+                    RegisteredComposeExclusion(
+                        exclusionToken = exclusionToken,
+                        activityRef = activity?.let { WeakReference(it) },
+                    ),
+                )
+            }
+            MParticle.getInstance()?.Internal()?.autoScreenTracker?.onComposeScreenExcluded(
+                activity = activity,
+                exclusionToken = exclusionToken,
+                owner = owner,
+            )
+        }
+
+        /**
+         * Unregisters a Compose screen-tracking exclusion from the process-wide registry and
+         * releases it on the active tracker if present.
+         */
+        @JvmStatic
+        fun unregisterComposeScreenExclusion(activity: Activity?, exclusionToken: Any) {
+            synchronized(composeRegistryLock) {
+                pruneRegisteredComposeStateLocked()
+                val iterator = registeredComposeExclusions.iterator()
+                while (iterator.hasNext()) {
+                    if (iterator.next().exclusionToken === exclusionToken) {
+                        iterator.remove()
+                        break
+                    }
+                }
+            }
+            MParticle.getInstance()?.Internal()?.autoScreenTracker?.onComposeScreenExclusionReleased(
+                activity = activity,
+                exclusionToken = exclusionToken,
+            )
+        }
+
+        /**
+         * Clears registered Compose screen claims (for example on SDK reset or workspace switch)
+         * while preserving live [ExcludeFromScreenTracking] exclusions for still-composed subtrees.
+         */
+        @JvmStatic
+        fun clearRegisteredComposeClaims() {
+            synchronized(composeRegistryLock) {
+                registeredComposeClaims.clear()
+            }
+        }
+
+        @JvmStatic
+        fun resetComposeScreenRegistry() {
+            synchronized(composeRegistryLock) {
+                registeredComposeClaims.clear()
+                registeredComposeExclusions.clear()
+            }
+        }
 
         private val navigationResetCallback: AtomicReference<Runnable?> = AtomicReference(null)
         private val navigationClearEntriesCallback: AtomicReference<Runnable?> = AtomicReference(null)
@@ -1433,6 +2789,12 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
 
         @JvmStatic
         fun isBlankScreenViewId(value: String?): Boolean = value.isNullOrBlank()
+
+        private fun buildComposeClaimIdentity(screenName: String, id: Any?): String = if (id == null) {
+            "$COMPOSE_IDENTITY_PREFIX$screenName"
+        } else {
+            "$COMPOSE_IDENTITY_PREFIX$screenName:${id.javaClass.name}:$id"
+        }
 
         internal fun querySingleNavigationController(activity: Activity): SingleControllerState = try {
             navigationQueryCallback.get()?.invoke(activity) ?: SingleControllerState.None
