@@ -797,6 +797,19 @@ public class MParticle {
             @Nullable Activity targetActivity,
             boolean preservePending
     ) {
+        return logScreenInternal(screenEvent, origin, adoptPending, targetActivity, preservePending, null, true);
+    }
+
+    @Nullable
+    private String logScreenInternal(
+            @NonNull MPEvent screenEvent,
+            @NonNull ScreenLogOrigin origin,
+            boolean adoptPending,
+            @Nullable Activity targetActivity,
+            boolean preservePending,
+            @Nullable String explicitScreenViewId,
+            boolean bindToActivity
+    ) {
         if (origin != ScreenLogOrigin.AUTO) {
             MParticle.logRoktApiUsage("LOG_SCREEN");
         }
@@ -827,11 +840,13 @@ public class MParticle {
                     mAutoScreenTracker.onBridgeScreenLogged(willBindScreenViewId);
                 }
             }
-            String effectiveId = !AutoScreenTracker.isBlankScreenViewId(callerScreenViewId)
+            String effectiveId = !AutoScreenTracker.isBlankScreenViewId(explicitScreenViewId)
+                    ? explicitScreenViewId
+                    : !AutoScreenTracker.isBlankScreenViewId(callerScreenViewId)
                     ? callerScreenViewId
                     : reusedAutoScreenViewId;
-            screenViewId = (targetActivity != null || preservePending)
-                    ? mAppStateManager.mintOrAdoptScreenViewId(effectiveId, adoptPending, targetActivity, preservePending)
+            screenViewId = (targetActivity != null || preservePending || !bindToActivity)
+                    ? mAppStateManager.mintOrAdoptScreenViewId(effectiveId, adoptPending, targetActivity, preservePending, bindToActivity)
                     : mAppStateManager.mintOrAdoptScreenViewId(effectiveId, adoptPending);
             if (origin == ScreenLogOrigin.BRIDGE && mAutoScreenTracker != null && screenViewId != null) {
                 mAutoScreenTracker.onBridgeScreenViewIdBound(screenViewId);
@@ -2150,6 +2165,20 @@ public class MParticle {
                 @Nullable Activity targetActivity,
                 boolean preservePending
         ) {
+            return logAutoScreen(screenName, eventData, adoptPending, targetActivity, preservePending, null, true);
+        }
+
+        @Nullable
+        @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+        public String logAutoScreen(
+                @NonNull String screenName,
+                @Nullable Map<String, String> eventData,
+                boolean adoptPending,
+                @Nullable Activity targetActivity,
+                boolean preservePending,
+                @Nullable String explicitScreenViewId,
+                boolean bindToActivity
+        ) {
             if (!mConfigManager.isEnabled() || mConfigManager.getOptedOut()) {
                 return null;
             }
@@ -2158,7 +2187,7 @@ public class MParticle {
                     .customAttributes(eventData)
                     .build()
                     .setScreenEvent(true);
-            return logScreenInternal(event, ScreenLogOrigin.AUTO, adoptPending, targetActivity, preservePending);
+            return logScreenInternal(event, ScreenLogOrigin.AUTO, adoptPending, targetActivity, preservePending, explicitScreenViewId, bindToActivity);
         }
     }
 

@@ -140,6 +140,20 @@ constructor(context: Context, unitTesting: Boolean = false) {
         getBoundScreenViewId(activity)
     }
 
+    internal fun takePendingScreenViewIdForActivity(activity: Activity): String? = synchronized(this) {
+        val pending = pendingScreenViewId ?: return@synchronized null
+        if (pending.activityRef.get() !== activity) {
+            return@synchronized null
+        }
+        val nowMs = time
+        if (!isPendingScreenViewIdValid(pending, activity, nowMs)) {
+            pendingScreenViewId = null
+            return@synchronized null
+        }
+        pendingScreenViewId = null
+        pending.id
+    }
+
     internal fun clearBoundScreenViewIdForActivity(activity: Activity) {
         synchronized(this) {
             removeBoundScreenViewId(activity)
@@ -642,11 +656,13 @@ constructor(context: Context, unitTesting: Boolean = false) {
 
     @Nullable
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+    @JvmOverloads
     open fun mintOrAdoptScreenViewId(
         callerScreenViewId: String?,
         adoptPending: Boolean,
         targetActivity: Activity?,
         preservePending: Boolean = false,
+        bindToActivity: Boolean = true,
     ): String? = synchronized(this) {
         if (isScreenViewIdBlockedByConfig()) {
             return null
@@ -705,7 +721,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
             }
         }
         val pending = pendingScreenViewId
-        val clearsPending = (!preservePending || adoptPending || nonBlankCallerId != null) &&
+        val clearsPending = (!preservePending || adoptPending || (bindToActivity && nonBlankCallerId != null)) &&
             (isTargetCurrent || pending?.activityRef?.get() === activeActivity)
         if (clearsPending) {
             pendingScreenViewId = null
@@ -723,7 +739,9 @@ constructor(context: Context, unitTesting: Boolean = false) {
             } else {
                 UUID.randomUUID().toString()
             }
-        putBoundScreenViewId(activeActivity, resolved)
+        if (bindToActivity) {
+            putBoundScreenViewId(activeActivity, resolved)
+        }
         resolved
     }
 

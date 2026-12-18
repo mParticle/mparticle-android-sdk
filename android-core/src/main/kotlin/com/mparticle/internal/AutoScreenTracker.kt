@@ -117,6 +117,9 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         val requiresExactDestinationOwner: Boolean = true,
         val displacedVisit: AutoActivityVisit? = null,
         val displacedBridgeClaim: BridgeActivityClaim? = null,
+        val initialFrames: Int = 1,
+        var remainingFrames: Int = initialFrames,
+        var capturedPendingScreenViewId: String? = null,
     )
 
     private class CancelledNavLogs(
@@ -1448,6 +1451,8 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         includeAutoPageViewAttribute: Boolean = true,
         targetActivity: Activity? = null,
         preservePending: Boolean = false,
+        explicitScreenViewId: String? = null,
+        bindToActivity: Boolean = true,
     ): String? {
         val instance = MParticle.getInstance() ?: return null
         if (instance.Internal().autoScreenTracker !== this) {
@@ -1466,7 +1471,17 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 ?.takeIf { it.isNotEmpty() }
                 ?.let { HashMap(it) }
         }
-        return if (targetActivity != null || preservePending) {
+        return if (explicitScreenViewId != null || !bindToActivity) {
+            instance.Internal().logAutoScreen(
+                screenName,
+                attrs,
+                adoptPending,
+                targetActivity,
+                preservePending,
+                explicitScreenViewId,
+                bindToActivity,
+            )
+        } else if (targetActivity != null || preservePending) {
             instance.Internal().logAutoScreen(screenName, attrs, adoptPending, targetActivity, preservePending)
         } else {
             instance.Internal().logAutoScreen(screenName, attrs, adoptPending)
@@ -1746,12 +1761,42 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
     internal fun clearPendingNavigation(activity: Activity?, controllerId: Int) {
         var visitToRelog: AutoActivityVisit? = null
         var composeClaimToRelog: ComposeScreenClaim? = null
+        val visibleEntriesToFlush = ArrayList<PendingNavLog>()
         synchronized(this) {
             clearPendingNavigationForLocked(activity, controllerId)
+            val iterator = pendingNavLogs.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                val entryActivity = entry.activityRef.get()
+                val matchesActivity = activity == null || entryActivity == null || entryActivity === activity
+                val matchesController = controllerId == 0 || entry.controllerId == controllerId
+                if (matchesActivity && matchesController && entry.remainingFrames < entry.initialFrames) {
+                    if (entryActivity != null) {
+                        visibleEntriesToFlush.add(entry)
+                    }
+                    iterator.remove()
+                }
+            }
+            if (pendingNavLogs.isEmpty()) {
+                val pending = pendingNavLogRunnable
+                if (pending != null) {
+                    pendingNavLogRunnable = null
+                    cancelPendingNavScheduleLocked(pending)
+                }
+            }
             val cancelled = cancelPendingNavLogLocked(onlyForActivity = activity, onlyForControllerId = controllerId)
-            val displaced = cancelled.displacedVisit
-            val displacedBridge = cancelled.displacedBridgeClaim
+            val displaced = if (visibleEntriesToFlush.isNotEmpty()) {
+                visibleEntriesToFlush.first().displacedVisit
+            } else {
+                cancelled.displacedVisit
+            }
+            val displacedBridge = if (visibleEntriesToFlush.isNotEmpty()) {
+                visibleEntriesToFlush.first().displacedBridgeClaim
+            } else {
+                cancelled.displacedBridgeClaim
+            }
             if (
+                visibleEntriesToFlush.isEmpty() &&
                 activity != null &&
                 !activity.isFinishing &&
                 isTrackingPermitted() &&
@@ -1781,7 +1826,28 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                         )
                     }
                 }
+            } else if (
+                visibleEntriesToFlush.isNotEmpty() &&
+                activity != null &&
+                !activity.isFinishing &&
+                isTrackingPermitted() &&
+                !manualScreenLoggingDetected &&
+                !isActivitySkipped(activity) &&
+                appStateManager.currentActivity?.get() === activity &&
+                displaced != null &&
+                displaced.activityRef.get() === activity
+            ) {
+                visitToRelog = displaced
+                composeClaimToRelog = composeScreenClaims.firstOrNull { it.controllerId == displaced.controllerId }
             }
+        }
+        if (visibleEntriesToFlush.isNotEmpty()) {
+            flushPendingNavLogEntries(
+                visibleEntriesToFlush,
+                allowAdoptPendingOnLast = visitToRelog == null,
+                allowFinishing = true,
+                invokeOnLogged = visitToRelog == null,
+            )
         }
         val relog = visitToRelog ?: return
         val target = activity ?: return
@@ -1863,9 +1929,10 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
      * - `true`: screen view was carried over or immediately suppressed/excluded while tracking is
      *   enabled, so the bridge should advance `lastBackStackEntryId`.
      * - `false`: tracking is off, manual-latched, host Activity is not yet resumed, or route
-     *   logging was deferred to the next frame so destination-scoped Compose `TrackScreen` claims
-     *   and `ExcludeFromScreenTracking` exclusions can take effect first (`onLogged` is invoked
-     *   once the deferred destination is logged, superseded by a Compose claim, or suppressed).
+     *   logging was deferred (two Choreographer frames for Compose destinations, one frame for
+     *   Fragment destinations) so destination-scoped Compose `TrackScreen` claims and
+     *   `ExcludeFromScreenTracking` exclusions can take effect first (`onLogged` is invoked once
+     *   the deferred destination is logged, superseded by a Compose claim, or suppressed).
      */
     internal fun onNavigationDestinationChanged(
         activity: Activity?,
@@ -1937,14 +2004,26 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             if (lastQueuedForController != null && lastQueuedForController.destinationIdentity == destinationIdentity) {
                 return false
             }
+            // Preserve any placement ID minted for an earlier still-queued destination before
+            // clearing the Activity's bound/pending ID for this new destination.
+            val previousQueuedForActivity = pendingNavLogs.lastOrNull { it.activityRef.get() === resolved }
+            if (previousQueuedForActivity != null && previousQueuedForActivity.capturedPendingScreenViewId == null) {
+                previousQueuedForActivity.capturedPendingScreenViewId =
+                    appStateManager.takePendingScreenViewIdForActivity(resolved)
+            }
             // Clear the previous route's bound ID and any stale pending placement ID now so a
             // placement requested immediately after navigate() mints a fresh pending ID that the
-            // deferred destination (or its TrackScreen claim) adopts on the next frame.
-            // Save the displaced visit on the queued entry so an immediate 1-frame popBackStack
+            // deferred destination (or its TrackScreen claim) adopts once settled.
+            // Save the displaced visit on the queued entry so an immediate same-frame popBackStack
             // back to the already-logged route can restore its binding without losing screen_view_id.
             val displacedVisit = getActiveAutoLoggedVisitLocked(resolved)
             clearAutoBoundVisitLocked(resolved)
             appStateManager.clearBoundScreenViewIdForActivity(resolved)
+            val settleFrames = if (requiresExactDestinationOwner) {
+                NAV_SETTLE_FRAMES
+            } else {
+                1
+            }
             pendingNavLogs.add(
                 PendingNavLog(
                     activityRef = WeakReference(resolved),
@@ -1956,6 +2035,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     requiresExactDestinationOwner = requiresExactDestinationOwner,
                     displacedVisit = displacedVisit,
                     displacedBridgeClaim = displacedBridgeClaim,
+                    initialFrames = settleFrames,
                 ),
             )
             if (pendingNavLogRunnable != null) {
@@ -1974,6 +2054,8 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
     }
 
     private fun evaluatePendingNavigationLogs(expectedRunnable: Runnable) {
+        var nextRunnable: Runnable? = null
+        var hasRemainingForAny = false
         val entries: List<PendingNavLog> = synchronized(this) {
             if (pendingNavLogRunnable !== expectedRunnable) {
                 return
@@ -1982,11 +2064,40 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             if (pendingNavLogs.isEmpty()) {
                 return
             }
-            val drained = ArrayList(pendingNavLogs)
-            pendingNavLogs.clear()
-            drained
+            val ready = ArrayList<PendingNavLog>()
+            var blockedByUnready = false
+            val iterator = pendingNavLogs.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                if (!blockedByUnready && entry.remainingFrames <= 1) {
+                    ready.add(entry)
+                    iterator.remove()
+                } else {
+                    blockedByUnready = true
+                    if (entry.remainingFrames > 1) {
+                        entry.remainingFrames -= 1
+                    }
+                }
+            }
+            if (pendingNavLogs.isNotEmpty()) {
+                hasRemainingForAny = true
+                lateinit var runnable: Runnable
+                runnable = Runnable { evaluatePendingNavigationLogs(runnable) }
+                pendingNavLogRunnable = runnable
+                nextRunnable = runnable
+            }
+            ready
         }
-        flushPendingNavLogEntries(entries, allowAdoptPendingOnLast = true, allowFinishing = true)
+        if (nextRunnable != null) {
+            postNavNextFrame(nextRunnable!!)
+        }
+        if (entries.isNotEmpty()) {
+            flushPendingNavLogEntries(
+                entries,
+                allowAdoptPendingOnLast = !hasRemainingForAny,
+                allowFinishing = true,
+            )
+        }
     }
 
     private fun flushPendingNavLogEntries(
@@ -1994,6 +2105,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         allowAdoptPendingOnLast: Boolean,
         allowFinishing: Boolean = false,
         preservePendingOnNonAdopt: Boolean = true,
+        invokeOnLogged: Boolean = true,
     ) {
         for (i in entries.indices) {
             val entry = entries[i]
@@ -2033,18 +2145,24 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 candidate
             }
             if (shouldAdvanceOnly) {
-                entry.onLogged?.invoke()
+                if (invokeOnLogged) {
+                    entry.onLogged?.invoke()
+                }
                 continue
             }
             if (target == null) {
                 continue
             }
             val targetForBinding = if (appStateManager.currentActivity?.get() === target) null else target
+            val capturedId = entry.capturedPendingScreenViewId
+            val effectiveAdopt = capturedId == null && isLastForActivity
             val screenViewId = logAutoScreenEvent(
                 screenName = entry.screenName,
-                adoptPending = isLastForActivity,
+                adoptPending = effectiveAdopt,
                 targetActivity = targetForBinding,
                 preservePending = preservePendingOnNonAdopt && !isLastForActivity,
+                explicitScreenViewId = capturedId,
+                bindToActivity = isLastForActivity,
             )
             if (screenViewId != null) {
                 synchronized(this) {
@@ -2058,7 +2176,9 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                         ),
                     )
                 }
-                entry.onLogged?.invoke()
+                if (invokeOnLogged) {
+                    entry.onLogged?.invoke()
+                }
             }
         }
     }
@@ -2326,6 +2446,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
     @Suppress("UNUSED_PARAMETER")
     fun onComposeScreenExcluded(activity: Activity?, exclusionToken: Any, owner: Any? = null) {
         val suppressedNavCallbacks = ArrayList<() -> Unit>()
+        var earlierPendingNavLogs: List<PendingNavLog> = emptyList()
         synchronized(this) {
             pruneComposeExclusionsLocked()
             val resolved = activity ?: appStateManager.currentActivity?.get()
@@ -2343,7 +2464,17 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             )
             if (resolved != null) {
                 cancelPendingActivityLocked(onlyForActivity = resolved)
-                val cancelled = cancelPendingNavLogLocked(onlyForActivity = resolved)
+                val (earlier, latestCallback) = if (owner != null) {
+                    popPendingNavLogsForComposeLocked(activity = resolved, owner = owner)
+                } else {
+                    emptyList<PendingNavLog>() to null
+                }
+                earlierPendingNavLogs = earlier
+                val cancelled = if (latestCallback != null) {
+                    CancelledNavLogs(listOf(latestCallback), null, null, removedAny = true)
+                } else {
+                    cancelPendingNavLogLocked(onlyForActivity = resolved)
+                }
                 if (!resolved.isChangingConfigurations && isTrackingPermitted() && !manualScreenLoggingDetected) {
                     suppressedNavCallbacks.addAll(cancelled.callbacks)
                     clearPendingConfigChangeForActivityLocked(resolved)
@@ -2353,6 +2484,13 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     }
                 }
             }
+        }
+        if (earlierPendingNavLogs.isNotEmpty()) {
+            flushPendingNavLogEntries(
+                earlierPendingNavLogs,
+                allowAdoptPendingOnLast = false,
+                preservePendingOnNonAdopt = true,
+            )
         }
         for (callback in suppressedNavCallbacks) {
             callback()
@@ -2563,6 +2701,13 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         internal const val KEY_MANUAL_LATCH_APP_VERSION: String = "mp_has_manual_screen_views_app_version"
         internal const val OBFUSCATED_RESOURCE_NAME: String = "0_resource_name_obfuscated"
         private const val ONE_FRAME_DELAY_MS: Long = 16L
+
+        // Two frames covers exactly one extra frame. navigation-compose 2.8+ composes the
+        // destination one frame after NavHost sees the back stack (LaunchedEffect + animateTo).
+        // The TrackScreen claim wins only because the settle check is Handler-posted after that
+        // frame; a future Navigation change that delays destination composition further would
+        // silently reintroduce double views.
+        private const val NAV_SETTLE_FRAMES: Int = 2
         private const val DECOR_ATTACH_FALLBACK_MS: Long = 500L
         private const val CONFIG_CHANGE_TTL_MS: Long = 5000L
         private const val COMPOSE_IDENTITY_PREFIX: String = "compose:"

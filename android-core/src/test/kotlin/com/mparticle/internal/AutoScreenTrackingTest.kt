@@ -187,11 +187,19 @@ class AutoScreenTrackingTest {
         }
     }
 
-    private fun flushFrames() {
+    private fun flushSingleFrame() {
         val snapshot = ArrayList(pendingFrames)
         pendingFrames.clear()
         for (runnable in snapshot) {
             runnable.run()
+        }
+    }
+
+    private fun flushFrames() {
+        var iterations = 0
+        while (pendingFrames.isNotEmpty()) {
+            assertTrue("Exceeded frame flush bound", iterations++ < 10)
+            flushSingleFrame()
         }
     }
 
@@ -1583,6 +1591,8 @@ class AutoScreenTrackingTest {
         appStateManager.onActivityResumed(oldActivity)
         assertFalse(autoScreenTracker.onNavigationDestinationChanged(oldActivity, "home", "entry-1", controllerId = 10))
         delayedCalls.last().first.run()
+        assertEquals(0, capturedScreenMessages().size)
+        delayedCalls.last().first.run()
         val homeId = appStateManager.getCurrentScreenViewId()
         assertNotNull(homeId)
         assertEquals(1, capturedScreenMessages().size)
@@ -1812,6 +1822,10 @@ class AutoScreenTrackingTest {
         assertEquals(2, delayedCalls.size)
         assertEquals(16L, delayedCalls[1].second)
         delayedCalls[1].first.run()
+        assertEquals(3, delayedCalls.size)
+        assertEquals(16L, delayedCalls[2].second)
+        assertEquals(0, capturedScreenMessages().size)
+        delayedCalls[2].first.run()
         assertEquals(1, capturedScreenMessages().size)
 
         // Plain Activity: decorView.post replaces the 500 ms ceiling with the 16 ms 1-frame fallback.
@@ -1829,13 +1843,13 @@ class AutoScreenTrackingTest {
 
         appStateManager.onActivityResumed(plainActivity)
         assertEquals(1, plainDecorRunnables.size)
-        assertEquals(3, delayedCalls.size)
-        assertEquals(500L, delayedCalls[2].second)
+        assertEquals(4, delayedCalls.size)
+        assertEquals(500L, delayedCalls[3].second)
 
         plainDecorRunnables[0].run()
-        assertEquals(4, delayedCalls.size)
-        assertEquals(16L, delayedCalls[3].second)
-        delayedCalls[3].first.run()
+        assertEquals(5, delayedCalls.size)
+        assertEquals(16L, delayedCalls[4].second)
+        delayedCalls[4].first.run()
         assertEquals(2, capturedScreenMessages().size)
     }
 
@@ -2823,15 +2837,89 @@ class AutoScreenTrackingTest {
         Mockito.verify(mockHandler, Mockito.never()).postDelayed(Mockito.any(), Mockito.anyLong())
         assertEquals(0, capturedScreenMessages().size)
 
-        // Running the Choreographer vsync callback posts the evaluation runnable onto mainHandler
-        // so all Compose frame effects for that vsync complete before the route logs.
+        // First Choreographer vsync posts the first tick onto mainHandler, which decrements
+        // the Compose destination's settle counter and schedules the second Choreographer frame.
         frameCallbacks[0].doFrame(16_666_667L)
         assertEquals(1, postedRunnables.size)
         postedRunnables[0].run()
+        assertEquals(2, frameCallbacks.size)
+        assertEquals(0, capturedScreenMessages().size)
+
+        // Second vsync posts the final evaluation runnable onto mainHandler and logs the route.
+        frameCallbacks[1].doFrame(33_333_334L)
+        assertEquals(2, postedRunnables.size)
+        postedRunnables[1].run()
 
         assertTrue(advanced)
         assertEquals(1, capturedScreenMessages().size)
         assertEquals("route/home", capturedScreenMessages()[0].optString(MessageKey.NAME))
+    }
+
+    @Test
+    fun testComposeTrackScreenClaimArrivingOnSecondVsyncSupersedesNavRoute() {
+        val mockChoreographer = Mockito.mock(android.view.Choreographer::class.java)
+        val frameCallbacks = ArrayList<android.view.Choreographer.FrameCallback>()
+        Mockito.doAnswer { invocation ->
+            frameCallbacks.add(invocation.getArgument(0))
+            null
+        }.`when`(mockChoreographer).postFrameCallback(Mockito.any())
+        val mockHandler = Mockito.mock(Handler::class.java)
+        val postedRunnables = ArrayList<Runnable>()
+        Mockito.`when`(mockHandler.post(Mockito.any())).thenAnswer { invocation ->
+            postedRunnables.add(invocation.getArgument(0))
+            true
+        }
+        autoScreenTracker.frameScheduler = null
+        autoScreenTracker.frameCanceller = null
+        autoScreenTracker.choreographerProvider = { mockChoreographer }
+        autoScreenTracker.mainHandler = mockHandler
+
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+        Mockito.clearInvocations(mockHandler)
+
+        val promoEntryOwner = Any()
+        var promoAdvanced = false
+        assertFalse(
+            autoScreenTracker.onNavigationDestinationChanged(
+                activity = mainActivity,
+                screenName = "promo",
+                destinationIdentity = "entry-promo",
+                controllerId = 21,
+                destinationOwner = promoEntryOwner,
+                onLogged = { promoAdvanced = true },
+            ),
+        )
+        assertEquals(1, frameCallbacks.size)
+
+        // Frame 1 delivers collectAsState() in Compose; route must not log yet.
+        frameCallbacks[0].doFrame(16_666_667L)
+        assertEquals(1, postedRunnables.size)
+        postedRunnables[0].run()
+        assertEquals(2, frameCallbacks.size)
+        assertEquals(0, capturedScreenMessages().size)
+
+        // Frame 2 fires its Choreographer callback (posting evaluation to mainHandler),
+        // then Compose finishes the frame and runs TrackScreen's DisposableEffect before
+        // the posted evaluation runs.
+        frameCallbacks[1].doFrame(33_333_334L)
+        assertEquals(2, postedRunnables.size)
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "PromoBanner",
+                owner = promoEntryOwner,
+            ),
+        )
+        postedRunnables[1].run()
+
+        assertTrue(promoAdvanced)
+        val msgs = capturedScreenMessages()
+        assertEquals(1, msgs.size)
+        assertEquals("PromoBanner", msgs[0].optString(MessageKey.NAME))
+        assertFalse(msgs[0].optJSONObject(MessageKey.ATTRIBUTES)?.has("is_auto_page_view") == true)
     }
 
     @Test
@@ -3207,6 +3295,91 @@ class AutoScreenTrackingTest {
         assertNotEquals(placementId, msgs[0].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id"))
         assertEquals("SecondScreen", msgs[1].optString(MessageKey.NAME))
         assertEquals(placementId, msgs[1].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id"))
+        assertEquals(placementId, appStateManager.getBoundScreenViewIdForActivity(mainActivity))
+    }
+
+    @Test
+    fun testInjectedFrameSchedulerRunsTwoFrameComposeSettleAndOneFrameFragmentSettle() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        assertFalse(
+            autoScreenTracker.onNavigationDestinationChanged(
+                activity = mainActivity,
+                screenName = "route/fragment",
+                destinationIdentity = "entry-fragment",
+                controllerId = 30,
+                requiresExactDestinationOwner = false,
+            ),
+        )
+        flushSingleFrame()
+        assertEquals(1, capturedScreenMessages().size)
+        assertEquals("route/fragment", capturedScreenMessages()[0].optString(MessageKey.NAME))
+        assertEquals(0, pendingFrames.size)
+
+        assertFalse(
+            autoScreenTracker.onNavigationDestinationChanged(
+                activity = mainActivity,
+                screenName = "route/compose",
+                destinationIdentity = "entry-compose",
+                controllerId = 30,
+                requiresExactDestinationOwner = true,
+            ),
+        )
+        flushSingleFrame()
+        assertEquals(1, capturedScreenMessages().size)
+        assertEquals(1, pendingFrames.size)
+
+        flushSingleFrame()
+        assertEquals(2, capturedScreenMessages().size)
+        assertEquals("route/compose", capturedScreenMessages()[1].optString(MessageKey.NAME))
+        assertEquals(0, pendingFrames.size)
+    }
+
+    @Test
+    fun testSecondFramePopBackToComposeRouteSkipsFlushedOnLoggedAndRelogsDisplayedRoute() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        assertFalse(autoScreenTracker.onNavigationDestinationChanged(mainActivity, "route/x", "entry-x", controllerId = 31))
+        flushFrames()
+        val xId = appStateManager.getBoundScreenViewIdForActivity(mainActivity)
+        assertNotNull(xId)
+        assertEquals(1, capturedScreenMessages().size)
+
+        var yAdvanced = false
+        assertFalse(
+            autoScreenTracker.onNavigationDestinationChanged(
+                activity = mainActivity,
+                screenName = "route/y",
+                destinationIdentity = "entry-y",
+                controllerId = 31,
+                onLogged = { yAdvanced = true },
+            ),
+        )
+
+        // Advance one frame so route/y is visible (remainingFrames < initialFrames) but not yet logged.
+        flushSingleFrame()
+        assertEquals(1, capturedScreenMessages().size)
+        assertEquals(1, pendingFrames.size)
+
+        // Popping back to route/x during the second settle frame flushes route/y without advancing
+        // the bridge to the popped entry, then re-logs route/x as the displayed visit.
+        val placementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(placementId)
+        autoScreenTracker.clearPendingNavigation(mainActivity, controllerId = 31)
+        flushFrames()
+
+        assertFalse(yAdvanced)
+        val msgs = capturedScreenMessages()
+        assertEquals(3, msgs.size)
+        assertEquals("route/x", msgs[0].optString(MessageKey.NAME))
+        assertEquals("route/y", msgs[1].optString(MessageKey.NAME))
+        assertEquals("route/x", msgs[2].optString(MessageKey.NAME))
+        assertNotEquals(placementId, msgs[1].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id"))
+        assertEquals(placementId, msgs[2].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id"))
         assertEquals(placementId, appStateManager.getBoundScreenViewIdForActivity(mainActivity))
     }
 }
