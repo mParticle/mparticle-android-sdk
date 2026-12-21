@@ -20,7 +20,6 @@ import com.mparticle.identity.IdentityApi
 import com.mparticle.identity.MParticleUser
 import com.mparticle.internal.CoreCallbacks
 import com.mparticle.internal.CoreCallbacks.KitListener
-import com.mparticle.testutils.TestingUtils
 import junit.framework.TestCase
 import org.json.JSONArray
 import org.json.JSONException
@@ -92,8 +91,41 @@ class GoogleAnalyticsFirebaseGA4KitTest {
         TestCase.assertEquals("eventName", firebaseEvent.key)
         TestCase.assertEquals(0, firebaseEvent.value.size())
 
-        for (i in 0..9) {
-            val event = TestingUtils.getInstance().randomMPEventRich
+        val events =
+            listOf(
+                MPEvent
+                    .Builder("Navigation Event", MParticle.EventType.Navigation)
+                    .customAttributes(
+                        mapOf(
+                            "simple_key" to "simple_value",
+                            "key with spaces" to "value with spaces",
+                            "123leading_digits" to "digits_value",
+                            "firebase_prefixed" to "prefixed_value",
+                            "nullable_value_key" to null,
+                        ),
+                    ).build(),
+                MPEvent
+                    .Builder("Product Search", MParticle.EventType.Search)
+                    .customAttributes(
+                        mapOf(
+                            "search term" to "running shoes",
+                            "category" to "footwear",
+                        ),
+                    ).build(),
+                MPEvent
+                    .Builder("ga_custom_event_name_exceeding_forty_characters_limit", MParticle.EventType.Transaction)
+                    .customAttributes(
+                        mapOf(
+                            "attribute_key_exceeding_forty_characters_length" to "a".repeat(520),
+                        ),
+                    ).build(),
+                MPEvent
+                    .Builder("No Attributes Event", MParticle.EventType.Other)
+                    .customAttributes(emptyMap<String, String>())
+                    .build(),
+            )
+
+        for (event in events) {
             firebaseSdk.clearLoggedEvents()
             kitInstance.logEvent(event)
             TestCase.assertEquals(1, firebaseSdk.loggedEvents.size)
