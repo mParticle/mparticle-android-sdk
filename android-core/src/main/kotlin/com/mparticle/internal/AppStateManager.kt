@@ -154,10 +154,14 @@ constructor(context: Context, unitTesting: Boolean = false) {
         pending.id
     }
 
-    internal fun clearBoundScreenViewIdForActivity(activity: Activity) {
+    internal fun clearBoundScreenViewIdForActivity(activity: Activity, removePartnerOverlayBindings: Boolean = true) {
         synchronized(this) {
             removeBoundScreenViewId(activity)
-            removeOverlayBindings(activity)
+            if (removePartnerOverlayBindings) {
+                removeOverlayBindings(activity)
+            } else {
+                removeOverlayBindingForOverlay(activity)
+            }
             if (pendingScreenViewId?.activityRef?.get() === activity) {
                 pendingScreenViewId = null
             }
@@ -169,6 +173,10 @@ constructor(context: Context, unitTesting: Boolean = false) {
 
     internal fun isOverlayOrNestedOverlayForAutoTracking(activity: Activity): Boolean = synchronized(this) {
         isOverlayOrNestedOverlay(activity)
+    }
+
+    internal fun getOverlayPartnerForAutoTracking(activity: Activity): Activity? = synchronized(this) {
+        lookupOverlayBinding(activity)?.partnerRef?.get()
     }
 
     internal fun isEarlyManualLogRecordedForActivity(activity: Activity): Boolean = synchronized(this) {

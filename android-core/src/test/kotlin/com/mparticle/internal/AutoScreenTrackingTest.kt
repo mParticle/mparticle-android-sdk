@@ -1644,8 +1644,18 @@ class AutoScreenTrackingTest {
         flushFrames()
         assertEquals(1, capturedScreenMessages().size)
         assertNull(appStateManager.getCurrentScreenViewId())
-        // Even if the interstitial requests placements while open, returning to the host restores originalId.
+        // Even if the interstitial requests placements or emits a navigation callback while open,
+        // returning to the host restores originalId.
         appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertTrue(
+            autoScreenTracker.onNavigationDestinationChanged(
+                billingInterstitial,
+                "billing/sheet",
+                "entry-billing-sheet",
+                controllerId = 71,
+            ),
+        )
+        flushFrames()
 
         // Closing the interstitial and returning to the host keeps originalId without re-logging.
         appStateManager.onActivityPaused(billingInterstitial)
@@ -3382,4 +3392,472 @@ class AutoScreenTrackingTest {
         assertEquals(placementId, msgs[2].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id"))
         assertEquals(placementId, appStateManager.getBoundScreenViewIdForActivity(mainActivity))
     }
+
+    @Test
+    fun testPartnerExcludedActivityReturnLogsFreshScreenViewId() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val excludedActivity = Mockito.mock(SampleExcludedActivity::class.java)
+        Mockito.`when`(excludedActivity.taskId).thenReturn(1)
+        MParticle.Navigation.excludeActivities(SampleExcludedActivity::class.java)
+        assertEquals(
+            AutoScreenSkipList.ActivitySkipReason.PARTNER_EXCLUSION_OR_WRAPPER,
+            AutoScreenSkipList.classifyActivitySkip(excludedActivity),
+        )
+
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+        val originalId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(originalId)
+        assertEquals(1, capturedScreenMessages().size)
+
+        appStateManager.onActivityPaused(mainActivity)
+        appStateManager.onActivityResumed(excludedActivity)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertNull(appStateManager.getCurrentScreenViewId())
+
+        appStateManager.onActivityPaused(excludedActivity)
+        appStateManager.onActivityDestroyed(excludedActivity)
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+        assertEquals(2, capturedScreenMessages().size)
+        val returnedId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(returnedId)
+        assertNotEquals(originalId, returnedId)
+    }
+
+    @Test
+    fun testManifestNoTrackActivityReturnLogsFreshScreenViewId() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val manifestActivity = Mockito.mock(SampleDetailActivity::class.java)
+        Mockito.`when`(manifestActivity.taskId).thenReturn(1)
+        val comp = Mockito.mock(ComponentName::class.java)
+        Mockito.`when`(comp.className).thenReturn("com.example.app.NoTrackActivity")
+        val pm = Mockito.mock(PackageManager::class.java)
+        val info = ActivityInfo()
+        val meta = Mockito.mock(Bundle::class.java)
+        Mockito.`when`(meta.getBoolean(AutoScreenSkipList.META_DATA_NO_TRACK, false)).thenReturn(true)
+        info.metaData = meta
+        Mockito.`when`(manifestActivity.componentName).thenReturn(comp)
+        Mockito.`when`(manifestActivity.packageManager).thenReturn(pm)
+        @Suppress("DEPRECATION")
+        Mockito.`when`(pm.getActivityInfo(comp, PackageManager.GET_META_DATA)).thenReturn(info)
+        assertEquals(
+            AutoScreenSkipList.ActivitySkipReason.PARTNER_EXCLUSION_OR_WRAPPER,
+            AutoScreenSkipList.classifyActivitySkip(manifestActivity),
+        )
+
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+        val originalId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(originalId)
+        assertEquals(1, capturedScreenMessages().size)
+
+        appStateManager.onActivityPaused(mainActivity)
+        appStateManager.onActivityResumed(manifestActivity)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertNull(appStateManager.getCurrentScreenViewId())
+
+        appStateManager.onActivityPaused(manifestActivity)
+        appStateManager.onActivityDestroyed(manifestActivity)
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+        assertEquals(2, capturedScreenMessages().size)
+        val returnedId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(returnedId)
+        assertNotEquals(originalId, returnedId)
+    }
+
+    @Test
+    fun testWrapperHostActivityReturnLogsFreshScreenViewId() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val wrapperActivity = Mockito.mock(crc64SampleWrapperActivity::class.java)
+        Mockito.`when`(wrapperActivity.taskId).thenReturn(1)
+        assertEquals(
+            AutoScreenSkipList.ActivitySkipReason.PARTNER_EXCLUSION_OR_WRAPPER,
+            AutoScreenSkipList.classifyActivitySkip(wrapperActivity),
+        )
+
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+        val originalId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(originalId)
+        assertEquals(1, capturedScreenMessages().size)
+
+        appStateManager.onActivityPaused(mainActivity)
+        appStateManager.onActivityResumed(wrapperActivity)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertNull(appStateManager.getCurrentScreenViewId())
+
+        // Same-instance pause/resume of a wrapper host preserves a placement-minted screen_view_id.
+        val wrapperPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(wrapperPlacementId)
+        appStateManager.onActivityPaused(wrapperActivity)
+        appStateManager.onActivityResumed(wrapperActivity)
+        flushFrames()
+        assertEquals(wrapperPlacementId, appStateManager.getCurrentScreenViewId())
+        assertEquals(wrapperPlacementId, appStateManager.getOrCreateScreenViewIdForPlacement())
+
+        appStateManager.onActivityPaused(wrapperActivity)
+        appStateManager.onActivityDestroyed(wrapperActivity)
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+        assertEquals(2, capturedScreenMessages().size)
+        val returnedId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(returnedId)
+        assertNotEquals(originalId, returnedId)
+    }
+
+    @Test
+    fun testExcludedRouteReturnLogsFreshScreenViewId() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        MParticle.Navigation.excludeRoutes("internal/splash")
+        appStateManager.onActivityResumed(mainActivity)
+
+        assertFalse(autoScreenTracker.onNavigationDestinationChanged(mainActivity, "route/home", "entry-home", controllerId = 41))
+        flushFrames()
+        val firstHomeId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(firstHomeId)
+        assertEquals(1, capturedScreenMessages().size)
+
+        assertTrue(autoScreenTracker.onNavigationDestinationChanged(mainActivity, "internal/splash", "entry-splash", controllerId = 41))
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertNull(appStateManager.getCurrentScreenViewId())
+
+        // Same-Activity pause/resume on an excluded route preserves a placement-minted screen_view_id
+        // across both Destination and Suppressed controller states without falling back to Activity logging.
+        var currentControllerState: AutoScreenTracker.SingleControllerState =
+            AutoScreenTracker.SingleControllerState.Destination(
+                controllerId = 41,
+                screenName = "internal/splash",
+                destinationIdentity = "entry-splash",
+                onLogged = {},
+            )
+        AutoScreenTracker.registerNavigationCallbacks(
+            resetCallback = Runnable {},
+            clearEntriesCallback = Runnable {},
+            queryCallback = { currentControllerState },
+        )
+        val excludedRoutePlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(excludedRoutePlacementId)
+        appStateManager.onActivityPaused(mainActivity)
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertEquals(excludedRoutePlacementId, appStateManager.getCurrentScreenViewId())
+        assertEquals(excludedRoutePlacementId, appStateManager.getOrCreateScreenViewIdForPlacement())
+
+        currentControllerState = AutoScreenTracker.SingleControllerState.Suppressed(controllerId = 41)
+        appStateManager.onActivityPaused(mainActivity)
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertEquals(excludedRoutePlacementId, appStateManager.getCurrentScreenViewId())
+        assertEquals(excludedRoutePlacementId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        AutoScreenTracker.resetNavigationListeners()
+
+        assertFalse(autoScreenTracker.onNavigationDestinationChanged(mainActivity, "route/home", "entry-home", controllerId = 41))
+        flushFrames()
+        assertEquals(2, capturedScreenMessages().size)
+        val secondHomeId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(secondHomeId)
+        assertNotEquals(firstHomeId, secondHomeId)
+    }
+
+    @Test
+    fun testExcludeFromScreenTrackingSameActivityAndCrossActivityReturnLogFreshScreenViewId() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val catalogToken = Any()
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = catalogToken,
+                screenName = "Catalog",
+            ),
+        )
+        val firstId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(firstId)
+        assertEquals(1, capturedScreenMessages().size)
+
+        // Same-Activity ExcludeFromScreenTracking composition clears a placement-only pending ID
+        // even before an auto-logged visit owns the binding.
+        val placementActivity = Mockito.mock(SampleDetailActivity::class.java)
+        Mockito.`when`(placementActivity.taskId).thenReturn(2)
+        appStateManager.onActivityResumed(placementActivity)
+        val pendingPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(pendingPlacementId)
+        assertEquals(pendingPlacementId, appStateManager.getBoundScreenViewIdForActivity(placementActivity))
+        val placementExclusion = Any()
+        autoScreenTracker.onComposeScreenExcluded(placementActivity, placementExclusion)
+        assertNull(appStateManager.getBoundScreenViewIdForActivity(placementActivity))
+        autoScreenTracker.onComposeScreenExclusionReleased(placementActivity, placementExclusion)
+        appStateManager.onActivityPaused(placementActivity)
+        appStateManager.onActivityDestroyed(placementActivity)
+
+        // Same-Activity ExcludeFromScreenTracking composition clears bound screen_view_id even with no pending nav logs.
+        appStateManager.onActivityResumed(mainActivity)
+        val sameActivityExclusion = Any()
+        autoScreenTracker.onComposeScreenExcluded(mainActivity, sameActivityExclusion)
+        assertNull(appStateManager.getBoundScreenViewIdForActivity(mainActivity))
+        assertEquals(1, capturedScreenMessages().size)
+
+        // Disposing ExcludeFromScreenTracking re-logs the active Compose screen with a fresh screen_view_id.
+        autoScreenTracker.onComposeScreenExclusionReleased(mainActivity, sameActivityExclusion)
+        flushMainThread()
+        flushFrames()
+        assertEquals(2, capturedScreenMessages().size)
+        val secondId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(secondId)
+        assertNotEquals(firstId, secondId)
+
+        // Cross-Activity ExcludeFromScreenTracking screen never promotes lastPausedActiveVisit to interstitial return.
+        val excludedComposeActivity = Mockito.mock(SampleDetailActivity::class.java)
+        Mockito.`when`(excludedComposeActivity.taskId).thenReturn(1)
+        val crossActivityExclusion = Any()
+        appStateManager.onActivityPaused(mainActivity)
+        autoScreenTracker.onComposeScreenExcluded(excludedComposeActivity, crossActivityExclusion)
+        appStateManager.onActivityResumed(excludedComposeActivity)
+        flushFrames()
+        assertEquals(2, capturedScreenMessages().size)
+        assertNull(appStateManager.getCurrentScreenViewId())
+
+        appStateManager.onActivityPaused(excludedComposeActivity)
+        autoScreenTracker.onComposeScreenExclusionReleased(excludedComposeActivity, crossActivityExclusion)
+        appStateManager.onActivityDestroyed(excludedComposeActivity)
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+        assertEquals(3, capturedScreenMessages().size)
+        val thirdId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(thirdId)
+        assertNotEquals(secondId, thirdId)
+    }
+
+    @Test
+    fun testSdkPrefixedActivityWithManifestNoTrackReturnLogsFreshScreenViewId() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val billingNoTrack = Mockito.mock(SampleDetailActivity::class.java)
+        Mockito.`when`(billingNoTrack.taskId).thenReturn(1)
+        val billingComponent = Mockito.mock(ComponentName::class.java)
+        Mockito.`when`(billingComponent.className).thenReturn("com.android.billingclient.api.ProxyBillingActivity")
+        val pm = Mockito.mock(PackageManager::class.java)
+        val info = ActivityInfo()
+        val meta = Mockito.mock(Bundle::class.java)
+        Mockito.`when`(meta.getBoolean(AutoScreenSkipList.META_DATA_NO_TRACK, false)).thenReturn(true)
+        info.metaData = meta
+        Mockito.`when`(billingNoTrack.componentName).thenReturn(billingComponent)
+        Mockito.`when`(billingNoTrack.packageManager).thenReturn(pm)
+        @Suppress("DEPRECATION")
+        Mockito.`when`(pm.getActivityInfo(billingComponent, PackageManager.GET_META_DATA)).thenReturn(info)
+        assertEquals(
+            AutoScreenSkipList.ActivitySkipReason.PARTNER_EXCLUSION_OR_WRAPPER,
+            AutoScreenSkipList.classifyActivitySkip(billingNoTrack),
+        )
+
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+        val originalId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(originalId)
+        assertEquals(1, capturedScreenMessages().size)
+
+        appStateManager.onActivityPaused(mainActivity)
+        appStateManager.onActivityResumed(billingNoTrack)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertNull(appStateManager.getCurrentScreenViewId())
+
+        appStateManager.onActivityPaused(billingNoTrack)
+        appStateManager.onActivityDestroyed(billingNoTrack)
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+        assertEquals(2, capturedScreenMessages().size)
+        val returnedId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(returnedId)
+        assertNotEquals(originalId, returnedId)
+    }
+
+    @Test
+    fun testExcludedOverlayActivityClearsInheritedBindingAndHostLogsFreshScreenViewId() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val overlayActivity = Mockito.mock(SampleOverlayActivity::class.java)
+        Mockito.`when`(overlayActivity.taskId).thenReturn(1)
+        appStateManager.overlayActivityPredicate = { it === overlayActivity }
+        MParticle.Navigation.excludeActivities(SampleOverlayActivity::class.java)
+
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+        val originalId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(originalId)
+        assertEquals(1, capturedScreenMessages().size)
+
+        appStateManager.onActivityPaused(mainActivity)
+        appStateManager.onActivityResumed(overlayActivity)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertNull(appStateManager.getCurrentScreenViewId())
+        assertNull(appStateManager.getOrCreateScreenViewIdForPlacement())
+        assertNull(appStateManager.getBoundScreenViewIdForActivity(mainActivity))
+
+        appStateManager.onActivityPaused(overlayActivity)
+        appStateManager.onActivityDestroyed(overlayActivity)
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+        assertEquals(2, capturedScreenMessages().size)
+        val returnedId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(returnedId)
+        assertNotEquals(originalId, returnedId)
+    }
+
+    @Test
+    fun testExclusionUpdateWhileInterstitialReturnVisitSavedInvalidatesReturn() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val overlayActivity = Mockito.mock(SampleOverlayActivity::class.java)
+        Mockito.`when`(overlayActivity.taskId).thenReturn(1)
+        appStateManager.overlayActivityPredicate = { it === overlayActivity }
+
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+        val originalId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(originalId)
+        assertEquals(1, capturedScreenMessages().size)
+
+        appStateManager.onActivityPaused(mainActivity)
+        appStateManager.onActivityResumed(overlayActivity)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+
+        // Excluding the overlay while it is resumed clears the inherited visit and saved return record.
+        MParticle.Navigation.excludeActivities(SampleOverlayActivity::class.java)
+        assertNull(appStateManager.getCurrentScreenViewId())
+        assertNull(appStateManager.getOrCreateScreenViewIdForPlacement())
+        assertNull(appStateManager.getBoundScreenViewIdForActivity(mainActivity))
+
+        appStateManager.onActivityPaused(overlayActivity)
+        appStateManager.onActivityDestroyed(overlayActivity)
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+        assertEquals(2, capturedScreenMessages().size)
+        val returnedId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(returnedId)
+        assertNotEquals(originalId, returnedId)
+    }
+
+    @Test
+    fun testPartnerExcludedNestedOverlayPreservesLiveOverlayBindingAndHostLogsFreshScreenViewId() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val overlayActivity = Mockito.mock(SampleOverlayActivity::class.java)
+        Mockito.`when`(overlayActivity.taskId).thenReturn(1)
+        val nestedOverlay = Mockito.mock(SampleExcludedActivity::class.java)
+        Mockito.`when`(nestedOverlay.taskId).thenReturn(1)
+        val nestedComponent = Mockito.mock(ComponentName::class.java)
+        Mockito.`when`(nestedComponent.className).thenReturn("com.stripe.android.paymentsheet.PaymentSheetActivity")
+        Mockito.`when`(nestedOverlay.componentName).thenReturn(nestedComponent)
+        appStateManager.overlayActivityPredicate = { it === overlayActivity }
+        MParticle.Navigation.excludeActivities(SampleExcludedActivity::class.java)
+
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+        val originalId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(originalId)
+        assertEquals(1, capturedScreenMessages().size)
+
+        appStateManager.onActivityPaused(mainActivity)
+        appStateManager.onActivityResumed(overlayActivity)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertEquals(originalId, appStateManager.getOrCreateScreenViewIdForPlacement())
+
+        appStateManager.onActivityPaused(overlayActivity)
+        appStateManager.onActivityResumed(nestedOverlay)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertNull(appStateManager.getBoundScreenViewIdForActivity(mainActivity))
+        assertNull(appStateManager.getOverlayPartnerForAutoTracking(nestedOverlay))
+        assertEquals(mainActivity, appStateManager.getOverlayPartnerForAutoTracking(overlayActivity))
+
+        appStateManager.onActivityPaused(nestedOverlay)
+        appStateManager.onActivityDestroyed(nestedOverlay)
+        appStateManager.onActivityResumed(overlayActivity)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertEquals(originalId, appStateManager.getOrCreateScreenViewIdForPlacement())
+
+        appStateManager.onActivityPaused(overlayActivity)
+        appStateManager.onActivityDestroyed(overlayActivity)
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+        assertEquals(2, capturedScreenMessages().size)
+        val returnedId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(returnedId)
+        assertNotEquals(originalId, returnedId)
+    }
+
+    @Test
+    fun testRuntimeExclusionOfNestedOverlayPreservesLiveOverlayBindingAndHostLogsFreshScreenViewId() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val overlayActivity = Mockito.mock(SampleOverlayActivity::class.java)
+        Mockito.`when`(overlayActivity.taskId).thenReturn(1)
+        val nestedOverlay = Mockito.mock(SampleExcludedActivity::class.java)
+        Mockito.`when`(nestedOverlay.taskId).thenReturn(1)
+        val nestedComponent = Mockito.mock(ComponentName::class.java)
+        Mockito.`when`(nestedComponent.className).thenReturn("com.stripe.android.paymentsheet.PaymentSheetActivity")
+        Mockito.`when`(nestedOverlay.componentName).thenReturn(nestedComponent)
+        appStateManager.overlayActivityPredicate = { it === overlayActivity }
+
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+        val originalId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(originalId)
+        assertEquals(1, capturedScreenMessages().size)
+
+        appStateManager.onActivityPaused(mainActivity)
+        appStateManager.onActivityResumed(overlayActivity)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertEquals(originalId, appStateManager.getOrCreateScreenViewIdForPlacement())
+
+        appStateManager.onActivityPaused(overlayActivity)
+        appStateManager.onActivityResumed(nestedOverlay)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertEquals(originalId, appStateManager.getOrCreateScreenViewIdForPlacement())
+
+        MParticle.Navigation.excludeActivities(SampleExcludedActivity::class.java)
+        assertNull(appStateManager.getBoundScreenViewIdForActivity(mainActivity))
+        assertNull(appStateManager.getOverlayPartnerForAutoTracking(nestedOverlay))
+        assertEquals(mainActivity, appStateManager.getOverlayPartnerForAutoTracking(overlayActivity))
+
+        appStateManager.onActivityPaused(nestedOverlay)
+        appStateManager.onActivityDestroyed(nestedOverlay)
+        appStateManager.onActivityResumed(overlayActivity)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertEquals(originalId, appStateManager.getOrCreateScreenViewIdForPlacement())
+
+        appStateManager.onActivityPaused(overlayActivity)
+        appStateManager.onActivityDestroyed(overlayActivity)
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+        assertEquals(2, capturedScreenMessages().size)
+        val returnedId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(returnedId)
+        assertNotEquals(originalId, returnedId)
+    }
 }
+
+@Suppress("ClassName", "ktlint:standard:class-naming")
+internal open class crc64SampleWrapperActivity : Activity()

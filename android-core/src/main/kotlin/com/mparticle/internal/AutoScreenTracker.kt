@@ -925,21 +925,70 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         return true
     }
 
-    private fun isActivitySkipped(activity: Activity): Boolean = appStateManager.isOverlayOrNestedOverlayForAutoTracking(activity) ||
-        AutoScreenSkipList.shouldSkipActivity(activity) ||
-        hasActiveComposeExclusionForActivityLocked(activity)
+    private fun classifyActivitySkipLocked(activity: Activity): AutoScreenSkipList.ActivitySkipReason {
+        if (
+            hasActiveComposeExclusionForActivityLocked(activity) ||
+            AutoScreenSkipList.isExplicitlyExcludedActivity(activity)
+        ) {
+            return AutoScreenSkipList.ActivitySkipReason.PARTNER_EXCLUSION_OR_WRAPPER
+        }
+        if (appStateManager.isOverlayOrNestedOverlayForAutoTracking(activity)) {
+            return AutoScreenSkipList.ActivitySkipReason.SDK_OR_SYSTEM_INTERSTITIAL
+        }
+        return AutoScreenSkipList.classifyActivitySkip(activity)
+    }
+
+    private fun clearExcludedActivityAndPartnersLocked(activity: Activity) {
+        val overlayPartner = appStateManager.getOverlayPartnerForAutoTracking(activity)
+        val pausedPartner = lastPausedActiveVisit?.takeIf { it.taskId == activity.taskId }?.activityRef?.get()
+        val returnPartner = skippedInterstitialReturnVisit?.takeIf { it.taskId == activity.taskId }?.activityRef?.get()
+        clearAutoBoundVisitLocked(activity)
+        if (overlayPartner != null) {
+            appStateManager.clearBoundScreenViewIdForActivity(activity)
+            if (overlayPartner !== activity) {
+                clearAutoBoundVisitLocked(overlayPartner, removePartnerOverlayBindings = false)
+                appStateManager.clearBoundScreenViewIdForActivity(overlayPartner, removePartnerOverlayBindings = false)
+            }
+        }
+        if (pausedPartner != null && pausedPartner !== activity && pausedPartner !== overlayPartner) {
+            clearAutoBoundVisitLocked(pausedPartner, removePartnerOverlayBindings = false)
+        }
+        if (
+            returnPartner != null &&
+            returnPartner !== activity &&
+            returnPartner !== overlayPartner &&
+            returnPartner !== pausedPartner
+        ) {
+            clearAutoBoundVisitLocked(returnPartner, removePartnerOverlayBindings = false)
+        }
+    }
+
+    private fun isActivitySkipped(activity: Activity): Boolean = classifyActivitySkipLocked(activity) != AutoScreenSkipList.ActivitySkipReason.NONE
+
+    private fun isReturnVisitExcludedLocked(visit: SkippedInterstitialReturnVisit?): Boolean {
+        if (visit == null) {
+            return false
+        }
+        val act = visit.activityRef.get()
+        if (act != null && isActivitySkipped(act)) {
+            return true
+        }
+        val isNavVisit = visit.destinationIdentity != null &&
+            !visit.destinationIdentity.startsWith(COMPOSE_IDENTITY_PREFIX)
+        return isNavVisit && AutoScreenSkipList.isRouteExcluded(visit.screenName)
+    }
 
     private fun getActiveAutoLoggedVisitLocked(activity: Activity): AutoActivityVisit? {
         val visit = getAutoLoggedVisitLocked(activity) ?: return null
         return if (appStateManager.getBoundScreenViewIdForActivity(activity) == visit.screenViewId) visit else null
     }
 
-    private fun clearAutoBoundVisitLocked(activity: Activity, controllerId: Int = 0) {
+    private fun clearAutoBoundVisitLocked(activity: Activity, controllerId: Int = 0, removePartnerOverlayBindings: Boolean = true) {
         val activeVisit = getActiveAutoLoggedVisitLocked(activity)
         val ownsActiveVisit = activeVisit != null && (controllerId == 0 || activeVisit.controllerId == controllerId)
         if (ownsActiveVisit) {
             removeAutoLoggedVisitLocked(activity, controllerId)
-            appStateManager.clearBoundScreenViewIdForActivity(activity)
+            appStateManager.clearBoundScreenViewIdForActivity(activity, removePartnerOverlayBindings)
         } else if (activeVisit == null) {
             removeAutoLoggedVisitLocked(activity, controllerId)
         }
@@ -998,8 +1047,13 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             ensureManualLatchSynced()
             cancelPendingActivityLocked()
             cancelPendingNavLogLocked(onlyForActivity = activity)
-            if (isActivitySkipped(activity)) {
-                if (isTrackingPermitted() && !manualScreenLoggingDetected) {
+            val skipReason = classifyActivitySkipLocked(activity)
+            if (skipReason != AutoScreenSkipList.ActivitySkipReason.NONE) {
+                if (
+                    skipReason == AutoScreenSkipList.ActivitySkipReason.SDK_OR_SYSTEM_INTERSTITIAL &&
+                    isTrackingPermitted() &&
+                    !manualScreenLoggingDetected
+                ) {
                     val paused = lastPausedActiveVisit
                     if (
                         paused != null &&
@@ -1012,6 +1066,12 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     lastPausedActiveVisit = null
                     clearAutoBoundVisitLocked(activity)
                 } else {
+                    if (pendingConfigChangeVisit?.taskId == activity.taskId) {
+                        pendingConfigChangeVisit = null
+                    }
+                    if (isTrackingPermitted() && !manualScreenLoggingDetected) {
+                        clearExcludedActivityAndPartnersLocked(activity)
+                    }
                     lastPausedActiveVisit = null
                     skippedInterstitialReturnVisit = null
                 }
@@ -1977,10 +2037,26 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 return@synchronized null
             }
             cancelPendingActivityLocked(onlyForActivity = resolved)
-            if (isActivitySkipped(resolved) || AutoScreenSkipList.isRouteExcluded(screenName)) {
+            val skipReason = classifyActivitySkipLocked(resolved)
+            val routeExcluded = AutoScreenSkipList.isRouteExcluded(screenName)
+            if (skipReason != AutoScreenSkipList.ActivitySkipReason.NONE || routeExcluded) {
                 cancelPendingNavLogLocked(onlyForActivity = resolved)
                 clearPendingConfigChangeForActivityLocked(resolved)
+                val shouldClearReturnState =
+                    skipReason == AutoScreenSkipList.ActivitySkipReason.PARTNER_EXCLUSION_OR_WRAPPER ||
+                        (skipReason == AutoScreenSkipList.ActivitySkipReason.NONE && routeExcluded)
+                if (shouldClearReturnState) {
+                    if (lastPausedActiveVisit?.activityRef?.get() === resolved || appStateManager.currentActivity?.get() === resolved) {
+                        lastPausedActiveVisit = null
+                    }
+                    if (skippedInterstitialReturnVisit?.activityRef?.get() === resolved || appStateManager.currentActivity?.get() === resolved) {
+                        skippedInterstitialReturnVisit = null
+                    }
+                }
                 clearAutoBoundVisitLocked(resolved)
+                if (shouldClearReturnState) {
+                    appStateManager.clearBoundScreenViewIdForActivity(resolved)
+                }
                 return true
             }
             if (appStateManager.currentActivity?.get() !== resolved) {
@@ -2124,9 +2200,33 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 if (!allowFinishing && appStateManager.currentActivity?.get() !== candidate) {
                     return@synchronized null
                 }
-                if (isActivitySkipped(candidate) || AutoScreenSkipList.isRouteExcluded(entry.screenName)) {
+                val skipReason = classifyActivitySkipLocked(candidate)
+                val routeExcluded = AutoScreenSkipList.isRouteExcluded(entry.screenName)
+                if (skipReason != AutoScreenSkipList.ActivitySkipReason.NONE || routeExcluded) {
                     clearPendingConfigChangeForActivityLocked(candidate)
+                    val shouldClearReturnState =
+                        skipReason == AutoScreenSkipList.ActivitySkipReason.PARTNER_EXCLUSION_OR_WRAPPER ||
+                            (skipReason == AutoScreenSkipList.ActivitySkipReason.NONE && routeExcluded)
+                    if (shouldClearReturnState) {
+                        if (lastPausedActiveVisit?.activityRef?.get() === candidate || appStateManager.currentActivity?.get() === candidate) {
+                            lastPausedActiveVisit = null
+                        }
+                        if (
+                            skippedInterstitialReturnVisit?.activityRef?.get() === candidate ||
+                            appStateManager.currentActivity?.get() === candidate
+                        ) {
+                            skippedInterstitialReturnVisit = null
+                        }
+                    }
                     clearAutoBoundVisitLocked(candidate)
+                    if (shouldClearReturnState) {
+                        val isLastEntryForCandidate = i == entries.lastIndex ||
+                            entries.subList(i + 1, entries.size).none { it.activityRef.get() === candidate }
+                        val hasNewerQueuedForCandidate = pendingNavLogs.any { it.activityRef.get() === candidate }
+                        if (isLastEntryForCandidate && !hasNewerQueuedForCandidate) {
+                            appStateManager.clearBoundScreenViewIdForActivity(candidate)
+                        }
+                    }
                     shouldAdvanceOnly = true
                     return@synchronized null
                 }
@@ -2478,10 +2578,20 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 if (!resolved.isChangingConfigurations && isTrackingPermitted() && !manualScreenLoggingDetected) {
                     suppressedNavCallbacks.addAll(cancelled.callbacks)
                     clearPendingConfigChangeForActivityLocked(resolved)
-                    clearAutoBoundVisitLocked(resolved)
-                    if (cancelled.removedAny) {
-                        appStateManager.clearBoundScreenViewIdForActivity(resolved)
+                    if (
+                        lastPausedActiveVisit?.activityRef?.get() === resolved ||
+                        (appStateManager.currentActivity?.get() === resolved && lastPausedActiveVisit?.taskId == resolved.taskId)
+                    ) {
+                        lastPausedActiveVisit = null
                     }
+                    if (
+                        skippedInterstitialReturnVisit?.activityRef?.get() === resolved ||
+                        (appStateManager.currentActivity?.get() === resolved && skippedInterstitialReturnVisit?.taskId == resolved.taskId)
+                    ) {
+                        skippedInterstitialReturnVisit = null
+                    }
+                    clearAutoBoundVisitLocked(resolved)
+                    appStateManager.clearBoundScreenViewIdForActivity(resolved)
                 }
             }
         }
@@ -2585,6 +2695,27 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 if (isActivitySkipped(act) || routeExcluded) {
                     clearAutoBoundVisitLocked(act)
                 }
+            }
+            val currentAct = appStateManager.currentActivity?.get()
+            if (
+                currentAct != null &&
+                isTrackingPermitted() &&
+                !manualScreenLoggingDetected &&
+                classifyActivitySkipLocked(currentAct) == AutoScreenSkipList.ActivitySkipReason.PARTNER_EXCLUSION_OR_WRAPPER
+            ) {
+                clearExcludedActivityAndPartnersLocked(currentAct)
+                if (lastPausedActiveVisit?.taskId == currentAct.taskId) {
+                    lastPausedActiveVisit = null
+                }
+                if (skippedInterstitialReturnVisit?.taskId == currentAct.taskId) {
+                    skippedInterstitialReturnVisit = null
+                }
+            }
+            if (isReturnVisitExcludedLocked(lastPausedActiveVisit)) {
+                lastPausedActiveVisit = null
+            }
+            if (isReturnVisitExcludedLocked(skippedInterstitialReturnVisit)) {
+                skippedInterstitialReturnVisit = null
             }
         }
         for (callback in suppressedNavCallbacks) {

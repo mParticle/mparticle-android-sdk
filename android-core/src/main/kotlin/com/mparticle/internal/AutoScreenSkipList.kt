@@ -100,30 +100,56 @@ internal object AutoScreenSkipList {
         return excludedRoutes.contains(trimmed)
     }
 
+    internal enum class ActivitySkipReason {
+        NONE,
+        SDK_OR_SYSTEM_INTERSTITIAL,
+        PARTNER_EXCLUSION_OR_WRAPPER,
+    }
+
+    private enum class ManifestNoTrackState {
+        NONE,
+        EXPLICIT_NO_TRACK,
+        LOOKUP_FAILED,
+    }
+
     @JvmStatic
-    fun shouldSkipActivity(activity: Activity?): Boolean {
+    fun shouldSkipActivity(activity: Activity?): Boolean = classifyActivitySkip(activity) != ActivitySkipReason.NONE
+
+    internal fun isExplicitlyExcludedActivity(activity: Activity?): Boolean {
         if (activity == null) {
-            return true
+            return false
+        }
+        return excludedActivities.contains(activity.javaClass) ||
+            manifestNoTrackState(activity) == ManifestNoTrackState.EXPLICIT_NO_TRACK
+    }
+
+    internal fun classifyActivitySkip(activity: Activity?): ActivitySkipReason {
+        if (activity == null) {
+            return ActivitySkipReason.PARTNER_EXCLUSION_OR_WRAPPER
         }
         val activityClass = activity.javaClass
         if (excludedActivities.contains(activityClass)) {
-            return true
+            return ActivitySkipReason.PARTNER_EXCLUSION_OR_WRAPPER
+        }
+        val manifestState = manifestNoTrackState(activity)
+        if (manifestState == ManifestNoTrackState.EXPLICIT_NO_TRACK) {
+            return ActivitySkipReason.PARTNER_EXCLUSION_OR_WRAPPER
         }
         val className = activityClass.name
         if (isSkippedByClassName(className)) {
-            return true
+            return ActivitySkipReason.SDK_OR_SYSTEM_INTERSTITIAL
         }
         val componentClassName = activity.componentName?.className?.takeIf { it.isNotBlank() }
         if (componentClassName != null && isSkippedByClassName(componentClassName)) {
-            return true
+            return ActivitySkipReason.SDK_OR_SYSTEM_INTERSTITIAL
         }
         if (isWrapperHostActivity(activity)) {
-            return true
+            return ActivitySkipReason.PARTNER_EXCLUSION_OR_WRAPPER
         }
-        if (hasManifestNoTrack(activity)) {
-            return true
+        if (manifestState == ManifestNoTrackState.LOOKUP_FAILED) {
+            return ActivitySkipReason.SDK_OR_SYSTEM_INTERSTITIAL
         }
-        return false
+        return ActivitySkipReason.NONE
     }
 
     @JvmStatic
@@ -181,21 +207,23 @@ internal object AutoScreenSkipList {
         return false
     }
 
-    private fun hasManifestNoTrack(activity: Activity): Boolean {
-        val componentName = activity.componentName ?: return false
-        manifestNoTrackCache[componentName]?.let { return it }
-        val packageManager = activity.packageManager ?: return false
+    private fun manifestNoTrackState(activity: Activity): ManifestNoTrackState {
+        val componentName = activity.componentName ?: return ManifestNoTrackState.NONE
+        manifestNoTrackCache[componentName]?.let {
+            return if (it) ManifestNoTrackState.EXPLICIT_NO_TRACK else ManifestNoTrackState.NONE
+        }
+        val packageManager = activity.packageManager ?: return ManifestNoTrackState.NONE
         val noTrack = try {
             @Suppress("DEPRECATION")
             val info = packageManager.getActivityInfo(componentName, PackageManager.GET_META_DATA)
             info.metaData?.getBoolean(META_DATA_NO_TRACK, false) == true
         } catch (_: PackageManager.NameNotFoundException) {
-            return true
+            return ManifestNoTrackState.LOOKUP_FAILED
         } catch (_: RuntimeException) {
-            return true
+            return ManifestNoTrackState.LOOKUP_FAILED
         }
         manifestNoTrackCache[componentName] = noTrack
-        return noTrack
+        return if (noTrack) ManifestNoTrackState.EXPLICIT_NO_TRACK else ManifestNoTrackState.NONE
     }
 
     @JvmStatic
