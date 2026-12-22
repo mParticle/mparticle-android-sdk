@@ -2,24 +2,6 @@
 
 ## [Unreleased]
 
-### Core
-
-#### Fixed
-
-- Stop `MParticle.start` failing with a `VerifyError` in builds that enable `enableAndroidTestCoverage` (since 6.1.16)
-
-### Kits
-
-#### Rokt
-
-##### Changed
-
-- Pass the wrapper SDK version to the Rokt SDK, and require Rokt Android SDK 6.6.0
-
-##### Fixed
-
-- Report the MAUI wrapper to the Rokt SDK, and report a wrapper set before the kit started
-
 ## [6.2.1] - 2026-12-16
 
 ### Core
@@ -43,6 +25,18 @@
 #### Changed
 
 - File the hand-written changelog entries under the releases that shipped them
+
+### Kits
+
+#### Rokt
+
+##### Changed
+
+- Pass the wrapper SDK version to the Rokt SDK, and require Rokt Android SDK 6.6.0
+
+##### Fixed
+
+- Report the MAUI wrapper to the Rokt SDK, and report a wrapper set before the kit started
 
 ## [6.1.16] - 2026-12-15
 
