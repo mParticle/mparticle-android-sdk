@@ -767,7 +767,8 @@ public class MParticle {
     private enum ScreenLogOrigin {
         NATIVE_MANUAL,
         BRIDGE,
-        AUTO
+        AUTO,
+        WRAPPER
     }
 
     /**
@@ -810,7 +811,7 @@ public class MParticle {
             @Nullable String explicitScreenViewId,
             boolean bindToActivity
     ) {
-        if (origin != ScreenLogOrigin.AUTO) {
+        if (origin != ScreenLogOrigin.AUTO && origin != ScreenLogOrigin.WRAPPER) {
             MParticle.logRoktApiUsage("LOG_SCREEN");
         }
         screenEvent.setScreenEvent(true);
@@ -2102,6 +2103,11 @@ public class MParticle {
         void onReset();
     }
 
+    @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+    public interface AutoScreenEnabledListener {
+        void onAutoScreenEnabledChanged(boolean enabled);
+    }
+
     /**
      * @hidden
      */
@@ -2188,6 +2194,71 @@ public class MParticle {
                     .build()
                     .setScreenEvent(true);
             return logScreenInternal(event, ScreenLogOrigin.AUTO, adoptPending, targetActivity, preservePending, explicitScreenViewId, bindToActivity);
+        }
+
+        @Nullable
+        @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+        public String logWrapperScreen(
+                @NonNull String screenName,
+                @Nullable Map<String, String> eventData,
+                boolean adoptPending,
+                @Nullable Activity targetActivity,
+                boolean preservePending
+        ) {
+            if (
+                    !mConfigManager.isEnabled()
+                    || mConfigManager.getOptedOut()
+                    || mAutoScreenTracker == null
+                    || !mAutoScreenTracker.isAutoScreenTrackingActive()
+            ) {
+                return null;
+            }
+            MPEvent event = new MPEvent.Builder(screenName)
+                    .shouldUploadEvent(true)
+                    .customAttributes(eventData)
+                    .build()
+                    .setScreenEvent(true);
+            return logScreenInternal(event, ScreenLogOrigin.WRAPPER, adoptPending, targetActivity, preservePending);
+        }
+
+        @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+        public void reportWrapperRoute(
+                @Nullable String screenName,
+                @Nullable String routeKey,
+                @Nullable Map<String, String> attributes,
+                @NonNull Activity hostActivity
+        ) {
+            if (hostActivity != null && mAutoScreenTracker != null) {
+                mAutoScreenTracker.onWrapperRouteReported(screenName, routeKey, attributes, hostActivity);
+            }
+        }
+
+        @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+        @Nullable
+        public String resolveWrapperRouteScreenViewId(@Nullable String routeKey) {
+            if (mAutoScreenTracker == null) {
+                return null;
+            }
+            return mAutoScreenTracker.resolveWrapperRouteScreenViewId(routeKey);
+        }
+
+        @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+        public boolean isAutoScreenTrackingActive() {
+            return mAutoScreenTracker != null && mAutoScreenTracker.isAutoScreenTrackingActive();
+        }
+
+        @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+        public void addAutoScreenEnabledListener(@NonNull AutoScreenEnabledListener listener) {
+            if (listener != null && mAutoScreenTracker != null) {
+                mAutoScreenTracker.addAutoScreenEnabledListener(listener);
+            }
+        }
+
+        @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+        public void removeAutoScreenEnabledListener(@NonNull AutoScreenEnabledListener listener) {
+            if (listener != null && mAutoScreenTracker != null) {
+                mAutoScreenTracker.removeAutoScreenEnabledListener(listener);
+            }
         }
     }
 

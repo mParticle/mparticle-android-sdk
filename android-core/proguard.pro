@@ -98,6 +98,7 @@
 -keep class com.mparticle.MParticle$ServiceProviders { *; }
 -keep class com.mparticle.MParticle$UserAttributes { *; }
 -keep class com.mparticle.MParticle$ResetListener { *; }
+-keep interface com.mparticle.MParticle$AutoScreenEnabledListener { *; }
 -keep class com.mparticle.MParticle$OperatingSystem { *; }
 -keep class com.mparticle.MParticle$MpRoktEventCallback { *; }
 -keep class com.mparticle.MParticle$UnloadReasons { *; }

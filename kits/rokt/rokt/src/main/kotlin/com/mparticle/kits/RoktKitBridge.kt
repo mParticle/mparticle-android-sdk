@@ -17,6 +17,7 @@ internal data class ScreenViewIdSnapshot(
     val roktSessionGeneration: Long,
     val coreSessionStartGeneration: Long = RoktKit.currentCoreSessionStartGeneration(),
     val coreSessionEndGeneration: Long = RoktKit.currentCoreSessionEndGeneration(),
+    val routeKey: String? = null,
 )
 
 internal interface RoktKitBridge {

@@ -581,7 +581,8 @@ class RoktKit :
                 val capturedScreenViewId = currentCapturedScreenViewId()
                 val resolvedScreenViewId = if (capturedScreenViewId != null) {
                     if (isScreenViewIdSnapshotValid(capturedScreenViewId)) {
-                        capturedScreenViewId.value
+                        resolveWrapperRouteScreenViewId(capturedScreenViewId.routeKey)
+                            ?: capturedScreenViewId.value
                     } else {
                         null
                     }
@@ -915,6 +916,20 @@ class RoktKit :
             ?.getOrCreateScreenViewIdForPlacement()
     } catch (_: Throwable) {
         null
+    }
+
+    internal fun resolveWrapperRouteScreenViewId(routeKey: String?): String? {
+        if (routeKey.isNullOrBlank()) {
+            return null
+        }
+        return try {
+            MParticle.getInstance()
+                ?.Internal()
+                ?.resolveWrapperRouteScreenViewId(routeKey)
+                ?.takeIf { it.isNotBlank() }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun getStringForIdentity(identityType: IdentityType): String? = when (identityType) {

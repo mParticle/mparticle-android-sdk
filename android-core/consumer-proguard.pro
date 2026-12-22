@@ -52,6 +52,17 @@
 -keep,allowshrinking class com.mparticle.MParticle {
     public <methods>;
 }
+# Wrapper-module internal SPI entry points on MParticle$Internal.
+-keep,allowshrinking class com.mparticle.MParticle$Internal {
+    public void reportWrapperRoute(java.lang.String, java.lang.String, java.util.Map, android.app.Activity);
+    public java.lang.String resolveWrapperRouteScreenViewId(java.lang.String);
+    public boolean isAutoScreenTrackingActive();
+    public void addAutoScreenEnabledListener(com.mparticle.MParticle$AutoScreenEnabledListener);
+    public void removeAutoScreenEnabledListener(com.mparticle.MParticle$AutoScreenEnabledListener);
+}
+-keep,allowshrinking interface com.mparticle.MParticle$AutoScreenEnabledListener {
+    public void onAutoScreenEnabledChanged(boolean);
+}
 -keep,allowshrinking class com.mparticle.internal.listeners.InternalListenerManager {
     *** onKitApiCalled(...);
 }

@@ -123,6 +123,14 @@ internal object AutoScreenSkipList {
             manifestNoTrackState(activity) == ManifestNoTrackState.EXPLICIT_NO_TRACK
     }
 
+    internal fun isActivityExcludedOrManifestUnverified(activity: Activity?): Boolean {
+        if (activity == null) {
+            return false
+        }
+        return excludedActivities.contains(activity.javaClass) ||
+            manifestNoTrackState(activity) != ManifestNoTrackState.NONE
+    }
+
     internal fun classifyActivitySkip(activity: Activity?): ActivitySkipReason {
         if (activity == null) {
             return ActivitySkipReason.PARTNER_EXCLUSION_OR_WRAPPER

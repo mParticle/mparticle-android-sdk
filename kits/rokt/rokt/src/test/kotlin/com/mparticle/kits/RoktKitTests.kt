@@ -3376,4 +3376,92 @@ class RoktKitTests {
             unmockkObject(Rokt)
         }
     }
+
+    @Test
+    fun selectPlacements_resolvesWrapperRouteKeyAtDispatchWithFallbackAndOptOutGuard() {
+        val capturedAttributes = mutableListOf<Map<String, String>>()
+        mockkObject(Rokt)
+        every {
+            Rokt.selectPlacements(
+                any<String>(),
+                capture(capturedAttributes),
+                any(),
+                any(),
+                any(),
+                any(),
+                any(),
+            )
+        } just runs
+
+        try {
+            val instance = MParticle.getInstance()!!
+            val mockInternal = Mockito.mock(MParticle.Internal::class.java)
+            Mockito.`when`(instance.Internal()).thenReturn(mockInternal)
+            Mockito.`when`(instance.optOut).thenReturn(false)
+            Mockito.`when`(mockInternal.resolveWrapperRouteScreenViewId("route-b")).thenReturn("sv-route-b")
+            Mockito.`when`(mockInternal.resolveWrapperRouteScreenViewId("route-unreported")).thenReturn(null)
+
+            // 1. Route reported by dispatch time wins over request-time snapshot value.
+            val routeSnapshot = ScreenViewIdSnapshot(
+                value = "sv-screen-a",
+                instance = instance,
+                sessionUuid = null,
+                roktSessionGeneration = RoktKit.currentRoktSessionGeneration(),
+                routeKey = "route-b",
+            )
+            RoktKit.withCapturedScreenViewId(routeSnapshot) {
+                roktKit.selectPlacements(
+                    viewName = "checkout_view",
+                    attributes = mapOf("cart_value" to "42.00"),
+                    placeHolders = null,
+                    fontTypefaces = null,
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                    placementOptions = null,
+                )
+            }
+
+            // 2. No route reported (AutoLogPageView off) falls back to existing snapshot value.
+            val fallbackSnapshot = ScreenViewIdSnapshot(
+                value = "sv-existing-fallback",
+                instance = instance,
+                sessionUuid = null,
+                roktSessionGeneration = RoktKit.currentRoktSessionGeneration(),
+                routeKey = "route-unreported",
+            )
+            RoktKit.withCapturedScreenViewId(fallbackSnapshot) {
+                roktKit.selectPlacements(
+                    viewName = "checkout_view",
+                    attributes = mapOf("cart_value" to "42.00"),
+                    placeHolders = null,
+                    fontTypefaces = null,
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                    placementOptions = null,
+                )
+            }
+
+            // 3. Opt-out at dispatch suppresses screen_view_id even when routeKey is set.
+            Mockito.`when`(instance.optOut).thenReturn(true)
+            RoktKit.withCapturedScreenViewId(routeSnapshot) {
+                roktKit.selectPlacements(
+                    viewName = "checkout_view",
+                    attributes = mapOf("cart_value" to "42.00"),
+                    placeHolders = null,
+                    fontTypefaces = null,
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                    placementOptions = null,
+                )
+            }
+
+            assertEquals(3, capturedAttributes.size)
+            assertEquals("sv-route-b", capturedAttributes[0]["screen_view_id"])
+            assertEquals("sv-existing-fallback", capturedAttributes[1]["screen_view_id"])
+            assertFalse(capturedAttributes[2].containsKey("screen_view_id"))
+        } finally {
+            Mockito.`when`(MParticle.getInstance()!!.optOut).thenReturn(false)
+            unmockkObject(Rokt)
+        }
+    }
 }

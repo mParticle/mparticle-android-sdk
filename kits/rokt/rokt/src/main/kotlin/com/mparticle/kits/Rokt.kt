@@ -1,6 +1,7 @@
 package com.mparticle.kits
 
 import android.graphics.Typeface
+import androidx.annotation.RestrictTo
 import com.mparticle.MParticle
 import com.mparticle.internal.KitManager
 import com.mparticle.internal.Logger
@@ -34,13 +35,50 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
         fontTypefaces: Map<String, WeakReference<Typeface>>? = null,
         config: RoktConfig? = null,
     ) {
+        selectPlacementsInternal(
+            identifier = identifier,
+            attributes = attributes,
+            embeddedViews = embeddedViews,
+            fontTypefaces = fontTypefaces,
+            config = config,
+            routeKey = null,
+        )
+    }
+
+    @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+    fun selectPlacementsForWrapperRoute(
+        identifier: String,
+        attributes: Map<String, String>,
+        embeddedViews: Map<String, WeakReference<RoktEmbeddedView>>? = null,
+        fontTypefaces: Map<String, WeakReference<Typeface>>? = null,
+        config: RoktConfig? = null,
+        routeKey: String? = null,
+    ) {
+        selectPlacementsInternal(
+            identifier = identifier,
+            attributes = attributes,
+            embeddedViews = embeddedViews,
+            fontTypefaces = fontTypefaces,
+            config = config,
+            routeKey = routeKey,
+        )
+    }
+
+    private fun selectPlacementsInternal(
+        identifier: String,
+        attributes: Map<String, String>,
+        embeddedViews: Map<String, WeakReference<RoktEmbeddedView>>?,
+        fontTypefaces: Map<String, WeakReference<Typeface>>?,
+        config: RoktConfig?,
+        routeKey: String?,
+    ) {
         MParticle.logRoktApiUsage("SELECT_PLACEMENTS")
         if (isEnabled()) {
             val resolved = resolveRoktKit()
             if (resolved != null) {
                 val (kitIntegration, roktListener) = resolved
                 val attributesCopy = HashMap(attributes)
-                val capturedScreenViewId = captureScreenViewId(attributesCopy, kitIntegration.configuration)
+                val capturedScreenViewId = captureScreenViewId(attributesCopy, kitIntegration.configuration, routeKey)
                 RoktKitRequestHelper.selectPlacements(
                     kitIntegration = kitIntegration,
                     roktListener = roktListener,
@@ -290,7 +328,9 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
     private fun captureScreenViewId(
         attributes: Map<String, String>,
         kitConfiguration: KitConfiguration?,
+        routeKey: String? = null,
     ): ScreenViewIdSnapshot {
+        val normalizedRouteKey = routeKey?.takeIf { it.isNotBlank() }
         val instance = MParticle.getInstance()
         val roktSessionGeneration = RoktKit.currentRoktSessionGeneration()
         val coreSessionStartGeneration = RoktKit.currentCoreSessionStartGeneration()
@@ -305,6 +345,7 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
                 roktSessionGeneration = roktSessionGeneration,
                 coreSessionStartGeneration = coreSessionStartGeneration,
                 coreSessionEndGeneration = coreSessionEndGeneration,
+                routeKey = normalizedRouteKey,
             )
         }
         if (!RoktKit.isAttributeAllowed(RoktKit.SCREEN_VIEW_ID, kitConfiguration)) {
@@ -315,6 +356,7 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
                 roktSessionGeneration = roktSessionGeneration,
                 coreSessionStartGeneration = coreSessionStartGeneration,
                 coreSessionEndGeneration = coreSessionEndGeneration,
+                routeKey = normalizedRouteKey,
             )
         }
         if (hasEffectiveCallerScreenViewId(attributes, kitConfiguration)) {
@@ -325,6 +367,7 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
                 roktSessionGeneration = roktSessionGeneration,
                 coreSessionStartGeneration = coreSessionStartGeneration,
                 coreSessionEndGeneration = coreSessionEndGeneration,
+                routeKey = normalizedRouteKey,
             )
         }
         val value = try {
@@ -343,6 +386,7 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
             roktSessionGeneration = roktSessionGeneration,
             coreSessionStartGeneration = coreSessionStartGeneration,
             coreSessionEndGeneration = coreSessionEndGeneration,
+            routeKey = normalizedRouteKey,
         )
     }
 
