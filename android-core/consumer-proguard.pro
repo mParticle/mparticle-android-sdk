@@ -133,3 +133,27 @@
 }
 -keepnames class androidx.navigation.fragment.FragmentNavigator$Destination
 -keepnames class androidx.navigation.fragment.DialogFragmentNavigator$Destination
+-keepclassmembers,allowoptimization class androidx.fragment.app.FragmentActivity {
+    public androidx.fragment.app.FragmentManager getSupportFragmentManager();
+}
+-keepclassmembers,allowoptimization class androidx.fragment.app.FragmentManager {
+    public java.util.List getFragments();
+    public androidx.fragment.app.Fragment getPrimaryNavigationFragment();
+}
+-keepclassmembers,allowoptimization class androidx.fragment.app.Fragment {
+    public java.lang.String getTag();
+    public androidx.lifecycle.LifecycleOwner getViewLifecycleOwner();
+    public androidx.fragment.app.FragmentManager getChildFragmentManager();
+}
+-keepclassmembers,allowoptimization class androidx.navigation.NavHost {
+    public androidx.navigation.NavController getNavController();
+}
+-keepclassmembers,allowoptimization class androidx.navigation.fragment.NavHostFragment {
+    public androidx.navigation.NavController getNavController();
+}
+-keepclassmembers,allowoptimization class androidx.navigation.fragment.FragmentNavigator$Destination {
+    public java.lang.String getClassName();
+}
+-keepclassmembers,allowoptimization class androidx.navigation.fragment.DialogFragmentNavigator$Destination {
+    public java.lang.String getClassName();
+}

@@ -2327,7 +2327,11 @@ public class MParticle {
 
         /**
          * Excludes one or more {@link Activity} classes from automatic screen tracking. Works with
-         * or without AndroidX Navigation on the application classpath.
+         * or without AndroidX Navigation on the application classpath. A placement requested on an
+         * excluded Activity still receives a fresh {@code screen_view_id} that no automatic screen
+         * view carries, and the next automatic screen does not adopt that placement ID (explicit
+         * manual {@link MParticle#logScreen} calls remain unaffected and still use ordinary
+         * placement-first adoption).
          *
          * @param activities the Activity classes to skip during automatic screen tracking
          */
@@ -2338,7 +2342,11 @@ public class MParticle {
 
         /**
          * Excludes one or more AndroidX Navigation routes (or resolved destination names) from
-         * automatic screen tracking.
+         * automatic screen tracking. A placement requested on an excluded route still receives a
+         * fresh {@code screen_view_id} that no automatic screen view carries, and the next
+         * automatic screen does not adopt that placement ID (explicit manual
+         * {@link MParticle#logScreen} calls remain unaffected and still use ordinary
+         * placement-first adoption).
          *
          * @param routes the route or destination names to skip during automatic screen tracking
          */

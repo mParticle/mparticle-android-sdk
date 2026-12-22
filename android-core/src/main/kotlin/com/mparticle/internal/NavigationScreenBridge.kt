@@ -45,6 +45,13 @@ internal object NavigationScreenBridge {
                 resetCallback = Runnable { clearAll() },
                 clearEntriesCallback = Runnable { clearLastBackStackEntries() },
                 queryCallback = { candidate -> querySingleControllerState(candidate) },
+                isTrackedCallback = { controller -> isControllerTracked(controller) },
+                hasMultipleControllersCallback = { candidate -> hasMultipleControllersOnActivity(candidate) },
+                queryExcludedDestinationsCallback = { candidate -> queryExcludedDestinations(candidate) },
+                isEntryCoveredCallback = { controller, excludedOwner, claimOwner ->
+                    isEntryCoveredByExcludedDestination(controller, excludedOwner, claimOwner)
+                },
+                findControllerIdForOwnerCallback = { candidate, owner -> findControllerIdForOwner(candidate, owner) },
             )
 
             var addedListener: NavController.OnDestinationChangedListener? = null
@@ -166,14 +173,16 @@ internal object NavigationScreenBridge {
             return
         }
         clearDeferredObserver(tracked)
+        val resolvedName = resolveDestinationName(controller.context, destination)
         val alreadyLogged = lock.withLock {
             entryId != null && entryId == tracked.lastBackStackEntryId
         }
         if (alreadyLogged) {
             currentTracker.clearPendingNavigation(hostActivity, controllerId)
-            return
+            if (!currentTracker.hasStaleExcludedNavRouteMark(hostActivity, controllerId, entryId, resolvedName)) {
+                return
+            }
         }
-        val resolvedName = resolveDestinationName(controller.context, destination)
         if (resolvedName == null) {
             if (currentTracker.onNavigationDestinationSuppressed(hostActivity, controllerId)) {
                 lock.withLock {
@@ -188,6 +197,7 @@ internal object NavigationScreenBridge {
                 markControllerActiveLocked(hostActivity, tracked, entryId)
             }
         }
+        val isFragmentDestination = isFragmentBackedDestination(destination)
         val advanced = currentTracker.onNavigationDestinationChanged(
             activity = hostActivity,
             screenName = resolvedName,
@@ -196,7 +206,11 @@ internal object NavigationScreenBridge {
             deferredPriorBridgeClaimId = deferredPriorBridgeClaimId,
             isDeferredReplay = fromDeferredResume,
             destinationOwner = entry,
-            requiresExactDestinationOwner = !isFragmentBackedDestination(destination),
+            requiresExactDestinationOwner = !isFragmentDestination,
+            destinationEntryId = entryId,
+            destinationController = controller,
+            destinationClassName = if (isFragmentDestination) readFragmentDestinationClassName(destination) else null,
+            isDialogDestination = isDialogFragmentDestination(destination),
             onLogged = advanceEntry,
         )
         if (advanced) {
@@ -373,6 +387,194 @@ internal object NavigationScreenBridge {
         AutoScreenTracker.SingleControllerState.None
     }
 
+    private fun isControllerTracked(controller: Any): Boolean = try {
+        if (controller !is NavController) {
+            false
+        } else {
+            lock.withLock {
+                trackedControllers.containsKey(controller)
+            }
+        }
+    } catch (e: LinkageError) {
+        logIncompatibleNavigationRuntime("isControllerTracked", e)
+        false
+    } catch (e: RuntimeException) {
+        logNavigationRuntimeError("isControllerTracked", e)
+        false
+    }
+
+    internal fun isEntryCoveredByExcludedDestination(controller: Any, excludedOwner: Any?, claimOwner: Any): Boolean {
+        return try {
+            if (controller !is NavController || claimOwner !is NavBackStackEntry) {
+                return false
+            }
+            val visible = try {
+                controller.visibleEntries.value
+            } catch (_: Throwable) {
+                null
+            }
+            if (!visible.isNullOrEmpty()) {
+                val claimIndex = visible.indexOfFirst { it === claimOwner || it.id == claimOwner.id }
+                val excludedIndex = if (excludedOwner is NavBackStackEntry) {
+                    visible.indexOfLast { it === excludedOwner || it.id == excludedOwner.id }
+                } else {
+                    visible.lastIndex
+                }
+                if (claimIndex >= 0 && excludedIndex > claimIndex) {
+                    return true
+                }
+            }
+            val prev = try {
+                controller.previousBackStackEntry
+            } catch (_: Throwable) {
+                null
+            }
+            if (prev != null && (prev === claimOwner || prev.id == claimOwner.id)) {
+                val current = try {
+                    controller.currentBackStackEntry
+                } catch (_: Throwable) {
+                    null
+                }
+                if (
+                    excludedOwner == null ||
+                    current == null ||
+                    current === excludedOwner ||
+                    (excludedOwner is NavBackStackEntry && current.id == excludedOwner.id)
+                ) {
+                    return true
+                }
+            }
+            false
+        } catch (e: LinkageError) {
+            logIncompatibleNavigationRuntime("isEntryCoveredByExcludedDestination", e)
+            false
+        } catch (e: RuntimeException) {
+            logNavigationRuntimeError("isEntryCoveredByExcludedDestination", e)
+            false
+        }
+    }
+
+    internal fun findControllerIdForOwner(activity: Activity, owner: Any?): Int = try {
+        if (owner !is NavBackStackEntry) {
+            0
+        } else {
+            val matching: List<NavController> = lock.withLock {
+                trackedControllers.entries
+                    .filter { (controller, tracked) ->
+                        val host = findActivity(controller.context) ?: tracked.hostActivityRef?.get()
+                        host === activity
+                    }
+                    .map { it.key }
+            }
+            var foundId = 0
+            for (controller in matching) {
+                val current = try {
+                    controller.currentBackStackEntry
+                } catch (_: Throwable) {
+                    null
+                }
+                if (current != null && (current === owner || current.id == owner.id)) {
+                    foundId = System.identityHashCode(controller)
+                    break
+                }
+                val visible = try {
+                    controller.visibleEntries.value
+                } catch (_: Throwable) {
+                    null
+                }
+                if (!visible.isNullOrEmpty() && visible.any { it === owner || it.id == owner.id }) {
+                    foundId = System.identityHashCode(controller)
+                    break
+                }
+                val prev = try {
+                    controller.previousBackStackEntry
+                } catch (_: Throwable) {
+                    null
+                }
+                if (prev != null && (prev === owner || prev.id == owner.id)) {
+                    foundId = System.identityHashCode(controller)
+                    break
+                }
+            }
+            foundId
+        }
+    } catch (e: LinkageError) {
+        logIncompatibleNavigationRuntime("findControllerIdForOwner", e)
+        0
+    } catch (e: RuntimeException) {
+        logNavigationRuntimeError("findControllerIdForOwner", e)
+        0
+    }
+
+    internal fun hasMultipleControllersOnActivity(activity: Activity): Boolean = try {
+        lock.withLock {
+            var count = 0
+            for ((controller, tracked) in trackedControllers) {
+                val host = findActivity(controller.context) ?: tracked.hostActivityRef?.get()
+                if (host === activity) {
+                    count++
+                    if (count > 1) {
+                        return@withLock true
+                    }
+                }
+            }
+            false
+        }
+    } catch (e: LinkageError) {
+        logIncompatibleNavigationRuntime("hasMultipleControllersOnActivity", e)
+        false
+    } catch (e: RuntimeException) {
+        logNavigationRuntimeError("hasMultipleControllersOnActivity", e)
+        false
+    }
+
+    internal fun queryExcludedDestinations(activity: Activity): Pair<Set<Int>, List<AutoScreenTracker.ExcludedNavigationSnapshot>> = try {
+        val matching: List<Pair<NavController, TrackedController>> = lock.withLock {
+            trackedControllers.entries
+                .filter { (controller, tracked) ->
+                    val host = findActivity(controller.context) ?: tracked.hostActivityRef?.get()
+                    host === activity
+                }
+                .map { it.key to it.value }
+        }
+        val trackedIds = HashSet<Int>(matching.size)
+        val excluded = ArrayList<AutoScreenTracker.ExcludedNavigationSnapshot>()
+        for ((controller, _) in matching) {
+            val controllerId = System.identityHashCode(controller)
+            val dest = controller.currentDestination ?: continue
+            if (isNavGraphContainer(dest)) {
+                continue
+            }
+            val entry = controller.currentBackStackEntry
+            if (readEntryLifecycleState(entry) == Lifecycle.State.DESTROYED) {
+                continue
+            }
+            val resolvedName = resolveDestinationName(controller.context, dest) ?: continue
+            trackedIds.add(controllerId)
+            if (resolvedName.length <= Constants.LIMIT_ATTR_KEY && AutoScreenSkipList.isRouteExcluded(resolvedName)) {
+                val isFragmentDest = isFragmentBackedDestination(dest)
+                excluded.add(
+                    AutoScreenTracker.ExcludedNavigationSnapshot(
+                        controllerId = controllerId,
+                        destinationOwner = entry,
+                        requiresExactDestinationOwner = !isFragmentDest,
+                        destinationEntryId = entry?.id,
+                        destinationController = controller,
+                        destinationClassName = if (isFragmentDest) readFragmentDestinationClassName(dest) else null,
+                        isDialogDestination = isDialogFragmentDestination(dest),
+                    ),
+                )
+            }
+        }
+        trackedIds to excluded
+    } catch (e: LinkageError) {
+        logIncompatibleNavigationRuntime("queryExcludedDestinations", e)
+        emptySet<Int>() to emptyList()
+    } catch (e: RuntimeException) {
+        logNavigationRuntimeError("queryExcludedDestinations", e)
+        emptySet<Int>() to emptyList()
+    }
+
     private fun querySingleControllerStateInternal(activity: Activity): AutoScreenTracker.SingleControllerState {
         val matching: List<Pair<NavController, TrackedController>> = lock.withLock {
             trackedControllers.entries
@@ -416,8 +618,12 @@ internal object NavigationScreenBridge {
         val controllerId = System.identityHashCode(controller)
         val resolvedName = resolveDestinationName(controller.context, dest)
             ?: return AutoScreenTracker.SingleControllerState.Suppressed(controllerId)
-        if (resolvedName.length > Constants.LIMIT_ATTR_KEY || AutoScreenSkipList.isRouteExcluded(resolvedName)) {
-            return AutoScreenTracker.SingleControllerState.Suppressed(controllerId)
+        val isExcludedRoute = AutoScreenSkipList.isRouteExcluded(resolvedName)
+        if (resolvedName.length > Constants.LIMIT_ATTR_KEY || isExcludedRoute) {
+            return AutoScreenTracker.SingleControllerState.Suppressed(
+                controllerId = controllerId,
+                isExcludedRoute = isExcludedRoute,
+            )
         }
         val entryId = controller.currentBackStackEntry?.id
         val destinationIdentity = buildDestinationIdentity(entryId, dest, resolvedName)
@@ -587,6 +793,23 @@ internal object NavigationScreenBridge {
             current = current.superclass
         }
         return false
+    }
+
+    private fun isDialogFragmentDestination(destination: NavDestination): Boolean {
+        var current: Class<*>? = destination.javaClass
+        while (current != null && current != NavDestination::class.java && current != Any::class.java) {
+            if (current.name == DIALOG_FRAGMENT_DESTINATION_CLASS) {
+                return true
+            }
+            current = current.superclass
+        }
+        return false
+    }
+
+    private fun readFragmentDestinationClassName(destination: NavDestination): String? = try {
+        destination.javaClass.getMethod("getClassName").invoke(destination) as? String
+    } catch (_: Throwable) {
+        null
     }
 
     internal fun isFragmentDestinationClassName(className: String?): Boolean =

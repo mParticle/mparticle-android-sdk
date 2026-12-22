@@ -22,7 +22,9 @@ internal val LocalScreenTrackingExcluded = compositionLocalOf { false }
  *
  * This matches iOS `.mpNoTrack()` semantics: exclusions are reference-counted per host Activity,
  * survive [MParticle.start] and SDK resets / workspace switches while composed, and do not block
- * manual [MParticle.logScreen] calls.
+ * manual [MParticle.logScreen] calls. A placement requested while an excluded screen is visible
+ * receives a fresh `screen_view_id` that no automatic screen view carries, and the next automatic
+ * screen does not adopt that placement ID.
  */
 @Composable
 fun ExcludeFromScreenTracking(content: @Composable () -> Unit) {
@@ -49,19 +51,22 @@ fun ExcludeFromScreenTracking(content: @Composable () -> Unit) {
 }
 
 /**
- * Claims the visible Compose screen for automatic screen tracking and releases the claim when
- * this composable leaves composition.
+ * Claims the visible Compose screen and logs a named screen view without `is_auto_page_view`,
+ * releasing the claim when this composable leaves composition.
  *
  * Recomposition with the same [name] and [id] does not log another screen view; pass a distinct
  * [id] (for example an item identifier) to log a new visit for the same screen [name]. Claims
  * registered before [MParticle.start] are retained while composed and adopted when the tracker
  * initializes; SDK resets and workspace switches clear previously registered claims so prior
  * workspace attributes are not carried over. The latest [attributes] value is read whenever the
- * screen logs (including on resume or hand-back). Calling [TrackScreen] omits `is_auto_page_view`,
- * does not trip the native manual screen-logging latch, and never loads AndroidX Navigation
- * classes.
+ * screen logs (including on resume or hand-back).
  *
- * @param name the screen name to log when automatic screen tracking is active
+ * Calling [TrackScreen] omits `is_auto_page_view`, never sets the native manual screen-logging
+ * switch-off latch, and never loads AndroidX Navigation classes. Turning the server-controlled
+ * `AutoLogPageView` flag off does not stop [TrackScreen] claim views, and a prior manual
+ * [MParticle.logScreen] call does not stop them either; claim views still respect SDK opt-out.
+ *
+ * @param name the screen name to log
  * @param attributes optional custom string attributes attached to the screen view
  * @param id optional key identifying a distinct visit for the same screen [name]
  */

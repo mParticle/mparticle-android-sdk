@@ -259,7 +259,7 @@ class AutoScreenTrackingTest {
     }
 
     @Test
-    fun testLateManualLogScreenReusesSameVisitIdAndLatchesUntilVersionChange() {
+    fun testLateManualLogScreenMintsNewVisitIdAndLatchesUntilVersionChange() {
         val mainActivity = Mockito.mock(SampleMainActivity::class.java)
         Mockito.`when`(mainActivity.taskId).thenReturn(1)
 
@@ -278,7 +278,10 @@ class AutoScreenTrackingTest {
         val afterManual = capturedScreenMessages()
         assertEquals(2, afterManual.size)
         val manualId = afterManual[1].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
-        assertEquals(autoId, manualId)
+        assertNotNull(manualId)
+        assertTrue(manualId!!.isNotEmpty())
+        assertNotEquals(autoId, manualId)
+        assertEquals(manualId, appStateManager.getCurrentScreenViewId())
 
         val detailActivity = Mockito.mock(SampleDetailActivity::class.java)
         Mockito.`when`(detailActivity.taskId).thenReturn(1)
@@ -422,15 +425,18 @@ class AutoScreenTrackingTest {
         autoScreenTracker.onNavigationDestinationChanged(mainActivity, "internal/splash", "entry-4")
         assertNull(appStateManager.getCurrentScreenViewId())
 
-        // Manual logScreen for the same screen name after an automatic Navigation view reuses visit ID
-        // and stops further Navigation auto-logging.
+        // Manual logScreen for the same screen name after an automatic Navigation view mints a new
+        // visit ID and stops further Navigation auto-logging.
         autoScreenTracker.onNavigationDestinationChanged(mainActivity, "cart", "entry-5")
         flushFrames()
         val cartId = appStateManager.getCurrentScreenViewId()
         assertNotNull(cartId)
         mp.logScreen("cart")
         val afterManual = capturedScreenMessages()
-        assertEquals(cartId, afterManual.last().optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id"))
+        val manualCartId = afterManual.last().optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
+        assertNotNull(manualCartId)
+        assertTrue(manualCartId!!.isNotEmpty())
+        assertNotEquals(cartId, manualCartId)
         assertFalse(autoScreenTracker.onNavigationDestinationChanged(mainActivity, "checkout", "entry-6"))
         assertEquals(afterManual.size, capturedScreenMessages().size)
     }
@@ -547,7 +553,7 @@ class AutoScreenTrackingTest {
     }
 
     @Test
-    fun testUnicodeWhitespaceCallerScreenViewIdReusesAutoVisitId() {
+    fun testUnicodeWhitespaceCallerScreenViewIdMintsFreshVisitId() {
         val mainActivity = Mockito.mock(SampleMainActivity::class.java)
         Mockito.`when`(mainActivity.taskId).thenReturn(1)
 
@@ -564,8 +570,10 @@ class AutoScreenTrackingTest {
         val msgs = capturedScreenMessages()
         assertEquals(2, msgs.size)
         val manualId = msgs[1].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
-        assertEquals(autoId, manualId)
-        assertEquals(autoId, appStateManager.getCurrentScreenViewId())
+        assertNotNull(manualId)
+        assertNotEquals("\u2003", manualId)
+        assertNotEquals(autoId, manualId)
+        assertEquals(manualId, appStateManager.getCurrentScreenViewId())
     }
 
     @Test
@@ -2143,34 +2151,46 @@ class AutoScreenTrackingTest {
     }
 
     @Test
-    fun testComposeScreenClaimLogsWhenConfigEnablesAutoLogPageView() {
+    fun testComposeScreenClaimLogsWhenFlagOffWithoutAutoMarkerOrManualLatch() {
         autoLogPageViewEnabled = false
         val mainActivity = Mockito.mock(SampleMainActivity::class.java)
         Mockito.`when`(mainActivity.taskId).thenReturn(1)
         appStateManager.onActivityResumed(mainActivity)
 
         val token = Any()
-        assertFalse(
+        assertTrue(
             autoScreenTracker.onComposeScreenClaimed(
                 activity = mainActivity,
                 claimToken = token,
-                screenName = "DeferredComposeScreen",
+                screenName = "FlagOffComposeScreen",
                 attributes = mapOf("source" to "cold_start"),
                 id = null,
             ),
         )
-        assertEquals(0, capturedScreenMessages().size)
+        val claimId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(claimId)
+        assertFalse(autoScreenTracker.isManualScreenLoggingDetected())
 
-        // /config arrives enabling AutoLogPageView: should log the claimed Compose screen, not Activity.
+        val initialMsgs = capturedScreenMessages()
+        assertEquals(1, initialMsgs.size)
+        assertEquals("FlagOffComposeScreen", initialMsgs[0].optString(MessageKey.NAME))
+        assertEquals("cold_start", initialMsgs[0].optJSONObject(MessageKey.ATTRIBUTES)?.optString("source"))
+        assertFalse(initialMsgs[0].optJSONObject(MessageKey.ATTRIBUTES)?.has("is_auto_page_view") == true)
+
+        // /config arrives enabling AutoLogPageView: must not duplicate the already-logged claim or log Activity.
         autoLogPageViewEnabled = true
         autoScreenTracker.onConfigUpdated()
         flushMainThread()
         flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertEquals(claimId, appStateManager.getCurrentScreenViewId())
 
-        val msgs = capturedScreenMessages()
-        assertEquals(1, msgs.size)
-        assertEquals("DeferredComposeScreen", msgs[0].optString(MessageKey.NAME))
-        assertEquals("cold_start", msgs[0].optJSONObject(MessageKey.ATTRIBUTES)?.optString("source"))
+        // Turning AutoLogPageView back off preserves the active Compose claim binding.
+        autoLogPageViewEnabled = false
+        autoScreenTracker.onConfigUpdated()
+        flushMainThread()
+        flushFrames()
+        assertEquals(claimId, appStateManager.getCurrentScreenViewId())
     }
 
     @Test
@@ -3554,7 +3574,7 @@ class AutoScreenTrackingTest {
         assertEquals(excludedRoutePlacementId, appStateManager.getCurrentScreenViewId())
         assertEquals(excludedRoutePlacementId, appStateManager.getOrCreateScreenViewIdForPlacement())
 
-        currentControllerState = AutoScreenTracker.SingleControllerState.Suppressed(controllerId = 41)
+        currentControllerState = AutoScreenTracker.SingleControllerState.Suppressed(controllerId = 41, isExcludedRoute = true)
         appStateManager.onActivityPaused(mainActivity)
         appStateManager.onActivityResumed(mainActivity)
         flushFrames()
@@ -3856,6 +3876,2217 @@ class AutoScreenTrackingTest {
         val returnedId = appStateManager.getCurrentScreenViewId()
         assertNotNull(returnedId)
         assertNotEquals(originalId, returnedId)
+    }
+
+    @Test
+    fun testManualLogScreenAdoptsPlacementFirstPendingIdBeforeAnyScreenViewLogged() {
+        // Stage 1 adoption with AutoLogPageView off: placement mints pending ID, manual logScreen adopts it.
+        autoLogPageViewEnabled = false
+        val flagOffActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(flagOffActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(flagOffActivity)
+        val flagOffPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(flagOffPlacementId)
+
+        mp.logScreen("FlagOffManualScreen")
+        val flagOffMsgs = capturedScreenMessages()
+        assertEquals(1, flagOffMsgs.size)
+        assertEquals(flagOffPlacementId, flagOffMsgs[0].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id"))
+        assertEquals(flagOffPlacementId, appStateManager.getCurrentScreenViewId())
+
+        // Stage 1 adoption with AutoLogPageView on before the 1-frame automatic Activity timer fires.
+        autoScreenTracker.reset(clearLatch = true)
+        autoLogPageViewEnabled = true
+        val earlyActivity = Mockito.mock(SampleDetailActivity::class.java)
+        Mockito.`when`(earlyActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(earlyActivity)
+        val earlyPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(earlyPlacementId)
+
+        mp.logScreen("EarlyManualScreen")
+        flushFrames()
+        val afterEarlyMsgs = capturedScreenMessages()
+        assertEquals(2, afterEarlyMsgs.size)
+        assertEquals(earlyPlacementId, afterEarlyMsgs[1].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id"))
+        assertEquals(earlyPlacementId, appStateManager.getCurrentScreenViewId())
+    }
+
+    @Test
+    fun testComposeScreenClaimLogsAfterManualSwitchOffWithoutAutoMarkerAndRespectsOptOut() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+        flushFrames()
+
+        // Manual screen call trips the manual switch-off latch.
+        mp.logScreen("ManualHome")
+        assertTrue(autoScreenTracker.isManualScreenLoggingDetected())
+        val manualId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(manualId)
+
+        // Compose claim still logs after manual switch-off, without is_auto_page_view.
+        val baseToken = Any()
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = baseToken,
+                screenName = "ComposeAfterManual",
+                attributes = mapOf("tab" to "deals"),
+            ),
+        )
+        val baseId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(baseId)
+        assertNotEquals(manualId, baseId)
+
+        val afterBase = capturedScreenMessages()
+        assertEquals("ComposeAfterManual", afterBase.last().optString(MessageKey.NAME))
+        assertEquals("deals", afterBase.last().optJSONObject(MessageKey.ATTRIBUTES)?.optString("tab"))
+        assertFalse(afterBase.last().optJSONObject(MessageKey.ATTRIBUTES)?.has("is_auto_page_view") == true)
+
+        // Nested overlay claim logs and hands back to underlying Compose claim when released.
+        val overlayToken = Any()
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = overlayToken,
+                screenName = "ComposeOverlay",
+            ),
+        )
+        val overlayId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(overlayId)
+        assertNotEquals(baseId, overlayId)
+
+        autoScreenTracker.onComposeScreenReleased(mainActivity, overlayToken)
+        flushMainThread()
+        val afterHandback = capturedScreenMessages()
+        assertEquals("ComposeAfterManual", afterHandback.last().optString(MessageKey.NAME))
+        assertFalse(afterHandback.last().optJSONObject(MessageKey.ATTRIBUTES)?.has("is_auto_page_view") == true)
+        val handbackId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(handbackId)
+        assertNotEquals(overlayId, handbackId)
+
+        // Automatic Activity fallback on another Activity remains switched off by the manual latch.
+        val countBeforeDetail = capturedScreenMessages().size
+        val detailActivity = Mockito.mock(SampleDetailActivity::class.java)
+        Mockito.`when`(detailActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(detailActivity)
+        flushFrames()
+        assertEquals(countBeforeDetail, capturedScreenMessages().size)
+
+        // Compose claims still respect SDK opt-out.
+        configOptedOut = true
+        autoScreenTracker.onOptOutChanged(true)
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = detailActivity,
+                claimToken = Any(),
+                screenName = "ComposeWhileOptedOut",
+            ),
+        )
+        assertEquals(countBeforeDetail, capturedScreenMessages().size)
+    }
+
+    @Test
+    fun testManualLogScreenWhileOptedOutDoesNotSetManualSwitchOffLatch() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        // Opt out before calling manual logScreen (with both isEnabled=false and isEnabled=true).
+        configOptedOut = true
+        configEnabled = false
+        autoScreenTracker.onOptOutChanged(true)
+        mp.logScreen("OptedOutManualScreen1")
+        assertFalse(autoScreenTracker.isManualScreenLoggingDetected())
+        assertEquals(0, capturedScreenMessages().size)
+
+        // When sendOoEvents keeps isEnabled=true while optedOut=true, manual logScreen still
+        // emits the screen message, but must not trip or persist the manual switch-off latch.
+        configEnabled = true
+        mp.logScreen("OptedOutManualScreen2")
+        assertFalse(autoScreenTracker.isManualScreenLoggingDetected())
+        assertEquals(1, capturedScreenMessages().size)
+        assertEquals("OptedOutManualScreen2", capturedScreenMessages()[0].optString(MessageKey.NAME))
+        val freshTracker = AutoScreenTracker(context, configManager, appStateManager)
+        freshTracker.appVersionProvider = { "1.0.0(1)" }
+        assertFalse(freshTracker.isManualScreenLoggingDetected())
+
+        // After opting back in, automatic Activity screen tracking resumes normally.
+        configOptedOut = false
+        autoScreenTracker.onOptOutChanged(false)
+        val detailActivity = Mockito.mock(SampleDetailActivity::class.java)
+        Mockito.`when`(detailActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(detailActivity)
+        flushFrames()
+
+        val msgs = capturedScreenMessages()
+        assertEquals(2, msgs.size)
+        assertEquals(detailActivity.javaClass.simpleName, msgs[1].optString(MessageKey.NAME))
+        assertEquals("true", msgs[1].optJSONObject(MessageKey.ATTRIBUTES)?.optString("is_auto_page_view"))
+    }
+
+    @Test
+    fun testExcludedScreenPlacementIdNotAdoptedByNextScreen() {
+        // 1. Partner-excluded Activity: placement gets an ID, next Activity mints a fresh ID.
+        MParticle.Navigation.excludeActivities(SampleExcludedActivity::class.java)
+        val excludedActivity = Mockito.mock(SampleExcludedActivity::class.java)
+        Mockito.`when`(excludedActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(excludedActivity)
+        flushFrames()
+        assertEquals(0, capturedScreenMessages().size)
+        val excludedActivityPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(excludedActivityPlacementId)
+
+        val nextActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(nextActivity.taskId).thenReturn(1)
+        appStateManager.onActivityPaused(excludedActivity)
+        appStateManager.onActivityResumed(nextActivity)
+        flushFrames()
+        val afterNextActivity = capturedScreenMessages()
+        assertEquals(1, afterNextActivity.size)
+        val nextActivityId = afterNextActivity[0].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
+        assertNotNull(nextActivityId)
+        assertTrue(nextActivityId!!.isNotEmpty())
+        assertNotEquals(excludedActivityPlacementId, nextActivityId)
+
+        // 2. Same-Activity ExcludeFromScreenTracking: placement gets an ID, releasing exclusion
+        // and logging the next Compose screen does not adopt the excluded screen's placement ID.
+        val claimToken = Any()
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = nextActivity,
+                claimToken = claimToken,
+                screenName = "ComposeHome",
+            ),
+        )
+        val exclusionToken = Any()
+        autoScreenTracker.onComposeScreenExcluded(nextActivity, exclusionToken)
+        val excludedComposePlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(excludedComposePlacementId)
+
+        autoScreenTracker.onComposeScreenExclusionReleased(nextActivity, exclusionToken)
+        flushMainThread()
+        flushFrames()
+        val afterComposeReturn = capturedScreenMessages()
+        assertEquals(3, afterComposeReturn.size)
+        val returnedComposeId = afterComposeReturn[2].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
+        assertNotNull(returnedComposeId)
+        assertNotEquals(excludedComposePlacementId, returnedComposeId)
+        assertEquals(returnedComposeId, appStateManager.getCurrentScreenViewId())
+
+        // 3. Same-Activity ExcludeFromScreenTracking with AutoLogPageView off: next TrackScreen
+        // still does not adopt the excluded screen's placement ID.
+        autoLogPageViewEnabled = false
+        val flagOffExclusion = Any()
+        autoScreenTracker.onComposeScreenExcluded(nextActivity, flagOffExclusion)
+        val flagOffExcludedPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(flagOffExcludedPlacementId)
+
+        autoScreenTracker.onComposeScreenExclusionReleased(nextActivity, flagOffExclusion)
+        val nextClaimToken = Any()
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = nextActivity,
+                claimToken = nextClaimToken,
+                screenName = "NextComposeAfterExclusion",
+            ),
+        )
+        val nextComposeId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(nextComposeId)
+        assertTrue(nextComposeId!!.isNotEmpty())
+        assertNotEquals(flagOffExcludedPlacementId, nextComposeId)
+
+        // 4. With AutoLogPageView off, a placement-first pending ID minted BEFORE a temporary
+        // ExcludeFromScreenTracking is preserved when the exclusion closes for manual adoption.
+        val preExclActivity = Mockito.mock(SampleDetailActivity::class.java)
+        Mockito.`when`(preExclActivity.taskId).thenReturn(2)
+        appStateManager.onActivityResumed(preExclActivity)
+        val preExclPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(preExclPlacementId)
+        val tempExcl = Any()
+        autoScreenTracker.onComposeScreenExcluded(preExclActivity, tempExcl)
+        autoScreenTracker.onComposeScreenExclusionReleased(preExclActivity, tempExcl)
+        mp.logScreen("ManualAfterTempExclusion")
+        assertEquals(preExclPlacementId, appStateManager.getCurrentScreenViewId())
+    }
+
+    @Test
+    fun testExcludedRouteWithFlagOffOrManualLatchClearsComposeIdAndPreventsAdoption() {
+        autoLogPageViewEnabled = false
+        MParticle.Navigation.excludeRoutes("checkout")
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val cartToken = Any()
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = cartToken,
+                screenName = "Cart",
+            ),
+        )
+        val cartId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(cartId)
+
+        // Navigating to an excluded route clears Cart's bound ID so checkout's placement gets a fresh ID.
+        val checkoutOwner = Any()
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "checkout",
+            destinationIdentity = "entry-checkout",
+            controllerId = 1,
+            destinationOwner = checkoutOwner,
+        )
+        val checkoutPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(checkoutPlacementId)
+        assertNotEquals(cartId, checkoutPlacementId)
+
+        // TrackScreen inside the excluded route must not log or adopt checkout's placement ID (flag off).
+        val countBeforeExcludedClaim = capturedScreenMessages().size
+        val excludedClaimToken = Any()
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = excludedClaimToken,
+                screenName = "CheckoutCompose",
+                owner = checkoutOwner,
+            ),
+        )
+        assertEquals(countBeforeExcludedClaim, capturedScreenMessages().size)
+        autoScreenTracker.onComposeScreenReleased(mainActivity, excludedClaimToken)
+
+        // A TrackScreen belonging to a different NavHost owner on the same Activity is not blocked
+        // and must not adopt the excluded host's pending placement ID.
+        val otherNavHostOwner = Any()
+        val otherHostToken = Any()
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = otherHostToken,
+                screenName = "SidebarCompose",
+                owner = otherNavHostOwner,
+            ),
+        )
+        val sidebarId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(sidebarId)
+        assertNotEquals(checkoutPlacementId, sidebarId)
+        autoScreenTracker.onComposeScreenReleased(mainActivity, otherHostToken)
+
+        // Navigating from the excluded route to Summary clears checkout's pending placement ID so
+        // Summary's TrackScreen mints its own fresh ID instead of adopting checkout's placement ID.
+        autoScreenTracker.onComposeScreenReleased(mainActivity, cartToken)
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "summary",
+            destinationIdentity = "entry-summary",
+            controllerId = 1,
+        )
+        val summaryToken = Any()
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = summaryToken,
+                screenName = "Summary",
+            ),
+        )
+        val summaryId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(summaryId)
+        assertNotEquals(checkoutPlacementId, summaryId)
+        assertNotEquals(cartId, summaryId)
+
+        // Manual-latched case: navigating to an excluded route suspends the preceding manual
+        // binding so placements inside the route do not carry it, while allowing a new manual
+        // logScreen call inside the route; a TrackScreen on the excluded route still does not log.
+        autoLogPageViewEnabled = true
+        mp.logScreen("ManualCheckout")
+        val manualCheckoutId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(manualCheckoutId)
+        val checkoutOwner2 = Any()
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "checkout",
+            destinationIdentity = "entry-checkout-2",
+            controllerId = 1,
+            destinationOwner = checkoutOwner2,
+        )
+        val excludedRoutePlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(excludedRoutePlacementId)
+        assertNotEquals(manualCheckoutId, excludedRoutePlacementId)
+        val countBeforeManualLatchedClaim = capturedScreenMessages().size
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "CheckoutComposeLatched",
+                owner = checkoutOwner2,
+            ),
+        )
+        assertEquals(countBeforeManualLatchedClaim, capturedScreenMessages().size)
+        mp.logScreen("ManualInsideCheckout")
+        val manualInsideId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(manualInsideId)
+        assertNotEquals(manualCheckoutId, manualInsideId)
+        assertEquals(manualInsideId, appStateManager.getOrCreateScreenViewIdForPlacement())
+    }
+
+    @Test
+    fun testResumeAfterManualLogScreenDoesNotRelogVisibleComposeClaim() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val homeToken = Any()
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = homeToken,
+                screenName = "Home",
+            ),
+        )
+        val homeId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(homeId)
+
+        // Manual logScreen replaces the active screen view ID on the same Activity.
+        mp.logScreen("Promo")
+        val manualId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(manualId)
+        assertNotEquals(homeId, manualId)
+        val countAfterManual = capturedScreenMessages().size
+
+        // Foreground return or system dialog dismissal must not re-log Home or overwrite Promo's ID.
+        appStateManager.onActivityPaused(mainActivity)
+        appStateManager.onActivityResumed(mainActivity)
+        flushMainThread()
+        flushFrames()
+        assertEquals(countAfterManual, capturedScreenMessages().size)
+        assertEquals(manualId, appStateManager.getCurrentScreenViewId())
+
+        // Navigating to another Activity and returning clears the manual binding and re-logs Home.
+        val detailActivity = Mockito.mock(SampleDetailActivity::class.java)
+        Mockito.`when`(detailActivity.taskId).thenReturn(1)
+        appStateManager.onActivityPaused(mainActivity)
+        appStateManager.onActivityResumed(detailActivity)
+        mp.logScreen("Detail")
+        appStateManager.onActivityPaused(detailActivity)
+        appStateManager.onActivityResumed(mainActivity)
+        flushMainThread()
+        flushFrames()
+        val msgs = capturedScreenMessages()
+        assertEquals("Home", msgs.last().optString(MessageKey.NAME))
+        assertNotEquals(manualId, appStateManager.getCurrentScreenViewId())
+    }
+
+    @Test
+    fun testComposeTransitionPreservesNextScreenPlacementIdWhileExclusionAnimatesOut() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        // Excluded screen is composed while the user initiates a transition to NextDestination.
+        val exclToken = Any()
+        autoScreenTracker.onComposeScreenExcluded(mainActivity, exclToken)
+
+        // Next TrackScreen enters composition during animated transition while exclusion is still active.
+        val nextToken = Any()
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = nextToken,
+                screenName = "NextDestination",
+            ),
+        )
+
+        // Next screen requests a placement before the old excluded screen finishes animating out.
+        val nextPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(nextPlacementId)
+
+        // Excluded screen disposes; re-evaluated NextDestination adopts nextPlacementId.
+        autoScreenTracker.onComposeScreenExclusionReleased(mainActivity, exclToken)
+        flushMainThread()
+        flushFrames()
+        val msgs = capturedScreenMessages()
+        assertEquals(1, msgs.size)
+        assertEquals("NextDestination", msgs[0].optString(MessageKey.NAME))
+        assertEquals(nextPlacementId, msgs[0].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id"))
+        assertEquals(nextPlacementId, appStateManager.getCurrentScreenViewId())
+    }
+
+    @Test
+    fun testOverlappingComposeExclusionsDropExcludedPlacementIdWhenReleasedOutOfOrder() {
+        autoLogPageViewEnabled = false
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val exclA = Any()
+        val exclB = Any()
+        autoScreenTracker.onComposeScreenExcluded(mainActivity, exclA)
+        val excludedPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(excludedPlacementId)
+
+        // Order 1: release A before B.
+        autoScreenTracker.onComposeScreenExcluded(mainActivity, exclB)
+        autoScreenTracker.onComposeScreenExclusionReleased(mainActivity, exclA)
+        autoScreenTracker.onComposeScreenExclusionReleased(mainActivity, exclB)
+
+        val nextToken = Any()
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = nextToken,
+                screenName = "AfterOverlappingExclusionsAB",
+            ),
+        )
+        val nextId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(nextId)
+        assertNotEquals(excludedPlacementId, nextId)
+        autoScreenTracker.onComposeScreenReleased(mainActivity, nextToken)
+
+        // Order 2: release B before A.
+        val exclC = Any()
+        val exclD = Any()
+        autoScreenTracker.onComposeScreenExcluded(mainActivity, exclC)
+        val excludedPlacementId2 = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(excludedPlacementId2)
+        autoScreenTracker.onComposeScreenExcluded(mainActivity, exclD)
+        autoScreenTracker.onComposeScreenExclusionReleased(mainActivity, exclD)
+        autoScreenTracker.onComposeScreenExclusionReleased(mainActivity, exclC)
+
+        val nextToken2 = Any()
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = nextToken2,
+                screenName = "AfterOverlappingExclusionsDC",
+            ),
+        )
+        val nextId2 = appStateManager.getCurrentScreenViewId()
+        assertNotNull(nextId2)
+        assertNotEquals(excludedPlacementId2, nextId2)
+    }
+
+    @Test
+    fun testComposeExclusionSuspendsManualBindingAndAllowsManualLogInsideExclusion() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        // Manual screen binds ID M and sets the manual latch.
+        mp.logScreen("ManualBase")
+        val manualBaseId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(manualBaseId)
+
+        // Entering a Compose exclusion suspends M so an excluded placement mints a fresh ID.
+        val excl1 = Any()
+        autoScreenTracker.onComposeScreenExcluded(mainActivity, excl1)
+        val excludedPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(excludedPlacementId)
+        assertNotEquals(manualBaseId, excludedPlacementId)
+
+        // Releasing the exclusion clears the excluded placement ID and restores M, even if
+        // another transient Activity resumed while the exclusion was open.
+        val transientActivity = Mockito.mock(SampleDetailActivity::class.java)
+        Mockito.`when`(transientActivity.taskId).thenReturn(1)
+        appStateManager.onActivityPaused(mainActivity)
+        appStateManager.onActivityResumed(transientActivity)
+        appStateManager.onActivityPaused(transientActivity)
+        appStateManager.onActivityResumed(mainActivity)
+        autoScreenTracker.onComposeScreenExclusionReleased(mainActivity, excl1)
+        assertEquals(manualBaseId, appStateManager.getCurrentScreenViewId())
+
+        // Explicit manual logScreen inside an exclusion still works and is not overwritten on release.
+        val excl2 = Any()
+        autoScreenTracker.onComposeScreenExcluded(mainActivity, excl2)
+        mp.logScreen("ManualInsideExclusion")
+        val manualInsideId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(manualInsideId)
+        assertNotEquals(manualBaseId, manualInsideId)
+        autoScreenTracker.onComposeScreenExclusionReleased(mainActivity, excl2)
+        assertEquals(manualInsideId, appStateManager.getCurrentScreenViewId())
+
+        // Session clear while excluded drops the suspended manual binding so release does not resurrect it.
+        val excl3 = Any()
+        autoScreenTracker.onComposeScreenExcluded(mainActivity, excl3)
+        autoScreenTracker.onScreenViewIdsCleared()
+        autoScreenTracker.onComposeScreenExclusionReleased(mainActivity, excl3)
+        assertNull(appStateManager.getCurrentScreenViewId())
+
+        // Fragment-backed excluded route blocks ComposeView TrackScreen with FragmentViewLifecycleOwner.
+        MParticle.Navigation.excludeRoutes("fragment_checkout")
+        autoLogPageViewEnabled = false
+        val fakeBackStackEntry = FakeBackStackEntry()
+        val fakeFragmentViewOwner = FakeFragmentViewOwner()
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "fragment_checkout",
+            destinationIdentity = "entry-frag-checkout",
+            controllerId = 2,
+            destinationOwner = fakeBackStackEntry,
+            requiresExactDestinationOwner = false,
+        )
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "FragmentCheckoutCompose",
+                owner = fakeFragmentViewOwner,
+            ),
+        )
+    }
+
+    @Test
+    fun testComposeExclusionClearsExpiredExcludedPlacementBindingOnRelease() {
+        autoLogPageViewEnabled = false
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val excl = Any()
+        autoScreenTracker.onComposeScreenExcluded(mainActivity, excl)
+        val excludedPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(excludedPlacementId)
+
+        // Advance past the 2000ms pending-ID TTL and request another placement while still excluded.
+        nowMs += 3_000L
+        assertEquals(excludedPlacementId, appStateManager.getOrCreateScreenViewIdForPlacement())
+
+        // Releasing the exclusion clears the residual excluded binding so the next placement mints fresh.
+        autoScreenTracker.onComposeScreenExclusionReleased(mainActivity, excl)
+        val postReleasePlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(postReleasePlacementId)
+        assertNotEquals(excludedPlacementId, postReleasePlacementId)
+    }
+
+    @Test
+    fun testMultiNavControllerExcludedFragmentRouteMatchesPreAndPostNav26AndPreservesOtherTab() {
+        autoLogPageViewEnabled = false
+        MParticle.Navigation.excludeRoutes("fragment_checkout")
+        val controllerA = Any()
+        val controllerB = Any()
+        val trackedNestedController = Any()
+        val untrackedNestedController = Any()
+        val trackedControllers = setOf(controllerA, controllerB, trackedNestedController)
+        AutoScreenTracker.registerNavigationCallbacks(
+            resetCallback = Runnable {},
+            clearEntriesCallback = Runnable {},
+            queryCallback = { AutoScreenTracker.SingleControllerState.Multiple },
+            isTrackedCallback = { controller -> trackedControllers.contains(controller) },
+        )
+
+        val tabAViewOwner = FakeFragmentViewOwner()
+        val tabBViewOwner = FakeFragmentViewOwner()
+
+        // Navigation 2.4-2.5: FragmentNavigator adds destination fragment without entry.id tag,
+        // setting it as the owning NavHostFragment's primaryNavigationFragment.
+        val tabAChildViewOwner = FakeFragmentViewOwner()
+        val tabAChildFragment = FakeDestinationFragment(
+            tag = null,
+            viewOwner = tabAChildViewOwner,
+            navController = controllerA,
+        )
+        val untrackedNestedStepViewOwner = FakeFragmentViewOwner()
+        val untrackedNestedStepFragment = FakeDestinationFragment(tag = null, viewOwner = untrackedNestedStepViewOwner)
+        val untrackedNestedHost = FakeNavHostFragment(
+            controller = untrackedNestedController,
+            childManager = FakeFragmentManager(
+                fragments = listOf(untrackedNestedStepFragment),
+                primary = untrackedNestedStepFragment,
+            ),
+        )
+        val trackedNestedStepViewOwner = FakeFragmentViewOwner()
+        val trackedNestedStepFragment = FakeDestinationFragment(tag = null, viewOwner = trackedNestedStepViewOwner)
+        val trackedNestedHost = FakeNavHostFragment(
+            controller = trackedNestedController,
+            childManager = FakeFragmentManager(
+                fragments = listOf(trackedNestedStepFragment),
+                primary = trackedNestedStepFragment,
+            ),
+        )
+        val tabAFragmentNoTag = FakeDestinationFragment(
+            tag = null,
+            viewOwner = tabAViewOwner,
+            childMgr = FakeFragmentManager(
+                fragments = listOf(tabAChildFragment, untrackedNestedHost, trackedNestedHost),
+                primary = null,
+            ),
+        )
+        val tabBFragmentNoTag = FakeDestinationFragment(tag = null, viewOwner = tabBViewOwner)
+        val hostA = FakeNavHostFragment(
+            controller = controllerA,
+            childManager = FakeFragmentManager(
+                fragments = listOf(tabAFragmentNoTag),
+                primary = tabAFragmentNoTag,
+            ),
+        )
+        val hostB = FakeNavHostFragment(
+            controller = controllerB,
+            childManager = FakeFragmentManager(
+                fragments = listOf(tabBFragmentNoTag),
+                primary = tabBFragmentNoTag,
+            ),
+        )
+        val rootManager = FakeFragmentManager(fragments = listOf(hostA, hostB), primary = hostA)
+        val mainActivity = Mockito.mock(FakeMultiHostFragmentActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        Mockito.`when`(mainActivity.getSupportFragmentManager()).thenReturn(rootManager)
+        appStateManager.onActivityResumed(mainActivity)
+
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "fragment_checkout",
+            destinationIdentity = "entry-pre26",
+            controllerId = System.identityHashCode(controllerA),
+            destinationOwner = FakeBackStackEntry(),
+            requiresExactDestinationOwner = false,
+            destinationEntryId = "entry-pre26",
+            destinationController = controllerA,
+            destinationClassName = FakeDestinationFragment::class.java.name,
+        )
+
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "TabACheckoutCompose",
+                owner = tabAViewOwner,
+            ),
+        )
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "TabACheckoutChildCompose",
+                owner = tabAChildViewOwner,
+            ),
+        )
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "TabACheckoutUntrackedNestedHostCompose",
+                owner = untrackedNestedStepViewOwner,
+            ),
+        )
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "TabACheckoutTrackedNestedHostCompose",
+                owner = trackedNestedStepViewOwner,
+            ),
+        )
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "TabBHomeCompose",
+                owner = tabBViewOwner,
+            ),
+        )
+
+        // Navigation 2.6+: destination fragment carries tag == entry.id.
+        val tabAViewOwner26 = FakeFragmentViewOwner()
+        val tabAFragmentTagged = FakeDestinationFragment(tag = "entry-nav26", viewOwner = tabAViewOwner26)
+        val hostA26 = FakeNavHostFragment(
+            controller = controllerA,
+            childManager = FakeFragmentManager(
+                fragments = listOf(tabAFragmentTagged),
+                primary = null,
+            ),
+        )
+        Mockito.`when`(mainActivity.getSupportFragmentManager()).thenReturn(
+            FakeFragmentManager(fragments = listOf(hostA26, hostB), primary = hostA26),
+        )
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "fragment_checkout",
+            destinationIdentity = "entry-nav26",
+            controllerId = System.identityHashCode(controllerA),
+            destinationOwner = FakeBackStackEntry(),
+            requiresExactDestinationOwner = false,
+            destinationEntryId = "entry-nav26",
+            destinationController = controllerA,
+        )
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "TabACheckoutCompose26",
+                owner = tabAViewOwner26,
+            ),
+        )
+    }
+
+    @Test
+    fun testComposeClaimCarriesOverAcrossRecreationWithNavControllerWhenManualLatchSet() {
+        autoLogPageViewEnabled = true
+        AutoScreenTracker.registerNavigationCallbacks(
+            resetCallback = Runnable {},
+            clearEntriesCallback = Runnable {},
+            queryCallback = {
+                AutoScreenTracker.SingleControllerState.Destination(
+                    controllerId = 7,
+                    screenName = "route/home",
+                    destinationIdentity = "entry-home",
+                    onLogged = {},
+                )
+            },
+        )
+
+        val oldActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(oldActivity.taskId).thenReturn(11)
+        Mockito.`when`(oldActivity.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityResumed(oldActivity)
+
+        // Set the manual latch while AutoLogPageView remains on.
+        mp.logScreen("InitialManual")
+        val oldToken = Any()
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = oldActivity,
+                claimToken = oldToken,
+                screenName = "ComposeDetail",
+                id = "item-1",
+            ),
+        )
+        val composeId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(composeId)
+        val countBeforeRotation = capturedScreenMessages().size
+
+        // Rotation 1: Compose claim arrives after onActivityResumed while NavController reports a destination.
+        autoScreenTracker.onComposeScreenReleased(oldActivity, oldToken)
+        appStateManager.onActivityPaused(oldActivity)
+        appStateManager.onActivityDestroyed(oldActivity)
+
+        val newActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(newActivity.taskId).thenReturn(11)
+        Mockito.`when`(newActivity.isChangingConfigurations).thenReturn(false)
+        appStateManager.onActivityCreated(newActivity, Bundle())
+        appStateManager.onActivityResumed(newActivity)
+
+        val newToken = Any()
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = newActivity,
+                claimToken = newToken,
+                screenName = "ComposeDetail",
+                id = "item-1",
+            ),
+        )
+        flushFrames()
+        assertEquals(countBeforeRotation, capturedScreenMessages().size)
+        assertEquals(composeId, appStateManager.getCurrentScreenViewId())
+
+        // Rotation 2: Compose claim is already registered before onActivityResumed.
+        Mockito.`when`(newActivity.isChangingConfigurations).thenReturn(true)
+        autoScreenTracker.onComposeScreenReleased(newActivity, newToken)
+        appStateManager.onActivityPaused(newActivity)
+        appStateManager.onActivityDestroyed(newActivity)
+
+        val thirdActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(thirdActivity.taskId).thenReturn(11)
+        Mockito.`when`(thirdActivity.isChangingConfigurations).thenReturn(false)
+        appStateManager.onActivityCreated(thirdActivity, Bundle())
+        val thirdToken = Any()
+        autoScreenTracker.onComposeScreenClaimed(
+            activity = thirdActivity,
+            claimToken = thirdToken,
+            screenName = "ComposeDetail",
+            id = "item-1",
+        )
+        appStateManager.onActivityResumed(thirdActivity)
+        flushFrames()
+        assertEquals(countBeforeRotation, capturedScreenMessages().size)
+        assertEquals(composeId, appStateManager.getCurrentScreenViewId())
+    }
+
+    @Test
+    fun testComposeExclusionDetachesAndRestoresPreExclusionPendingIdWithFlagOff() {
+        autoLogPageViewEnabled = false
+
+        // 1. Flag off -> placement (P1) -> enter exclusion -> placement (P2 != P1) -> exit -> logScreen within 2s adopts P1.
+        val activity1 = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(activity1.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(activity1)
+
+        val p1 = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(p1)
+
+        val excl1 = Any()
+        autoScreenTracker.onComposeScreenExcluded(activity1, excl1)
+        val p2 = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(p2)
+        assertNotEquals(p1, p2)
+
+        autoScreenTracker.onComposeScreenExclusionReleased(activity1, excl1)
+        nowMs += 500L
+        mp.logScreen("ScreenAfterExclusion")
+        assertEquals(p1, appStateManager.getCurrentScreenViewId())
+
+        // 2. TTL expiry during exclusion: P3's binding is restored for placements on the same screen,
+        //    but the expired pending ID is not restored so a manual screen does not adopt P3.
+        val activity2 = Mockito.mock(SampleDetailActivity::class.java)
+        Mockito.`when`(activity2.taskId).thenReturn(2)
+        appStateManager.onActivityResumed(activity2)
+        val p3 = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(p3)
+        val excl2 = Any()
+        autoScreenTracker.onComposeScreenExcluded(activity2, excl2)
+        nowMs += 2_500L
+        autoScreenTracker.onComposeScreenExclusionReleased(activity2, excl2)
+        assertEquals(p3, appStateManager.getOrCreateScreenViewIdForPlacement())
+        mp.logScreen("ScreenAfterTtlExpiry")
+        assertNotEquals(p3, appStateManager.getCurrentScreenViewId())
+
+        // 3. Session clear while excluded drops the suspended pending ID.
+        val activity3 = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(activity3.taskId).thenReturn(3)
+        appStateManager.onActivityResumed(activity3)
+        val p4 = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(p4)
+        val excl3 = Any()
+        autoScreenTracker.onComposeScreenExcluded(activity3, excl3)
+        appStateManager.clearScreenViewIds()
+        autoScreenTracker.onComposeScreenExclusionReleased(activity3, excl3)
+        mp.logScreen("ScreenAfterSessionClear")
+        assertNotEquals(p4, appStateManager.getCurrentScreenViewId())
+
+        // 4. Opt-out while excluded drops the suspended pending ID.
+        val activity4 = Mockito.mock(SampleDetailActivity::class.java)
+        Mockito.`when`(activity4.taskId).thenReturn(4)
+        appStateManager.onActivityResumed(activity4)
+        val p5 = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(p5)
+        val excl4 = Any()
+        autoScreenTracker.onComposeScreenExcluded(activity4, excl4)
+        configOptedOut = true
+        autoScreenTracker.onOptOutChanged(true)
+        configOptedOut = false
+        autoScreenTracker.onComposeScreenExclusionReleased(activity4, excl4)
+        mp.logScreen("ScreenAfterOptOut")
+        assertNotEquals(p5, appStateManager.getCurrentScreenViewId())
+
+        // 5. Explicit manual logScreen inside exclusion works and is not overwritten on exit.
+        val activity5 = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(activity5.taskId).thenReturn(5)
+        appStateManager.onActivityResumed(activity5)
+        val p6 = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(p6)
+        val excl5 = Any()
+        autoScreenTracker.onComposeScreenExcluded(activity5, excl5)
+        mp.logScreen("ManualInsideExclusion")
+        val manualInsideId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(manualInsideId)
+        assertNotEquals(p6, manualInsideId)
+        autoScreenTracker.onComposeScreenExclusionReleased(activity5, excl5)
+        assertEquals(manualInsideId, appStateManager.getCurrentScreenViewId())
+
+        // 6. Exclusion opening after the 2s pending TTL still preserves the placement-only binding on exit.
+        val activity6 = Mockito.mock(SampleDetailActivity::class.java)
+        Mockito.`when`(activity6.taskId).thenReturn(6)
+        appStateManager.onActivityResumed(activity6)
+        val p7 = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(p7)
+        nowMs += 2_500L
+        val excl6 = Any()
+        autoScreenTracker.onComposeScreenExcluded(activity6, excl6)
+        val p8 = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(p8)
+        assertNotEquals(p7, p8)
+        autoScreenTracker.onComposeScreenExclusionReleased(activity6, excl6)
+        assertEquals(p7, appStateManager.getOrCreateScreenViewIdForPlacement())
+        mp.logScreen("ScreenAfterExpiredExclusion")
+        assertNotEquals(p7, appStateManager.getCurrentScreenViewId())
+    }
+
+    @Test
+    fun testComposeExclusionSeparatesOutgoingAndIncomingPlacementReservationsWithFlagOff() {
+        autoLogPageViewEnabled = false
+
+        // Order 1: placement requested on excluded screen, then incoming claim registers, then exclusion disposes within 2s.
+        val activity1 = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(activity1.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(activity1)
+
+        val excl1 = Any()
+        autoScreenTracker.onComposeScreenExcluded(activity1, excl1)
+        val outgoingPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(outgoingPlacementId)
+
+        val incomingToken1 = Any()
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = activity1,
+                claimToken = incomingToken1,
+                screenName = "IncomingAfterOutgoingPlacement",
+            ),
+        )
+        autoScreenTracker.onComposeScreenExclusionReleased(activity1, excl1)
+        flushMainThread()
+        flushFrames()
+        val msgs1 = capturedScreenMessages()
+        assertEquals(1, msgs1.size)
+        assertEquals("IncomingAfterOutgoingPlacement", msgs1[0].optString(MessageKey.NAME))
+        val incomingId1 = msgs1[0].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
+        assertNotNull(incomingId1)
+        assertNotEquals(outgoingPlacementId, incomingId1)
+
+        // Order 2: incoming claim registers first, then placement requested, then exclusion disposes within 2s.
+        val activity2 = Mockito.mock(SampleDetailActivity::class.java)
+        Mockito.`when`(activity2.taskId).thenReturn(2)
+        appStateManager.onActivityResumed(activity2)
+
+        val excl2 = Any()
+        autoScreenTracker.onComposeScreenExcluded(activity2, excl2)
+        val incomingToken2 = Any()
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = activity2,
+                claimToken = incomingToken2,
+                screenName = "IncomingBeforePlacement",
+            ),
+        )
+        val incomingPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(incomingPlacementId)
+        autoScreenTracker.onComposeScreenExclusionReleased(activity2, excl2)
+        flushMainThread()
+        flushFrames()
+        val msgs2 = capturedScreenMessages()
+        assertEquals(2, msgs2.size)
+        assertEquals("IncomingBeforePlacement", msgs2[1].optString(MessageKey.NAME))
+        assertEquals(incomingPlacementId, msgs2[1].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id"))
+    }
+
+    @Test
+    fun testTwoRegisteredFragmentNavHostsWithOneResumedEntryDoNotEnableLooseOwnerMatching() {
+        autoLogPageViewEnabled = false
+        MParticle.Navigation.excludeRoutes("fragment_checkout")
+
+        val tabAViewOwner = FakeFragmentViewOwner()
+        val tabBViewOwner = FakeFragmentViewOwner()
+        val tabAFragment = FakeDestinationFragment(tag = "entry-host-a", viewOwner = tabAViewOwner)
+        val tabBFragment = FakeDestinationFragment(tag = "entry-host-b", viewOwner = tabBViewOwner)
+
+        val controllerA = Mockito.mock(NavController::class.java)
+        val controllerB = Mockito.mock(NavController::class.java)
+        val hostA = FakeNavHostFragment(
+            controller = controllerA,
+            childManager = FakeFragmentManager(fragments = listOf(tabAFragment), primary = tabAFragment),
+        )
+        val hostB = FakeNavHostFragment(
+            controller = controllerB,
+            childManager = FakeFragmentManager(fragments = listOf(tabBFragment), primary = tabBFragment),
+        )
+        val rootManager = FakeFragmentManager(fragments = listOf(hostA, hostB), primary = hostA)
+        val mainActivity = Mockito.mock(FakeMultiHostFragmentActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        Mockito.`when`(mainActivity.getSupportFragmentManager()).thenReturn(rootManager)
+        Mockito.`when`(controllerA.context).thenReturn(mainActivity)
+        Mockito.`when`(controllerB.context).thenReturn(mainActivity)
+
+        val destA = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("fragment_checkout")
+        }
+        val destB = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("fragment_home")
+        }
+        val entryA = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-host-a")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        val entryB = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-host-b")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.STARTED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        Mockito.`when`(controllerA.currentDestination).thenReturn(destA)
+        Mockito.`when`(controllerA.currentBackStackEntry).thenReturn(entryA)
+        Mockito.`when`(controllerB.currentDestination).thenReturn(destB)
+        Mockito.`when`(controllerB.currentBackStackEntry).thenReturn(entryB)
+
+        NavigationScreenBridge.track(controllerA)
+        NavigationScreenBridge.track(controllerB)
+        appStateManager.onActivityResumed(mainActivity)
+
+        // Bridge single-destination query picks the single RESUMED entry, but host multiplicity
+        // must still disable loose owner matching so Host B's valid claim is not suppressed.
+        assertTrue(NavigationScreenBridge.hasMultipleControllersOnActivity(mainActivity))
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "fragment_checkout",
+            destinationIdentity = "entry-host-a",
+            controllerId = System.identityHashCode(controllerA),
+            destinationOwner = entryA,
+            requiresExactDestinationOwner = false,
+            destinationEntryId = "entry-host-a",
+            destinationController = controllerA,
+        )
+
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "HostAExcludedCompose",
+                owner = tabAViewOwner,
+            ),
+        )
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "HostBValidCompose",
+                owner = tabBViewOwner,
+            ),
+        )
+
+        NavigationScreenBridge.untrack(controllerA)
+        NavigationScreenBridge.untrack(controllerB)
+    }
+
+    @Test
+    fun testExcludedRouteClearsExpiredPlacementBindingOnExitSuppressionAndUntrack() {
+        autoLogPageViewEnabled = false
+        MParticle.Navigation.excludeRoutes("checkout")
+
+        fun assertExpiredExcludedBindingCleared(onLeave: (Activity, Int) -> Unit) {
+            val activity = Mockito.mock(SampleMainActivity::class.java)
+            Mockito.`when`(activity.taskId).thenReturn(1)
+            appStateManager.onActivityResumed(activity)
+
+            autoScreenTracker.onNavigationDestinationChanged(
+                activity = activity,
+                screenName = "checkout",
+                destinationIdentity = "entry-checkout",
+                controllerId = 42,
+                destinationOwner = Any(),
+            )
+            val excludedId1 = appStateManager.getOrCreateScreenViewIdForPlacement()
+            assertNotNull(excludedId1)
+            nowMs += 2_500L
+            val excludedId2 = appStateManager.getOrCreateScreenViewIdForPlacement()
+            assertEquals(excludedId1, excludedId2)
+
+            onLeave(activity, 42)
+            val afterLeaveId = appStateManager.getOrCreateScreenViewIdForPlacement()
+            assertNotNull(afterLeaveId)
+            assertNotEquals(excludedId1, afterLeaveId)
+        }
+
+        // 1. Route exit to non-excluded route.
+        assertExpiredExcludedBindingCleared { activity, controllerId ->
+            autoScreenTracker.onNavigationDestinationChanged(
+                activity = activity,
+                screenName = "home",
+                destinationIdentity = "entry-home",
+                controllerId = controllerId,
+            )
+        }
+        // 2. Destination suppression.
+        assertExpiredExcludedBindingCleared { activity, controllerId ->
+            autoScreenTracker.onNavigationDestinationSuppressed(activity, controllerId)
+        }
+        // 3. Controller untracking.
+        assertExpiredExcludedBindingCleared { activity, controllerId ->
+            autoScreenTracker.onNavigationControllerUntracked(activity, controllerId)
+        }
+    }
+
+    @Test
+    fun testOptInOnExcludedRouteRefreshesExclusionOwnershipWithoutAnotherNavigation() {
+        autoLogPageViewEnabled = false
+        configOptedOut = true
+        MParticle.Navigation.excludeRoutes("checkout")
+
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+        val dest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("checkout")
+        }
+        val entry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-optout-checkout")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        Mockito.`when`(controller.currentDestination).thenReturn(dest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(entry)
+
+        val listenerCaptor = ArgumentCaptor.forClass(NavController.OnDestinationChangedListener::class.java)
+        NavigationScreenBridge.track(controller)
+        appStateManager.onActivityResumed(mainActivity)
+        Mockito.verify(controller).addOnDestinationChangedListener(
+            captureArg(listenerCaptor, NavController.OnDestinationChangedListener { _, _, _ -> }),
+        )
+        listenerCaptor.value.onDestinationChanged(controller, dest, null)
+
+        // Opt back in without another navigation, then register a Compose claim on the excluded route.
+        configOptedOut = false
+        autoScreenTracker.onOptOutChanged(false)
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "CheckoutAfterOptIn",
+                owner = entry,
+            ),
+        )
+        assertEquals(0, capturedScreenMessages().size)
+        NavigationScreenBridge.untrack(controller)
+    }
+
+    @Test
+    fun testPreStartupComposeClaimPreservesOwnerAcrossSiblingHostExclusion() {
+        autoLogPageViewEnabled = false
+        MParticle.Navigation.excludeRoutes("checkout")
+
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val ownerA = Any()
+        val ownerB = Any()
+        val preStartupToken = Any()
+
+        // Register the claim while no MParticle instance is active so it enters the process registry.
+        MParticle.setInstance(null)
+        AutoScreenTracker.registerComposeScreenClaim(
+            activity = mainActivity,
+            claimToken = preStartupToken,
+            screenName = "PreStartupTabB",
+            attributesProvider = { null },
+            owner = ownerB,
+        )
+        MParticle.setInstance(mp)
+
+        // Create a fresh tracker that adopts the pre-startup claim from the registry.
+        val adoptedTracker = AutoScreenTracker(context, configManager, appStateManager)
+        adoptedTracker.clockOverrideMs = { nowMs }
+        adoptedTracker.appVersionProvider = { currentAppVersion }
+        adoptedTracker.mainThreadPoster = { runnable -> pendingMainThreadRunnables.add(runnable) }
+        adoptedTracker.mainThreadCanceller = { runnable -> pendingMainThreadRunnables.remove(runnable) }
+        adoptedTracker.frameScheduler = { runnable -> pendingFrames.add(runnable) }
+        adoptedTracker.frameCanceller = { runnable -> pendingFrames.remove(runnable) }
+        appStateManager.setAutoScreenTracker(adoptedTracker)
+        setMParticleField("mAutoScreenTracker", adoptedTracker)
+
+        // Host A is on an excluded route with ownerA; resuming must still log Host B's claim.
+        adoptedTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "checkout",
+            destinationIdentity = "entry-checkout",
+            controllerId = 1,
+            destinationOwner = ownerA,
+        )
+        appStateManager.onActivityResumed(mainActivity)
+        val msgs = capturedScreenMessages()
+        assertEquals(1, msgs.size)
+        assertEquals("PreStartupTabB", msgs[0].optString(MessageKey.NAME))
+        AutoScreenTracker.unregisterComposeScreenClaim(mainActivity, preStartupToken)
+    }
+
+    @Test
+    fun testMultiNavControllerExcludedFragmentRouteMatchesFifthLevelChildAndPreservesSiblingHost() {
+        autoLogPageViewEnabled = false
+        MParticle.Navigation.excludeRoutes("fragment_checkout")
+        val controllerA = Any()
+        val controllerB = Any()
+        AutoScreenTracker.registerNavigationCallbacks(
+            resetCallback = Runnable {},
+            clearEntriesCallback = Runnable {},
+            queryCallback = { AutoScreenTracker.SingleControllerState.Multiple },
+            isTrackedCallback = { it === controllerA || it === controllerB },
+            hasMultipleControllersCallback = { true },
+        )
+
+        val level5Owner = FakeFragmentViewOwner()
+        val level5 = FakeDestinationFragment(tag = null, viewOwner = level5Owner)
+        val level4 = FakeDestinationFragment(
+            tag = null,
+            viewOwner = FakeFragmentViewOwner(),
+            childMgr = FakeFragmentManager(fragments = listOf(level5), primary = level5),
+        )
+        val level3 = FakeDestinationFragment(
+            tag = null,
+            viewOwner = FakeFragmentViewOwner(),
+            childMgr = FakeFragmentManager(fragments = listOf(level4), primary = level4),
+        )
+        val level2 = FakeDestinationFragment(
+            tag = null,
+            viewOwner = FakeFragmentViewOwner(),
+            childMgr = FakeFragmentManager(fragments = listOf(level3), primary = level3),
+        )
+        val level1 = FakeDestinationFragment(
+            tag = null,
+            viewOwner = FakeFragmentViewOwner(),
+            childMgr = FakeFragmentManager(fragments = listOf(level2), primary = level2),
+        )
+        val rootDestA = FakeDestinationFragment(
+            tag = "entry-depth5",
+            viewOwner = FakeFragmentViewOwner(),
+            childMgr = FakeFragmentManager(fragments = listOf(level1), primary = level1),
+        )
+        val siblingOwner = FakeFragmentViewOwner()
+        val siblingDestB = FakeDestinationFragment(tag = "entry-sibling", viewOwner = siblingOwner)
+        val hostA = FakeNavHostFragment(
+            controller = controllerA,
+            childManager = FakeFragmentManager(fragments = listOf(rootDestA), primary = rootDestA),
+        )
+        val hostB = FakeNavHostFragment(
+            controller = controllerB,
+            childManager = FakeFragmentManager(fragments = listOf(siblingDestB), primary = siblingDestB),
+        )
+        val mainActivity = Mockito.mock(FakeMultiHostFragmentActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        Mockito.`when`(mainActivity.getSupportFragmentManager()).thenReturn(
+            FakeFragmentManager(fragments = listOf(hostA, hostB), primary = hostA),
+        )
+        appStateManager.onActivityResumed(mainActivity)
+
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "fragment_checkout",
+            destinationIdentity = "entry-depth5",
+            controllerId = System.identityHashCode(controllerA),
+            destinationOwner = FakeBackStackEntry(),
+            requiresExactDestinationOwner = false,
+            destinationEntryId = "entry-depth5",
+            destinationController = controllerA,
+        )
+
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "FifthLevelChildCompose",
+                owner = level5Owner,
+            ),
+        )
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "SiblingHostCompose",
+                owner = siblingOwner,
+            ),
+        )
+    }
+
+    @Test
+    fun testRejectedExcludedRouteClaimPreservesEligibleSiblingHostActiveVisitAndBinding() {
+        autoLogPageViewEnabled = false
+        MParticle.Navigation.excludeRoutes("checkout")
+        AutoScreenTracker.registerNavigationCallbacks(
+            resetCallback = Runnable {},
+            clearEntriesCallback = Runnable {},
+            queryCallback = { AutoScreenTracker.SingleControllerState.Multiple },
+            hasMultipleControllersCallback = { true },
+        )
+
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val hostAOwner = Any()
+        val hostBOwner = Any()
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "EligibleHostA",
+                owner = hostAOwner,
+            ),
+        )
+        val hostAId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(hostAId)
+
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "checkout",
+            destinationIdentity = "entry-host-b-checkout",
+            controllerId = 2,
+            destinationOwner = hostBOwner,
+        )
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "ExcludedHostB",
+                owner = hostBOwner,
+            ),
+        )
+        assertEquals(hostAId, appStateManager.getCurrentScreenViewId())
+        assertEquals(hostAId, appStateManager.getOrCreateScreenViewIdForPlacement())
+    }
+
+    @Test
+    fun testExcludingCurrentTrackedRouteByNameSuspendsManualBinding() {
+        autoLogPageViewEnabled = false
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+        val dest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("checkout")
+        }
+        val entry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-current-checkout")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        Mockito.`when`(controller.currentDestination).thenReturn(dest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(entry)
+
+        NavigationScreenBridge.track(controller)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val manualId = appStateManager.mintOrAdoptScreenViewId()
+        assertNotNull(manualId)
+        autoScreenTracker.onNativeManualScreenLogged("ManualScreen", null)
+
+        // Exclude the current route by name without navigating.
+        MParticle.Navigation.excludeRoutes("checkout")
+        val excludedPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(excludedPlacementId)
+        assertNotEquals(manualId, excludedPlacementId)
+
+        // Leaving the excluded route restores the suspended manual ID.
+        val homeDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("home")
+        }
+        val homeEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-home")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "home",
+            destinationIdentity = "entry-home",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = homeEntry,
+            destinationController = controller,
+        )
+        assertEquals(manualId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        NavigationScreenBridge.untrack(controller)
+    }
+
+    @Test
+    fun testOverlappingNavRouteAndComposeExclusionsDeferManualRestoreUntilBothEnd() {
+        autoLogPageViewEnabled = false
+        MParticle.Navigation.excludeRoutes("checkout")
+
+        // Order A: nav exclusion entered first, Compose exclusion entered second; nav exits first.
+        val activityA = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(activityA.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(activityA)
+        val manualIdA = appStateManager.mintOrAdoptScreenViewId()
+        assertNotNull(manualIdA)
+        autoScreenTracker.onNativeManualScreenLogged("ManualScreen", null)
+
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = activityA,
+            screenName = "checkout",
+            destinationIdentity = "entry-checkout-a",
+            controllerId = 10,
+            destinationOwner = Any(),
+        )
+        val composeTokenA = Any()
+        autoScreenTracker.onComposeScreenExcluded(activityA, composeTokenA)
+
+        // Leave excluded nav route while Compose exclusion still remains.
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = activityA,
+            screenName = "home",
+            destinationIdentity = "entry-home-a",
+            controllerId = 10,
+            destinationOwner = Any(),
+        )
+        val placementDuringRemainingCompose = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(placementDuringRemainingCompose)
+        assertNotEquals(manualIdA, placementDuringRemainingCompose)
+
+        // Release Compose exclusion: now both exclusions have ended and manual ID restores.
+        autoScreenTracker.onComposeScreenExclusionReleased(activityA, composeTokenA)
+        assertEquals(manualIdA, appStateManager.getOrCreateScreenViewIdForPlacement())
+
+        // Order B: Compose exclusion entered first, nav exclusion entered second; Compose exits first.
+        val activityB = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(activityB.taskId).thenReturn(2)
+        appStateManager.onActivityResumed(activityB)
+        val manualIdB = appStateManager.mintOrAdoptScreenViewId()
+        assertNotNull(manualIdB)
+        autoScreenTracker.onNativeManualScreenLogged("ManualScreen", null)
+
+        val composeTokenB = Any()
+        autoScreenTracker.onComposeScreenExcluded(activityB, composeTokenB)
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = activityB,
+            screenName = "checkout",
+            destinationIdentity = "entry-checkout-b",
+            controllerId = 20,
+            destinationOwner = Any(),
+        )
+
+        // Release Compose exclusion while excluded nav route still remains.
+        autoScreenTracker.onComposeScreenExclusionReleased(activityB, composeTokenB)
+        val placementDuringRemainingNav = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(placementDuringRemainingNav)
+        assertNotEquals(manualIdB, placementDuringRemainingNav)
+
+        // Leave excluded nav route: now both exclusions have ended and manual ID restores.
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = activityB,
+            screenName = "home",
+            destinationIdentity = "entry-home-b",
+            controllerId = 20,
+            destinationOwner = Any(),
+        )
+        assertEquals(manualIdB, appStateManager.getOrCreateScreenViewIdForPlacement())
+    }
+
+    @Test
+    fun testFirstExcludedRouteEntryDetachesResidualPlacementBindingAfterPendingTtl() {
+        autoLogPageViewEnabled = false
+        MParticle.Navigation.excludeRoutes("checkout")
+
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val firstPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(firstPlacementId)
+        nowMs += 3_000L
+        val secondPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertEquals(firstPlacementId, secondPlacementId)
+
+        // Enter the first excluded route after reservation TTL expired.
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "checkout",
+            destinationIdentity = "entry-first-checkout",
+            controllerId = 30,
+            destinationOwner = Any(),
+        )
+        val excludedPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(excludedPlacementId)
+        assertNotEquals(firstPlacementId, excludedPlacementId)
+    }
+
+    @Test
+    fun testResumeWhileExcludedNavigationDialogCoversComposedScreenDoesNotRelogUnderlyingClaim() {
+        autoLogPageViewEnabled = false
+        MParticle.Navigation.excludeRoutes("checkout_dialog")
+
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+        val homeDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("home")
+        }
+        val dialogDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("checkout_dialog")
+        }
+        lateinit var homeLifecycle: LifecycleRegistry
+        val homeEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-home-under-dialog")
+            homeLifecycle = LifecycleRegistry.createUnsafe(it)
+            homeLifecycle.currentState = Lifecycle.State.STARTED
+            Mockito.`when`(it.lifecycle).thenReturn(homeLifecycle)
+        }
+        val dialogEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-excluded-dialog")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+
+        NavigationScreenBridge.track(controller)
+        appStateManager.onActivityResumed(mainActivity)
+
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "Home",
+                owner = homeEntry,
+            ),
+        )
+        val homeVisitId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(homeVisitId)
+        assertEquals(1, capturedScreenMessages().size)
+
+        // Open excluded Navigation dialog over Home in the same controller.
+        Mockito.`when`(controller.currentDestination).thenReturn(dialogDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(dialogEntry)
+        Mockito.`when`(controller.previousBackStackEntry).thenReturn(homeEntry)
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "checkout_dialog",
+            destinationIdentity = "entry-excluded-dialog",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = dialogEntry,
+            requiresExactDestinationOwner = true,
+            destinationEntryId = "entry-excluded-dialog",
+            destinationController = controller,
+        )
+
+        // Pause and resume while the excluded dialog is still visible.
+        autoScreenTracker.onActivityPaused(mainActivity)
+        autoScreenTracker.onActivityResumed(mainActivity)
+
+        assertEquals(1, capturedScreenMessages().size)
+        val dialogPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(dialogPlacementId)
+        assertNotEquals(homeVisitId, dialogPlacementId)
+
+        // Dismiss the excluded Navigation dialog back to Home while Home remains composed.
+        homeLifecycle.currentState = Lifecycle.State.RESUMED
+        Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+        Mockito.`when`(controller.previousBackStackEntry).thenReturn(null)
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "home",
+            destinationIdentity = "entry-home-under-dialog",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = homeEntry,
+            requiresExactDestinationOwner = true,
+            destinationEntryId = "entry-home-under-dialog",
+            destinationController = controller,
+        )
+        flushMainThread()
+
+        val msgsAfterDismiss = capturedScreenMessages()
+        assertEquals(2, msgsAfterDismiss.size)
+        assertEquals("Home", msgsAfterDismiss[1].optString(MessageKey.NAME))
+        val reloggedHomeId = msgsAfterDismiss[1].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
+        assertNotNull(reloggedHomeId)
+        assertNotEquals(dialogPlacementId, reloggedHomeId)
+        assertEquals(reloggedHomeId, appStateManager.getCurrentScreenViewId())
+        assertEquals(reloggedHomeId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        NavigationScreenBridge.untrack(controller)
+    }
+
+    @Test
+    fun testFlagOffHostBPlacementAdoptedWhenHostAIsOnExcludedRoute() {
+        autoLogPageViewEnabled = false
+        MParticle.Navigation.excludeRoutes("checkout")
+
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val controllerA = Mockito.mock(NavController::class.java)
+        val controllerB = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controllerA.context).thenReturn(mainActivity)
+        Mockito.`when`(controllerB.context).thenReturn(mainActivity)
+
+        val destA = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("checkout")
+        }
+        val destB = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("homeB")
+        }
+        val entryA = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-host-a-excluded")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.STARTED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        val entryB = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-host-b-home")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        Mockito.`when`(controllerA.currentDestination).thenReturn(destA)
+        Mockito.`when`(controllerA.currentBackStackEntry).thenReturn(entryA)
+        Mockito.`when`(controllerB.currentDestination).thenReturn(destB)
+        Mockito.`when`(controllerB.currentBackStackEntry).thenReturn(entryB)
+
+        NavigationScreenBridge.track(controllerA)
+        NavigationScreenBridge.track(controllerB)
+        appStateManager.onActivityResumed(mainActivity)
+
+        // Leave Host A on an excluded route.
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "checkout",
+            destinationIdentity = "entry-host-a-excluded",
+            controllerId = System.identityHashCode(controllerA),
+            destinationOwner = entryA,
+            destinationController = controllerA,
+        )
+
+        // Request placement in Host B immediately before Host B's screen claim.
+        val hostBPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(hostBPlacementId)
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "HomeB",
+                owner = entryB,
+            ),
+        )
+        assertEquals(hostBPlacementId, appStateManager.getCurrentScreenViewId())
+        NavigationScreenBridge.untrack(controllerA)
+        NavigationScreenBridge.untrack(controllerB)
+    }
+
+    @Test
+    fun testFlagOnHostAExcludedPlacementDuringHostBSettleWindowIsNotAdoptedByHostB() {
+        autoLogPageViewEnabled = true
+        MParticle.Navigation.excludeRoutes("checkout")
+
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val controllerA = Mockito.mock(NavController::class.java)
+        val controllerB = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controllerA.context).thenReturn(mainActivity)
+        Mockito.`when`(controllerB.context).thenReturn(mainActivity)
+
+        val destA = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("checkout")
+        }
+        val destB = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("homeB")
+        }
+        val entryA = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-host-a-excl-settle")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        val entryB = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-host-b-settle")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        Mockito.`when`(controllerA.currentDestination).thenReturn(destA)
+        Mockito.`when`(controllerA.currentBackStackEntry).thenReturn(entryA)
+        Mockito.`when`(controllerB.currentDestination).thenReturn(destB)
+        Mockito.`when`(controllerB.currentBackStackEntry).thenReturn(entryB)
+
+        val listenerACaptor = ArgumentCaptor.forClass(NavController.OnDestinationChangedListener::class.java)
+        val listenerBCaptor = ArgumentCaptor.forClass(NavController.OnDestinationChangedListener::class.java)
+        NavigationScreenBridge.track(controllerA)
+        NavigationScreenBridge.track(controllerB)
+        appStateManager.onActivityResumed(mainActivity)
+        Mockito.verify(controllerA).addOnDestinationChangedListener(
+            captureArg(listenerACaptor, NavController.OnDestinationChangedListener { _, _, _ -> }),
+        )
+        Mockito.verify(controllerB).addOnDestinationChangedListener(
+            captureArg(listenerBCaptor, NavController.OnDestinationChangedListener { _, _, _ -> }),
+        )
+
+        // Keep Host A excluded (dispatched and marked active).
+        listenerACaptor.value.onDestinationChanged(controllerA, destA, null)
+        // Navigate Host B (queues PendingNavLog in B's settle window).
+        listenerBCaptor.value.onDestinationChanged(controllerB, destB, null)
+
+        // Request a placement from Host A during Host B's settle window.
+        val hostAPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(hostAPlacementId)
+
+        // Compose Host B, superseding B's queued nav event: B must NOT adopt A's placement ID.
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "HomeB",
+                owner = entryB,
+            ),
+        )
+        val hostBScreenViewId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(hostBScreenViewId)
+        assertNotEquals(hostAPlacementId, hostBScreenViewId)
+        NavigationScreenBridge.untrack(controllerA)
+        NavigationScreenBridge.untrack(controllerB)
+    }
+
+    @Test
+    fun testTrackedScreenPlacementWithinTtlAfterExcludedRouteReplacesPendingAndAdopts() {
+        autoLogPageViewEnabled = true
+        MParticle.Navigation.excludeRoutes("checkout")
+
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val controllerA = Mockito.mock(NavController::class.java)
+        val controllerB = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controllerA.context).thenReturn(mainActivity)
+        Mockito.`when`(controllerB.context).thenReturn(mainActivity)
+
+        val checkoutDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("checkout")
+        }
+        val homeDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("home")
+        }
+        val checkoutEntry = Mockito.mock(NavBackStackEntry::class.java)
+        val checkoutLifecycle = LifecycleRegistry.createUnsafe(checkoutEntry)
+        checkoutLifecycle.currentState = Lifecycle.State.RESUMED
+        Mockito.`when`(checkoutEntry.id).thenReturn("entry-checkout-ttl")
+        Mockito.`when`(checkoutEntry.lifecycle).thenReturn(checkoutLifecycle)
+
+        val homeEntry = Mockito.mock(NavBackStackEntry::class.java)
+        val homeLifecycle = LifecycleRegistry.createUnsafe(homeEntry)
+        homeLifecycle.currentState = Lifecycle.State.STARTED
+        Mockito.`when`(homeEntry.id).thenReturn("entry-home-ttl")
+        Mockito.`when`(homeEntry.lifecycle).thenReturn(homeLifecycle)
+
+        Mockito.`when`(controllerA.currentDestination).thenReturn(checkoutDest)
+        Mockito.`when`(controllerA.currentBackStackEntry).thenReturn(checkoutEntry)
+        Mockito.`when`(controllerB.currentDestination).thenReturn(homeDest)
+        Mockito.`when`(controllerB.currentBackStackEntry).thenReturn(homeEntry)
+
+        NavigationScreenBridge.track(controllerA)
+        NavigationScreenBridge.track(controllerB)
+        appStateManager.onActivityResumed(mainActivity)
+
+        // Mint a pending ID owned by the excluded checkout controller.
+        val checkoutPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(checkoutPlacementId)
+
+        // Switch active host to tracked Home within PENDING_SCREEN_VIEW_ID_TTL_MS while checkout's pending ID is still live.
+        checkoutLifecycle.currentState = Lifecycle.State.STARTED
+        homeLifecycle.currentState = Lifecycle.State.RESUMED
+
+        val firstHomePlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        val secondHomePlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(firstHomePlacementId)
+        assertNotEquals(checkoutPlacementId, firstHomePlacementId)
+        assertEquals(firstHomePlacementId, secondHomePlacementId)
+
+        // TrackScreen on Home adopts the replaced pending reservation and emits it on the screen view.
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "Home",
+                owner = homeEntry,
+            ),
+        )
+        val homeScreenMessages = capturedScreenMessages()
+        assertEquals(1, homeScreenMessages.size)
+        assertEquals(
+            firstHomePlacementId,
+            homeScreenMessages[0].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id"),
+        )
+        NavigationScreenBridge.untrack(controllerA)
+        NavigationScreenBridge.untrack(controllerB)
+    }
+
+    @Test
+    fun testUnnamedNavigationDestinationTrackScreenAdoptsPlacementFirstScreenViewId() {
+        autoLogPageViewEnabled = true
+
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+
+        val unnamedDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn(null)
+            Mockito.`when`(it.label).thenReturn(null)
+            Mockito.`when`(it.id).thenReturn(0)
+        }
+        val unnamedEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-unnamed-dest")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        Mockito.`when`(controller.currentDestination).thenReturn(unnamedDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(unnamedEntry)
+
+        NavigationScreenBridge.track(controller)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val placementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(placementId)
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "UnnamedScreen",
+                owner = unnamedEntry,
+            ),
+        )
+        assertEquals(placementId, appStateManager.getCurrentScreenViewId())
+        NavigationScreenBridge.untrack(controller)
+    }
+
+    @Test
+    fun testManualScreenOnExcludedNavRouteRestoredAfterComposeExclusionCloses() {
+        autoLogPageViewEnabled = true
+        MParticle.Navigation.excludeRoutes("checkout")
+
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+
+        val checkoutDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("checkout")
+        }
+        val checkoutEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-checkout-manual")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        Mockito.`when`(controller.currentDestination).thenReturn(checkoutDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(checkoutEntry)
+
+        NavigationScreenBridge.track(controller)
+        appStateManager.onActivityResumed(mainActivity)
+
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "checkout",
+            destinationIdentity = "entry-checkout-manual",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = checkoutEntry,
+            destinationController = controller,
+        )
+
+        val manualCheckoutId = appStateManager.mintOrAdoptScreenViewId()
+        assertNotNull(manualCheckoutId)
+        autoScreenTracker.onNativeManualScreenLogged("Checkout", null)
+        assertEquals(manualCheckoutId, appStateManager.getCurrentScreenViewId())
+
+        val sheetToken = Any()
+        autoScreenTracker.onComposeScreenExcluded(mainActivity, sheetToken)
+        val sheetPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(sheetPlacementId)
+        assertNotEquals(manualCheckoutId, sheetPlacementId)
+
+        autoScreenTracker.onComposeScreenExclusionReleased(mainActivity, sheetToken)
+        assertEquals(manualCheckoutId, appStateManager.getCurrentScreenViewId())
+        assertEquals(manualCheckoutId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        NavigationScreenBridge.untrack(controller)
+    }
+
+    @Test
+    fun testExcludedRoutePlacementAfterTtlAndComposeExclusionDoesNotLeakOntoHome() {
+        autoLogPageViewEnabled = false
+        MParticle.Navigation.excludeRoutes("checkout")
+
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+
+        val homeDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("home")
+        }
+        val homeEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-home-after-sheet")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        val checkoutDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("checkout")
+        }
+        val checkoutEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-checkout-after-ttl")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+
+        NavigationScreenBridge.track(controller)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val homeManualId = appStateManager.mintOrAdoptScreenViewId()
+        assertNotNull(homeManualId)
+        autoScreenTracker.onNativeManualScreenLogged("Home", null)
+        assertEquals(homeManualId, appStateManager.getCurrentScreenViewId())
+
+        Mockito.`when`(controller.currentDestination).thenReturn(checkoutDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(checkoutEntry)
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "checkout",
+            destinationIdentity = "entry-checkout-after-ttl",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = checkoutEntry,
+            destinationController = controller,
+        )
+
+        val checkoutPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(checkoutPlacementId)
+        assertNotEquals(homeManualId, checkoutPlacementId)
+
+        nowMs += 3_000L
+
+        val sheetToken = Any()
+        autoScreenTracker.onComposeScreenExcluded(mainActivity, sheetToken)
+        val sheetPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(sheetPlacementId)
+        assertNotEquals(checkoutPlacementId, sheetPlacementId)
+        autoScreenTracker.onComposeScreenExclusionReleased(mainActivity, sheetToken)
+        assertEquals(checkoutPlacementId, appStateManager.getOrCreateScreenViewIdForPlacement())
+
+        Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "home",
+            destinationIdentity = "entry-home-after-sheet",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = homeEntry,
+            destinationController = controller,
+        )
+
+        assertEquals(homeManualId, appStateManager.getCurrentScreenViewId())
+        assertEquals(homeManualId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        NavigationScreenBridge.untrack(controller)
+    }
+
+    @Test
+    fun testLeavingExcludedRouteBeforeComposeExclusionReleaseRestoresHomeAndDropsExcludedPlacement() {
+        autoLogPageViewEnabled = false
+        MParticle.Navigation.excludeRoutes("checkout")
+
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+
+        val homeDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("home")
+        }
+        val homeEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-home-nav-first")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        val checkoutDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("checkout")
+        }
+        val checkoutEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-checkout-nav-first")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+
+        NavigationScreenBridge.track(controller)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val homeManualId = appStateManager.mintOrAdoptScreenViewId()
+        assertNotNull(homeManualId)
+        autoScreenTracker.onNativeManualScreenLogged("Home", null)
+        assertEquals(homeManualId, appStateManager.getCurrentScreenViewId())
+
+        Mockito.`when`(controller.currentDestination).thenReturn(checkoutDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(checkoutEntry)
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "checkout",
+            destinationIdentity = "entry-checkout-nav-first",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = checkoutEntry,
+            destinationController = controller,
+        )
+
+        val checkoutPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(checkoutPlacementId)
+        assertNotEquals(homeManualId, checkoutPlacementId)
+
+        nowMs += 3_000L
+
+        val sheetToken = Any()
+        autoScreenTracker.onComposeScreenExcluded(mainActivity, sheetToken)
+
+        Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "home",
+            destinationIdentity = "entry-home-nav-first",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = homeEntry,
+            destinationController = controller,
+        )
+
+        val duringSheetPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(duringSheetPlacementId)
+        assertNotEquals(homeManualId, duringSheetPlacementId)
+        assertNotEquals(checkoutPlacementId, duringSheetPlacementId)
+
+        autoScreenTracker.onComposeScreenExclusionReleased(mainActivity, sheetToken)
+
+        assertEquals(homeManualId, appStateManager.getCurrentScreenViewId())
+        assertEquals(homeManualId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        NavigationScreenBridge.untrack(controller)
+    }
+
+    @Test
+    fun testLeavingExcludedRouteWithoutPriorHomeBeforeComposeExclusionReleaseDropsExcludedPlacement() {
+        autoLogPageViewEnabled = false
+        MParticle.Navigation.excludeRoutes("checkout")
+
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+
+        val homeDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("home")
+        }
+        val homeEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-home-no-prior")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        val checkoutDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("checkout")
+        }
+        val checkoutEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-checkout-no-prior")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        Mockito.`when`(controller.currentDestination).thenReturn(checkoutDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(checkoutEntry)
+
+        NavigationScreenBridge.track(controller)
+        appStateManager.onActivityResumed(mainActivity)
+
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "checkout",
+            destinationIdentity = "entry-checkout-no-prior",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = checkoutEntry,
+            destinationController = controller,
+        )
+
+        val checkoutPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(checkoutPlacementId)
+
+        nowMs += 3_000L
+
+        val sheetToken = Any()
+        autoScreenTracker.onComposeScreenExcluded(mainActivity, sheetToken)
+
+        Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "home",
+            destinationIdentity = "entry-home-no-prior",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = homeEntry,
+            destinationController = controller,
+        )
+
+        autoScreenTracker.onComposeScreenExclusionReleased(mainActivity, sheetToken)
+
+        assertNull(appStateManager.getCurrentScreenViewId())
+        val homePlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(homePlacementId)
+        assertNotEquals(checkoutPlacementId, homePlacementId)
+        NavigationScreenBridge.untrack(controller)
+    }
+
+    @Test
+    fun testManualScreenDuringComposeExclusionSurvivesExcludedRouteRoundTrip() {
+        autoLogPageViewEnabled = false
+        MParticle.Navigation.excludeRoutes("checkout")
+
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+
+        val homeDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("home")
+        }
+        val homeEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-home-manual-during-sheet")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        val checkoutDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("checkout")
+        }
+        val checkoutEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-checkout-manual-during-sheet")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+
+        NavigationScreenBridge.track(controller)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val sheetToken = Any()
+        autoScreenTracker.onComposeScreenExcluded(mainActivity, sheetToken)
+
+        val manualPromoId = appStateManager.mintOrAdoptScreenViewId()
+        assertNotNull(manualPromoId)
+        autoScreenTracker.onNativeManualScreenLogged("Promo", null)
+        assertEquals(manualPromoId, appStateManager.getCurrentScreenViewId())
+
+        Mockito.`when`(controller.currentDestination).thenReturn(checkoutDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(checkoutEntry)
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "checkout",
+            destinationIdentity = "entry-checkout-manual-during-sheet",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = checkoutEntry,
+            destinationController = controller,
+        )
+
+        val checkoutPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(checkoutPlacementId)
+        assertNotEquals(manualPromoId, checkoutPlacementId)
+
+        Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "home",
+            destinationIdentity = "entry-home-manual-during-sheet",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = homeEntry,
+            destinationController = controller,
+        )
+
+        assertEquals(manualPromoId, appStateManager.getCurrentScreenViewId())
+        assertEquals(manualPromoId, appStateManager.getOrCreateScreenViewIdForPlacement())
+
+        autoScreenTracker.onComposeScreenExclusionReleased(mainActivity, sheetToken)
+
+        assertEquals(manualPromoId, appStateManager.getCurrentScreenViewId())
+        assertEquals(manualPromoId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        NavigationScreenBridge.untrack(controller)
     }
 
     @Test
@@ -4739,7 +6970,632 @@ class AutoScreenTrackingTest {
         assertEquals(1, capturedScreenMessages().size)
         assertEquals(visitId, appStateManager.getBoundScreenViewIdForActivity(wrapperHost))
     }
+
+    @Test
+    fun testFlagOffPoppingExcludedRouteDoesNotLogExcludedDestinationsOwnTrackScreen() {
+        autoLogPageViewEnabled = false
+        MParticle.Navigation.excludeRoutes("checkout")
+
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+
+        val homeDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("home")
+        }
+        val checkoutDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("checkout")
+        }
+        val homeEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-home-back-target")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        val checkoutEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-excluded-checkout")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        Mockito.`when`(controller.currentDestination).thenReturn(checkoutDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(checkoutEntry)
+        Mockito.`when`(controller.previousBackStackEntry).thenReturn(homeEntry)
+
+        NavigationScreenBridge.track(controller)
+        appStateManager.onActivityResumed(mainActivity)
+
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "checkout",
+            destinationIdentity = "entry-excluded-checkout",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = checkoutEntry,
+            requiresExactDestinationOwner = true,
+            destinationEntryId = "entry-excluded-checkout",
+            destinationController = controller,
+        )
+        val checkoutClaimToken = Any()
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = checkoutClaimToken,
+                screenName = "Checkout",
+                owner = checkoutEntry,
+            ),
+        )
+        assertEquals(0, capturedScreenMessages().size)
+
+        // Pop back to Home (which has no TrackScreen) while Checkout's rejected claim is still mounted.
+        Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+        Mockito.`when`(controller.previousBackStackEntry).thenReturn(null)
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "home",
+            destinationIdentity = "entry-home-back-target",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = homeEntry,
+            requiresExactDestinationOwner = true,
+            destinationEntryId = "entry-home-back-target",
+            destinationController = controller,
+        )
+        flushMainThread()
+
+        assertEquals(0, capturedScreenMessages().size)
+        assertNull(appStateManager.getCurrentScreenViewId())
+
+        // Also verify that if Home had a mounted TrackScreen under an excluded Checkout that called TrackScreen,
+        // popping back to Home re-logs Home and never Checkout.
+        autoScreenTracker.onComposeScreenReleased(mainActivity, checkoutClaimToken)
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "Home",
+                owner = homeEntry,
+            ),
+        )
+        assertEquals(1, capturedScreenMessages().size)
+
+        Mockito.`when`(controller.currentDestination).thenReturn(checkoutDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(checkoutEntry)
+        Mockito.`when`(controller.previousBackStackEntry).thenReturn(homeEntry)
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "checkout",
+            destinationIdentity = "entry-excluded-checkout",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = checkoutEntry,
+            requiresExactDestinationOwner = true,
+            destinationEntryId = "entry-excluded-checkout",
+            destinationController = controller,
+        )
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "Checkout",
+                owner = checkoutEntry,
+            ),
+        )
+
+        Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+        Mockito.`when`(controller.previousBackStackEntry).thenReturn(null)
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "home",
+            destinationIdentity = "entry-home-back-target",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = homeEntry,
+            requiresExactDestinationOwner = true,
+            destinationEntryId = "entry-home-back-target",
+            destinationController = controller,
+        )
+        flushMainThread()
+
+        val msgs = capturedScreenMessages()
+        assertEquals(2, msgs.size)
+        assertEquals("Home", msgs[1].optString(MessageKey.NAME))
+        NavigationScreenBridge.untrack(controller)
+    }
+
+    @Test
+    fun testTrackScreenRegisteredUnderExcludedComposeDialogLogsWhenDialogCloses() {
+        autoLogPageViewEnabled = false
+        MParticle.Navigation.excludeRoutes("checkout")
+
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+
+        val homeDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("home")
+        }
+        val checkoutDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("checkout")
+        }
+        val homeEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-home-under-dialog")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.STARTED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        val checkoutEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-excluded-dialog")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        Mockito.`when`(controller.currentDestination).thenReturn(checkoutDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(checkoutEntry)
+        Mockito.`when`(controller.previousBackStackEntry).thenReturn(homeEntry)
+
+        NavigationScreenBridge.track(controller)
+        appStateManager.onActivityResumed(mainActivity)
+
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "checkout",
+            destinationIdentity = "entry-excluded-dialog",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = checkoutEntry,
+            requiresExactDestinationOwner = true,
+            destinationEntryId = "entry-excluded-dialog",
+            destinationController = controller,
+        )
+
+        // Home's TrackScreen registers while covered by the excluded dialog (e.g. after a rotation).
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "Home",
+                owner = homeEntry,
+            ),
+        )
+        assertEquals(0, capturedScreenMessages().size)
+
+        // Dialog's own TrackScreen is also rejected and marked as owned by the excluded route.
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "Checkout",
+                owner = checkoutEntry,
+            ),
+        )
+        assertEquals(0, capturedScreenMessages().size)
+
+        // Pausing and resuming while the excluded dialog is still open must not log Home.
+        appStateManager.onActivityPaused(mainActivity)
+        appStateManager.onActivityResumed(mainActivity)
+        flushMainThread()
+        assertEquals(0, capturedScreenMessages().size)
+
+        // Closing the dialog re-evaluates and logs Home (never Checkout) and binds its screen_view_id.
+        Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+        Mockito.`when`(controller.previousBackStackEntry).thenReturn(null)
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "home",
+            destinationIdentity = "entry-home-under-dialog",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = homeEntry,
+            requiresExactDestinationOwner = true,
+            destinationEntryId = "entry-home-under-dialog",
+            destinationController = controller,
+        )
+        flushMainThread()
+
+        val msgs = capturedScreenMessages()
+        assertEquals(1, msgs.size)
+        assertEquals("Home", msgs[0].optString(MessageKey.NAME))
+        assertNotNull(appStateManager.getCurrentScreenViewId())
+        NavigationScreenBridge.untrack(controller)
+    }
+
+    @Test
+    fun testRedispatchingCurrentExcludedRoutePreservesPlacementAndManualBindings() {
+        assertRedispatchingCurrentExcludedRoutePreservesBindings(
+            flagEnabled = true,
+            setManualLatchBeforeEntry = false,
+            includeManualLogOnExcludedRoute = true,
+        )
+    }
+
+    @Test
+    fun testRedispatchingCurrentExcludedRoutePreservesPlacementAndManualBindingsWithFlagOff() {
+        assertRedispatchingCurrentExcludedRoutePreservesBindings(
+            flagEnabled = false,
+            setManualLatchBeforeEntry = false,
+            includeManualLogOnExcludedRoute = true,
+        )
+    }
+
+    @Test
+    fun testRedispatchingCurrentExcludedRoutePreservesPlacementAndManualBindingsWithManualLatchBeforeEntry() {
+        assertRedispatchingCurrentExcludedRoutePreservesBindings(
+            flagEnabled = true,
+            setManualLatchBeforeEntry = true,
+            includeManualLogOnExcludedRoute = true,
+        )
+    }
+
+    @Test
+    fun testRedispatchingCurrentExcludedRoutePlacementOnlyPreservesBindingWithFlagOff() {
+        assertRedispatchingCurrentExcludedRoutePreservesBindings(
+            flagEnabled = false,
+            setManualLatchBeforeEntry = false,
+            includeManualLogOnExcludedRoute = false,
+        )
+    }
+
+    @Test
+    fun testRedispatchingCurrentExcludedRoutePlacementOnlyPreservesBindingWithManualLatchBeforeEntry() {
+        assertRedispatchingCurrentExcludedRoutePreservesBindings(
+            flagEnabled = true,
+            setManualLatchBeforeEntry = true,
+            includeManualLogOnExcludedRoute = false,
+        )
+    }
+
+    private fun assertRedispatchingCurrentExcludedRoutePreservesBindings(
+        flagEnabled: Boolean,
+        setManualLatchBeforeEntry: Boolean,
+        includeManualLogOnExcludedRoute: Boolean,
+    ) {
+        autoLogPageViewEnabled = flagEnabled
+        MParticle.Navigation.excludeRoutes("checkout")
+
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+
+        val homeDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("home")
+        }
+        val homeEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-home-before-excluded")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        val checkoutDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("checkout")
+        }
+        val checkoutEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-checkout-single-top")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        if (setManualLatchBeforeEntry) {
+            Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+        } else {
+            Mockito.`when`(controller.currentDestination).thenReturn(checkoutDest)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(checkoutEntry)
+        }
+
+        val listenerCaptor = ArgumentCaptor.forClass(NavController.OnDestinationChangedListener::class.java)
+        NavigationScreenBridge.track(controller)
+        Mockito.verify(controller).addOnDestinationChangedListener(
+            captureArg(listenerCaptor, NavController.OnDestinationChangedListener { _, _, _ -> }),
+        )
+        val listener = listenerCaptor.value
+
+        appStateManager.onActivityResumed(mainActivity)
+        var priorManualId: String? = null
+        if (setManualLatchBeforeEntry) {
+            mp.logScreen("Home")
+            priorManualId = appStateManager.getCurrentScreenViewId()
+            assertNotNull(priorManualId)
+            nowMs += 3_000L
+            Mockito.`when`(controller.currentDestination).thenReturn(checkoutDest)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(checkoutEntry)
+        }
+        listener.onDestinationChanged(controller, checkoutDest, null)
+
+        // Placement-minted binding on the excluded route survives a singleTop re-dispatch of the same entry.
+        val placementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(placementId)
+        if (priorManualId != null) {
+            assertNotEquals(priorManualId, placementId)
+        }
+        listener.onDestinationChanged(controller, checkoutDest, null)
+        assertEquals(placementId, appStateManager.getCurrentScreenViewId())
+        assertEquals(placementId, appStateManager.getOrCreateScreenViewIdForPlacement())
+
+        if (includeManualLogOnExcludedRoute) {
+            // Manual logScreen binding on the excluded route also survives a singleTop re-dispatch of the same entry.
+            nowMs += 3_000L
+            mp.logScreen("Checkout")
+            val manualId = appStateManager.getCurrentScreenViewId()
+            assertNotNull(manualId)
+            assertNotEquals(placementId, manualId)
+            listener.onDestinationChanged(controller, checkoutDest, null)
+            assertEquals(manualId, appStateManager.getCurrentScreenViewId())
+            assertEquals(manualId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        }
+
+        NavigationScreenBridge.untrack(controller)
+    }
+
+    @Test
+    fun testTrackScreenRegisteredUnderExcludedDialogFragmentLogsWhenDialogCloses() {
+        autoLogPageViewEnabled = false
+        MParticle.Navigation.excludeRoutes("checkout")
+
+        val homeViewOwner = FakeFragmentViewOwner()
+        val dialogViewOwner = FakeFragmentViewOwner()
+        val homeFragment = FakeDestinationFragment(tag = "entry-home-under-dialog-fragment", viewOwner = homeViewOwner)
+        val dialogFragment = FakeDestinationFragment(tag = "entry-excluded-dialog-fragment", viewOwner = dialogViewOwner)
+        val controller = Mockito.mock(NavController::class.java)
+        val host = FakeNavHostFragment(
+            controller = controller,
+            childManager = FakeFragmentManager(
+                fragments = listOf(homeFragment, dialogFragment),
+                primary = homeFragment,
+            ),
+        )
+        val rootManager = FakeFragmentManager(fragments = listOf(host), primary = host)
+        val mainActivity = Mockito.mock(FakeMultiHostFragmentActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        Mockito.`when`(mainActivity.getSupportFragmentManager()).thenReturn(rootManager)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+
+        val homeDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("home")
+        }
+        val checkoutDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("checkout")
+        }
+        val homeEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-home-under-dialog-fragment")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.STARTED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        val checkoutEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-excluded-dialog-fragment")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        Mockito.`when`(controller.currentDestination).thenReturn(checkoutDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(checkoutEntry)
+        Mockito.`when`(controller.previousBackStackEntry).thenReturn(homeEntry)
+
+        NavigationScreenBridge.track(controller)
+        appStateManager.onActivityResumed(mainActivity)
+
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "checkout",
+            destinationIdentity = "entry-excluded-dialog-fragment",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = checkoutEntry,
+            requiresExactDestinationOwner = false,
+            destinationEntryId = "entry-excluded-dialog-fragment",
+            destinationController = controller,
+            isDialogDestination = true,
+        )
+
+        // Covered Home Fragment's TrackScreen registers while the excluded DialogFragment is open.
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "Home",
+                owner = homeViewOwner,
+            ),
+        )
+        assertEquals(0, capturedScreenMessages().size)
+
+        // DialogFragment's own TrackScreen is also rejected and marked as owned by the excluded route.
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "Checkout",
+                owner = dialogViewOwner,
+            ),
+        )
+        assertEquals(0, capturedScreenMessages().size)
+
+        // Pausing and resuming while the excluded DialogFragment is still open must not log Home.
+        appStateManager.onActivityPaused(mainActivity)
+        appStateManager.onActivityResumed(mainActivity)
+        flushMainThread()
+        assertEquals(0, capturedScreenMessages().size)
+
+        // Closing the DialogFragment re-evaluates and logs Home (never Checkout) and binds its screen_view_id.
+        Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+        Mockito.`when`(controller.previousBackStackEntry).thenReturn(null)
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "home",
+            destinationIdentity = "entry-home-under-dialog-fragment",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = homeEntry,
+            requiresExactDestinationOwner = false,
+            destinationEntryId = "entry-home-under-dialog-fragment",
+            destinationController = controller,
+            isDialogDestination = false,
+        )
+        flushMainThread()
+
+        val msgs = capturedScreenMessages()
+        assertEquals(1, msgs.size)
+        assertEquals("Home", msgs[0].optString(MessageKey.NAME))
+        assertNotNull(appStateManager.getCurrentScreenViewId())
+        NavigationScreenBridge.untrack(controller)
+    }
+
+    @Test
+    fun testExcludedSameClassDialogOpeningAsyncDoesNotDropLowerDialogTrackScreen() {
+        autoLogPageViewEnabled = false
+        MParticle.Navigation.excludeRoutes("excluded_sheet")
+
+        val lowerViewOwner = FakeFragmentViewOwner()
+        val upperViewOwner = FakeFragmentViewOwner()
+        val lowerDialogFragment = FakeDestinationFragment(tag = "entry-filters-dialog", viewOwner = lowerViewOwner)
+        val upperDialogFragment = FakeDestinationFragment(tag = "entry-excluded-dialog", viewOwner = upperViewOwner)
+        val dialogFragments = mutableListOf<Any>(lowerDialogFragment)
+        val controller = Mockito.mock(NavController::class.java)
+        val host = FakeNavHostFragment(
+            controller = controller,
+            childManager = FakeFragmentManager(
+                fragments = dialogFragments,
+                primary = null,
+            ),
+        )
+        val rootManager = FakeFragmentManager(fragments = listOf(host), primary = host)
+        val mainActivity = Mockito.mock(FakeMultiHostFragmentActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        Mockito.`when`(mainActivity.getSupportFragmentManager()).thenReturn(rootManager)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+
+        val filtersDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("filters")
+        }
+        val excludedDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("excluded_sheet")
+        }
+        val filtersEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-filters-dialog")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        val excludedEntry = Mockito.mock(NavBackStackEntry::class.java).also {
+            Mockito.`when`(it.id).thenReturn("entry-excluded-dialog")
+            val lifecycle = LifecycleRegistry.createUnsafe(it)
+            lifecycle.currentState = Lifecycle.State.RESUMED
+            Mockito.`when`(it.lifecycle).thenReturn(lifecycle)
+        }
+        Mockito.`when`(controller.currentDestination).thenReturn(filtersDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(filtersEntry)
+        Mockito.`when`(controller.previousBackStackEntry).thenReturn(null)
+
+        NavigationScreenBridge.track(controller)
+        appStateManager.onActivityResumed(mainActivity)
+
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "Filters",
+                owner = lowerViewOwner,
+            ),
+        )
+        assertEquals(1, capturedScreenMessages().size)
+        assertEquals("Filters", capturedScreenMessages()[0].optString(MessageKey.NAME))
+
+        // Destination listener fires synchronously while DialogFragment.show() has not yet added upperDialogFragment.
+        Mockito.`when`(controller.currentDestination).thenReturn(excludedDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(excludedEntry)
+        Mockito.`when`(controller.previousBackStackEntry).thenReturn(filtersEntry)
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "excluded_sheet",
+            destinationIdentity = "entry-excluded-dialog",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = excludedEntry,
+            requiresExactDestinationOwner = false,
+            destinationEntryId = "entry-excluded-dialog",
+            destinationController = controller,
+            destinationClassName = FakeDestinationFragment::class.java.name,
+            isDialogDestination = true,
+        )
+
+        // Once the upper DialogFragment commits, its own TrackScreen is rejected and marked as owned by the excluded route.
+        dialogFragments.add(upperDialogFragment)
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = Any(),
+                screenName = "ExcludedSheet",
+                owner = upperViewOwner,
+            ),
+        )
+        assertEquals(1, capturedScreenMessages().size)
+
+        // Resuming while the excluded dialog is still visible must not re-log Filters.
+        appStateManager.onActivityPaused(mainActivity)
+        appStateManager.onActivityResumed(mainActivity)
+        flushMainThread()
+        assertEquals(1, capturedScreenMessages().size)
+
+        // Closing the excluded dialog re-evaluates and re-logs Filters (never ExcludedSheet).
+        dialogFragments.remove(upperDialogFragment)
+        Mockito.`when`(controller.currentDestination).thenReturn(filtersDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(filtersEntry)
+        Mockito.`when`(controller.previousBackStackEntry).thenReturn(null)
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "filters",
+            destinationIdentity = "entry-filters-dialog",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = filtersEntry,
+            requiresExactDestinationOwner = false,
+            destinationEntryId = "entry-filters-dialog",
+            destinationController = controller,
+            destinationClassName = FakeDestinationFragment::class.java.name,
+            isDialogDestination = true,
+        )
+        flushMainThread()
+
+        val msgs = capturedScreenMessages()
+        assertEquals(2, msgs.size)
+        assertEquals("Filters", msgs[0].optString(MessageKey.NAME))
+        assertEquals("Filters", msgs[1].optString(MessageKey.NAME))
+        assertNotNull(appStateManager.getCurrentScreenViewId())
+        NavigationScreenBridge.untrack(controller)
+    }
 }
 
 @Suppress("ClassName", "ktlint:standard:class-naming")
 internal open class crc64SampleWrapperActivity : Activity()
+
+internal open class FakeMultiHostFragmentActivity : Activity() {
+    open fun getSupportFragmentManager(): Any? = null
+}
+
+internal class FakeFragmentManager(private val fragments: List<Any>, private val primary: Any?) {
+    fun getFragments(): List<Any> = fragments
+
+    fun getPrimaryNavigationFragment(): Any? = primary
+}
+
+internal class FakeNavHostFragment(private val controller: Any, private val childManager: FakeFragmentManager) {
+    fun getNavController(): Any = controller
+
+    fun getChildFragmentManager(): Any = childManager
+}
+
+internal class FakeDestinationFragment(
+    private val tag: String?,
+    private val viewOwner: Any,
+    private val childMgr: FakeFragmentManager? = null,
+    private val navController: Any? = null,
+) {
+    fun getTag(): String? = tag
+
+    fun getViewLifecycleOwner(): Any = viewOwner
+
+    fun getChildFragmentManager(): Any? = childMgr
+
+    fun getNavController(): Any? = navController
+}
+
+private class FakeBackStackEntry
+
+private class FakeFragmentViewOwner

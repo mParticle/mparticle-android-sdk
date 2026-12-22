@@ -105,9 +105,32 @@ constructor(context: Context, unitTesting: Boolean = false) {
         val isRecognizedOverlay: Boolean,
     )
 
-    private class BoundScreenViewId(val id: String, val activityRef: WeakReference<Activity>)
+    internal class PendingReservationOwner(val controllerId: Int = 0, val fromExcludedRoute: Boolean = false)
 
-    private class PendingScreenViewId(val id: String, val activityRef: WeakReference<Activity>, val mintedAtElapsedRealtimeMs: Long)
+    internal class SuspendedPendingScreenViewId(
+        val id: String,
+        val mintedAtElapsedRealtimeMs: Long,
+        val wasBound: Boolean,
+        val ownerControllerId: Int = 0,
+        val fromExcludedRoute: Boolean = false,
+    )
+
+    internal class SuspendedBoundScreenViewId(val id: String, val placementMinted: Boolean = false, val fromExcludedRoute: Boolean = false)
+
+    private class BoundScreenViewId(
+        val id: String,
+        val activityRef: WeakReference<Activity>,
+        val placementMinted: Boolean = false,
+        val fromExcludedRoute: Boolean = false,
+    )
+
+    private class PendingScreenViewId(
+        val id: String,
+        val activityRef: WeakReference<Activity>,
+        val mintedAtElapsedRealtimeMs: Long,
+        val ownerControllerId: Int = 0,
+        val fromExcludedRoute: Boolean = false,
+    )
 
     init {
         mUnitTesting = unitTesting
@@ -144,7 +167,132 @@ constructor(context: Context, unitTesting: Boolean = false) {
         getBoundScreenViewId(activity)
     }
 
-    internal fun takePendingScreenViewIdForActivity(activity: Activity): String? = lock.withLock {
+    internal fun isPlacementMintedBoundScreenViewIdForActivity(
+        activity: Activity,
+        screenViewId: String,
+        requireFromExcludedRoute: Boolean = false,
+    ): Boolean = lock.withLock {
+        val iterator = boundScreenViewIds.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            val existing = entry.activityRef.get()
+            if (existing == null) {
+                iterator.remove()
+            } else if (existing === activity) {
+                return@withLock entry.id == screenViewId &&
+                    entry.placementMinted &&
+                    (!requireFromExcludedRoute || entry.fromExcludedRoute)
+            }
+        }
+        false
+    }
+
+    internal fun suspendBoundScreenViewIdForActivity(activity: Activity): SuspendedBoundScreenViewId? = lock.withLock {
+        val iterator = boundScreenViewIds.iterator()
+        var currentBound: BoundScreenViewId? = null
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            val existing = entry.activityRef.get()
+            if (existing == null) {
+                iterator.remove()
+            } else if (existing === activity) {
+                currentBound = entry
+                break
+            }
+        }
+        val found = currentBound ?: return@withLock null
+        if (pendingScreenViewId?.activityRef?.get() === activity && pendingScreenViewId?.id == found.id) {
+            return@withLock null
+        }
+        removeBoundScreenViewId(activity)
+        SuspendedBoundScreenViewId(
+            id = found.id,
+            placementMinted = found.placementMinted,
+            fromExcludedRoute = found.fromExcludedRoute,
+        )
+    }
+
+    internal fun restoreBoundScreenViewIdForActivity(
+        activity: Activity,
+        screenViewId: String,
+        placementMinted: Boolean = false,
+        fromExcludedRoute: Boolean = false,
+    ): Boolean = lock.withLock {
+        if (currentActivity?.get() !== activity || getBoundScreenViewId(activity) != null || pendingScreenViewId?.activityRef?.get() === activity) {
+            return@withLock false
+        }
+        putBoundScreenViewId(
+            activity = activity,
+            id = screenViewId,
+            placementMinted = placementMinted,
+            fromExcludedRoute = fromExcludedRoute,
+        )
+        true
+    }
+
+    internal fun suspendPendingScreenViewIdForActivity(activity: Activity): SuspendedPendingScreenViewId? = lock.withLock {
+        val pending = pendingScreenViewId ?: return@withLock null
+        if (pending.activityRef.get() !== activity) {
+            return@withLock null
+        }
+        val nowMs = time
+        pendingScreenViewId = null
+        if (!isPendingScreenViewIdValid(pending, activity, nowMs)) {
+            return@withLock null
+        }
+        val wasBound = getBoundScreenViewId(activity) == pending.id
+        if (wasBound) {
+            removeBoundScreenViewId(activity)
+        }
+        SuspendedPendingScreenViewId(
+            id = pending.id,
+            mintedAtElapsedRealtimeMs = pending.mintedAtElapsedRealtimeMs,
+            wasBound = wasBound,
+            ownerControllerId = pending.ownerControllerId,
+            fromExcludedRoute = pending.fromExcludedRoute,
+        )
+    }
+
+    internal fun restorePendingScreenViewIdForActivity(
+        activity: Activity,
+        screenViewId: String,
+        mintedAtElapsedRealtimeMs: Long,
+        restoreBinding: Boolean,
+        ownerControllerId: Int = 0,
+        fromExcludedRoute: Boolean = false,
+    ): Boolean = lock.withLock {
+        if (
+            isScreenViewIdBlockedByConfig() ||
+            currentActivity?.get() !== activity ||
+            getBoundScreenViewId(activity) != null ||
+            pendingScreenViewId?.activityRef?.get() === activity
+        ) {
+            return@withLock false
+        }
+        val restored = PendingScreenViewId(
+            id = screenViewId,
+            activityRef = WeakReference(activity),
+            mintedAtElapsedRealtimeMs = mintedAtElapsedRealtimeMs,
+            ownerControllerId = ownerControllerId,
+            fromExcludedRoute = fromExcludedRoute,
+        )
+        val nowMs = time
+        val stillPending = isPendingScreenViewIdValid(restored, activity, nowMs)
+        if (stillPending) {
+            pendingScreenViewId = restored
+        }
+        if (restoreBinding) {
+            putBoundScreenViewId(
+                activity = activity,
+                id = screenViewId,
+                placementMinted = true,
+                fromExcludedRoute = fromExcludedRoute,
+            )
+        }
+        stillPending || restoreBinding
+    }
+
+    internal fun peekPendingScreenViewIdOwnerForActivity(activity: Activity): PendingReservationOwner? = lock.withLock {
         val pending = pendingScreenViewId ?: return@withLock null
         if (pending.activityRef.get() !== activity) {
             return@withLock null
@@ -152,9 +300,43 @@ constructor(context: Context, unitTesting: Boolean = false) {
         val nowMs = time
         if (!isPendingScreenViewIdValid(pending, activity, nowMs)) {
             pendingScreenViewId = null
+            if (getBoundScreenViewId(activity) == pending.id) {
+                removeBoundScreenViewId(activity)
+            }
             return@withLock null
         }
+        PendingReservationOwner(pending.ownerControllerId, pending.fromExcludedRoute)
+    }
+
+    internal fun peekPendingScreenViewIdForActivity(activity: Activity): String? = lock.withLock {
+        val pending = pendingScreenViewId ?: return@withLock null
+        if (pending.activityRef.get() !== activity) {
+            return@withLock null
+        }
+        val nowMs = time
+        if (!isPendingScreenViewIdValid(pending, activity, nowMs)) {
+            pendingScreenViewId = null
+            if (getBoundScreenViewId(activity) == pending.id) {
+                removeBoundScreenViewId(activity)
+            }
+            return@withLock null
+        }
+        pending.id
+    }
+
+    internal fun takePendingScreenViewIdForActivity(activity: Activity): String? = lock.withLock {
+        val pending = pendingScreenViewId ?: return@withLock null
+        if (pending.activityRef.get() !== activity) {
+            return@withLock null
+        }
+        val nowMs = time
         pendingScreenViewId = null
+        if (!isPendingScreenViewIdValid(pending, activity, nowMs)) {
+            if (getBoundScreenViewId(activity) == pending.id) {
+                removeBoundScreenViewId(activity)
+            }
+            return@withLock null
+        }
         pending.id
     }
 
@@ -426,7 +608,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
         }
     }
 
-    private fun putBoundScreenViewId(activity: Activity, id: String) {
+    private fun putBoundScreenViewId(activity: Activity, id: String, placementMinted: Boolean = false, fromExcludedRoute: Boolean = false) {
         val iterator = boundScreenViewIds.iterator()
         while (iterator.hasNext()) {
             val existing = iterator.next().activityRef.get()
@@ -434,7 +616,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
                 iterator.remove()
             }
         }
-        boundScreenViewIds.add(BoundScreenViewId(id, WeakReference(activity)))
+        boundScreenViewIds.add(BoundScreenViewId(id, WeakReference(activity), placementMinted, fromExcludedRoute))
     }
 
     private fun getBoundScreenViewId(activity: Activity): String? {
@@ -524,7 +706,14 @@ constructor(context: Context, unitTesting: Boolean = false) {
                 val activeBound = getBoundScreenViewId(activeActivity)
                 boundScreenViewIds.clear()
                 if (activeBound == pending.id) {
-                    boundScreenViewIds.add(BoundScreenViewId(pending.id, WeakReference(activeActivity)))
+                    boundScreenViewIds.add(
+                        BoundScreenViewId(
+                            id = pending.id,
+                            activityRef = WeakReference(activeActivity),
+                            placementMinted = true,
+                            fromExcludedRoute = pending.fromExcludedRoute,
+                        ),
+                    )
                 }
             } else {
                 boundScreenViewIds.clear()
@@ -627,32 +816,43 @@ constructor(context: Context, unitTesting: Boolean = false) {
 
     @Nullable
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
-    open fun reservePendingScreenViewId(): String? = lock.withLock {
-        if (isScreenViewIdBlockedByConfig()) {
-            return null
+    open fun reservePendingScreenViewId(): String? {
+        val activeActivitySnapshot = currentActivity?.get()
+        val reservationOwner = activeActivitySnapshot?.let { mAutoScreenTracker?.resolvePlacementReservationOwner(it) }
+        return lock.withLock {
+            if (isScreenViewIdBlockedByConfig()) {
+                return null
+            }
+            val activeActivity = currentActivity?.get() ?: return null
+            if (isOverlayActivity(activeActivity)) {
+                return null
+            }
+            removeOverlayBindingForOverlay(activeActivity)
+            val previousPartner = lastPartnerActivityByTask[activeActivity.taskId]?.get()
+            if (previousPartner != null && previousPartner !== activeActivity) {
+                removeBoundScreenViewId(previousPartner)
+                removeWeakActivity(suppressedPlacementActivities, previousPartner)
+            }
+            val nowMs = time
+            lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
+            removeWeakActivity(suppressedPlacementActivities, activeActivity)
+            removeWeakActivity(recreatedActivities, activeActivity)
+            val existing = pendingScreenViewId
+            if (existing != null && isPendingScreenViewIdValid(existing, activeActivity, nowMs)) {
+                return existing.id
+            }
+            val owner = if (activeActivity === activeActivitySnapshot) reservationOwner else null
+            val minted = UUID.randomUUID().toString()
+            pendingScreenViewId = PendingScreenViewId(
+                id = minted,
+                activityRef = WeakReference(activeActivity),
+                mintedAtElapsedRealtimeMs = nowMs,
+                ownerControllerId = owner?.controllerId ?: 0,
+                fromExcludedRoute = owner?.fromExcludedRoute ?: false,
+            )
+            removeBoundScreenViewId(activeActivity)
+            minted
         }
-        val activeActivity = currentActivity?.get() ?: return null
-        if (isOverlayActivity(activeActivity)) {
-            return null
-        }
-        removeOverlayBindingForOverlay(activeActivity)
-        val previousPartner = lastPartnerActivityByTask[activeActivity.taskId]?.get()
-        if (previousPartner != null && previousPartner !== activeActivity) {
-            removeBoundScreenViewId(previousPartner)
-            removeWeakActivity(suppressedPlacementActivities, previousPartner)
-        }
-        val nowMs = time
-        lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
-        removeWeakActivity(suppressedPlacementActivities, activeActivity)
-        removeWeakActivity(recreatedActivities, activeActivity)
-        val existing = pendingScreenViewId
-        if (existing != null && isPendingScreenViewIdValid(existing, activeActivity, nowMs)) {
-            return existing.id
-        }
-        val minted = UUID.randomUUID().toString()
-        pendingScreenViewId = PendingScreenViewId(minted, WeakReference(activeActivity), nowMs)
-        removeBoundScreenViewId(activeActivity)
-        minted
     }
 
     @Nullable
@@ -765,45 +965,76 @@ constructor(context: Context, unitTesting: Boolean = false) {
      */
     @Nullable
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
-    open fun getOrCreateScreenViewIdForPlacement(): String? = lock.withLock {
-        if (isScreenViewIdBlockedByConfig()) {
-            return null
-        }
-        val nowMs = time
-        val activeActivity = currentActivity?.get() ?: return null
-        if (isOverlayOrNestedOverlay(activeActivity)) {
-            return lookupOverlayBinding(activeActivity)?.visitId
-        }
-        if (containsWeakActivity(suppressedPlacementActivities, activeActivity)) {
-            return null
-        }
-        if (removeWeakActivity(recreatedActivities, activeActivity)) {
-            addWeakActivity(suppressedPlacementActivities, activeActivity)
-            return null
-        }
-        val previousPartner = lastPartnerActivityByTask[activeActivity.taskId]?.get()
-        if (previousPartner != null && previousPartner !== activeActivity) {
-            removeBoundScreenViewId(previousPartner)
-            removeWeakActivity(suppressedPlacementActivities, previousPartner)
-        }
-        val pending = pendingScreenViewId
-        if (pending != null) {
-            if (isPendingScreenViewIdValid(pending, activeActivity, nowMs)) {
-                lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
-                putBoundScreenViewId(activeActivity, pending.id)
-                return pending.id
+    open fun getOrCreateScreenViewIdForPlacement(): String? {
+        val activeActivitySnapshot = currentActivity?.get()
+        val reservationOwner = activeActivitySnapshot?.let { mAutoScreenTracker?.resolvePlacementReservationOwner(it) }
+        return lock.withLock {
+            if (isScreenViewIdBlockedByConfig()) {
+                return null
             }
-            pendingScreenViewId = null
-        }
-        getBoundScreenViewId(activeActivity)?.let {
+            val nowMs = time
+            val activeActivity = currentActivity?.get() ?: return null
+            if (isOverlayOrNestedOverlay(activeActivity)) {
+                return lookupOverlayBinding(activeActivity)?.visitId
+            }
+            if (containsWeakActivity(suppressedPlacementActivities, activeActivity)) {
+                return null
+            }
+            if (removeWeakActivity(recreatedActivities, activeActivity)) {
+                addWeakActivity(suppressedPlacementActivities, activeActivity)
+                return null
+            }
+            val previousPartner = lastPartnerActivityByTask[activeActivity.taskId]?.get()
+            if (previousPartner != null && previousPartner !== activeActivity) {
+                removeBoundScreenViewId(previousPartner)
+                removeWeakActivity(suppressedPlacementActivities, previousPartner)
+            }
+            val owner = if (activeActivity === activeActivitySnapshot) reservationOwner else null
+            val pending = pendingScreenViewId
+            if (pending != null) {
+                if (isPendingScreenViewIdValid(pending, activeActivity, nowMs)) {
+                    val ownerMatches = owner == null ||
+                        (
+                            pending.fromExcludedRoute == owner.fromExcludedRoute &&
+                                (pending.ownerControllerId == 0 || owner.controllerId == 0 || pending.ownerControllerId == owner.controllerId)
+                            )
+                    if (ownerMatches) {
+                        lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
+                        putBoundScreenViewId(
+                            activity = activeActivity,
+                            id = pending.id,
+                            placementMinted = true,
+                            fromExcludedRoute = pending.fromExcludedRoute,
+                        )
+                        return pending.id
+                    }
+                    if (getBoundScreenViewId(activeActivity) == pending.id) {
+                        removeBoundScreenViewId(activeActivity)
+                    }
+                }
+                pendingScreenViewId = null
+            }
+            getBoundScreenViewId(activeActivity)?.let {
+                lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
+                return it
+            }
+            val minted = UUID.randomUUID().toString()
             lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
-            return it
+            pendingScreenViewId = PendingScreenViewId(
+                id = minted,
+                activityRef = WeakReference(activeActivity),
+                mintedAtElapsedRealtimeMs = nowMs,
+                ownerControllerId = owner?.controllerId ?: 0,
+                fromExcludedRoute = owner?.fromExcludedRoute ?: false,
+            )
+            putBoundScreenViewId(
+                activity = activeActivity,
+                id = minted,
+                placementMinted = true,
+                fromExcludedRoute = owner?.fromExcludedRoute ?: false,
+            )
+            minted
         }
-        val minted = UUID.randomUUID().toString()
-        lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
-        pendingScreenViewId = PendingScreenViewId(minted, WeakReference(activeActivity), nowMs)
-        putBoundScreenViewId(activeActivity, minted)
-        minted
     }
 
     fun onActivityResumed(activity: Activity?) {
