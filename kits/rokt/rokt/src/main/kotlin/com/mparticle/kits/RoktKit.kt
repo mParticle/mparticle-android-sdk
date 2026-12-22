@@ -477,7 +477,12 @@ class RoktKit :
         // Attributes are prepared before the guard below because doing so logs the
         // selectPlacements event. The iOS kit logs unconditionally too, so an abandoned call
         // stays countable on both platforms.
-        val finalAttributes = prepareFinalAttributes(filterUser, attributes)
+        val finalAttributes = prepareFinalAttributesForEvent(
+            filterUser,
+            attributes,
+            EVENT_NAME_SELECT_PLACEMENTS,
+            stripCaseCollidingProfileKeys = true,
+        )
 
         if (!placeHolders.isNullOrEmpty() && placeholders.isNullOrEmpty()) {
             Logger.warning(
@@ -508,6 +513,7 @@ class RoktKit :
         filterUser: FilteredMParticleUser?,
         attributes: Map<String, String>,
         eventName: String,
+        stripCaseCollidingProfileKeys: Boolean = false,
     ): Map<String, String> {
         val finalAttributes = mutableMapOf<String, String>()
         // The request helper already warned about a malformed mapping on this call.
@@ -533,6 +539,21 @@ class RoktKit :
         val filteredCaller = filterAttributes(attributes, configuration)
         val callerPrivacy = extractPrivacyAttributesFromStrings(filteredCaller)
 
+        if (stripCaseCollidingProfileKeys) {
+            val callerKeysToStrip = filteredCaller.entries
+                .filter { (key, value) ->
+                    if (isReservedAttributeKey(key)) return@filter false
+                    val isIdentityEmailKey =
+                        key.equals("email", ignoreCase = true) || key.equals("emailsha256", ignoreCase = true)
+                    !isIdentityEmailKey || value.isNotEmpty()
+                }
+                .map { it.key }
+            if (callerKeysToStrip.isNotEmpty()) {
+                finalAttributes.keys.removeAll { storedKey ->
+                    callerKeysToStrip.any { callerKey -> storedKey.equals(callerKey, ignoreCase = true) }
+                }
+            }
+        }
         for ((key, value) in filteredCaller) {
             if (canonicalPrivacyKey(key) == null) {
                 finalAttributes[key] = value

@@ -15,9 +15,12 @@ import com.mparticle.identity.MParticleUser
 import com.mparticle.identity.TaskFailureListener
 import com.mparticle.identity.TaskSuccessListener
 import com.mparticle.internal.Logger
+import com.mparticle.internal.MPUtility
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkStatic
 import io.mockk.slot
+import io.mockk.unmockkStatic
 import io.mockk.verify
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -1218,6 +1221,52 @@ class RoktKitRequestHelperTest {
             stored,
         )
         assertEquals("", sentAttributes()["firstname"])
+    }
+
+    @Test
+    fun selectPlacements_whenEmailAndHashedEmailAreEmpty_doesNotFireIdentify() {
+        userIdentities[IdentityType.Email] = "ada@example.com"
+        userIdentities[IdentityType.Other4] = "stored-hash"
+        every { kitConfiguration.hashedEmailUserIdentityType } returns "Other4"
+
+        selectPlacements(mapOf("email" to "", "emailsha256" to ""))
+
+        verify(exactly = 0) { identityApi.identify(any()) }
+        verifyPlacementRequested(times = 1)
+    }
+
+    @Test
+    fun selectPlacements_whenProtectedKeysAreEmpty_preservesProfilePrivacyAndSandboxDefault() {
+        mockkStatic(MPUtility::class)
+        try {
+            every { MPUtility.isDevEnv() } returns false
+            val stored = mutableMapOf<String, Any?>(
+                "noFunctional" to "true",
+                "noTargeting" to "true",
+                "doNotShareOrSell" to "true",
+                "gpcEnabled" to "true",
+            )
+            storingUser(stored)
+
+            selectPlacements(
+                mapOf(
+                    "noFunctional" to "",
+                    "NOTARGETING" to "",
+                    "doNotShareOrSell" to "",
+                    "gpcEnabled" to "",
+                    "SANDBOX" to "",
+                ),
+            )
+
+            val sent = sentAttributes()
+            assertEquals("true", sent["noFunctional"])
+            assertEquals("true", sent["noTargeting"])
+            assertEquals("true", sent["doNotShareOrSell"])
+            assertEquals("true", sent["gpcEnabled"])
+            assertEquals("false", sent["sandbox"])
+        } finally {
+            unmockkStatic(MPUtility::class)
+        }
     }
 
     private companion object {

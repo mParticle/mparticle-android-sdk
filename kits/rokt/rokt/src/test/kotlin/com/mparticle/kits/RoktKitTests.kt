@@ -15,6 +15,8 @@ import com.mparticle.MParticle
 import com.mparticle.MParticle.IdentityType
 import com.mparticle.MParticleOptions
 import com.mparticle.MParticleOptions.DataplanOptions
+import com.mparticle.TypedUserAttributeListener
+import com.mparticle.UserAttributeListenerType
 import com.mparticle.WrapperSdk
 import com.mparticle.WrapperSdkVersion
 import com.mparticle.identity.IdentityApi
@@ -3196,6 +3198,180 @@ class RoktKitTests {
             assertEquals("sv-origin-screen-1", capturedAttributes[2]["screen_view_id"])
             assertEquals("sv-origin-screen-1", capturedAttributes[3]["screen_view_id"])
             assertEquals("shoppable", capturedAttributes[3]["adsExperience"])
+        } finally {
+            unmockkObject(Rokt)
+        }
+    }
+
+    @Test
+    fun testSelectPlacements_emptyCallerAttributeOverridesCaseMismatchedStoredProfileKey() {
+        mockkObject(Rokt)
+        val capturedAttributes = mutableListOf<Map<String, String>>()
+        every {
+            Rokt.selectPlacements(any<String>(), any(), any(), any(), any(), any(), any())
+        } answers {
+            capturedAttributes.add(secondArg())
+        }
+        try {
+            val filterUser = selectPlacementsTestUser()
+            val storedAttrs = hashMapOf<String, Any?>(
+                "FirstName" to "Ada",
+                "KAYIT" to "stored-unicode",
+                "Email" to "old@example.com",
+                "custom_attr" to "stored",
+                "noFunctional" to "true",
+                "noTargeting" to "true",
+                "doNotShareOrSell" to "true",
+                "gpcEnabled" to "true",
+                "sandbox" to "true",
+            )
+            Mockito.`when`(filterUser.userAttributes).thenReturn(storedAttrs)
+
+            roktKit.selectPlacements(
+                viewName = "checkout",
+                attributes = mapOf(
+                    "firstname" to "",
+                    "kay\u0131t" to "",
+                    "email" to "new@example.com",
+                    "custom_attr" to "",
+                    "noFunctional" to "",
+                    "NOTARGETING" to "",
+                    "doNotShareOrSell" to "",
+                    "gpcEnabled" to "",
+                    "SANDBOX" to "",
+                ),
+                placeHolders = null,
+                fontTypefaces = null,
+                filterUser = filterUser,
+                roktConfig = null,
+                placementOptions = null,
+            )
+
+            assertEquals(1, capturedAttributes.size)
+            val sent = capturedAttributes[0]
+            assertEquals("", sent["firstname"])
+            assertFalse(sent.containsKey("FirstName"))
+            assertEquals("", sent["kay\u0131t"])
+            assertFalse(sent.containsKey("KAYIT"))
+            assertEquals("new@example.com", sent["email"])
+            assertFalse(sent.containsKey("Email"))
+            assertEquals("", sent["custom_attr"])
+            assertEquals("true", sent["noFunctional"])
+            assertEquals("true", sent["noTargeting"])
+            assertEquals("true", sent["doNotShareOrSell"])
+            assertEquals("true", sent["gpcEnabled"])
+            assertEquals("true", sent["sandbox"])
+        } finally {
+            unmockkObject(Rokt)
+        }
+    }
+
+    @Test
+    fun testSelectPlacements_publicPathPreservesStoredSandboxOnOmittedAndEmptySandbox() {
+        mockkObject(Rokt)
+        mockkStatic(MPUtility::class)
+        val capturedAttributes = mutableListOf<Map<String, String>>()
+        every { MPUtility.isDevEnv() } returns false
+        every {
+            Rokt.selectPlacements(any<String>(), any(), any(), any(), any(), any(), any())
+        } answers {
+            capturedAttributes.add(secondArg())
+        }
+        try {
+            roktKit.configuration =
+                MockKitConfiguration.createKitConfiguration(JSONObject().put("hs", JSONObject()))
+            val storedAttrs = hashMapOf<String, Any?>(
+                "Sandbox" to "true",
+                "KAYIT" to "stored-unicode",
+            )
+            val user = mockk<MParticleUser>(relaxed = true)
+            every { user.id } returns 12345L
+            every { user.userIdentities } returns HashMap()
+            every { user.userAttributes } answers { HashMap(storedAttrs) }
+            every { user.getUserAttributes(any<UserAttributeListenerType>()) } answers {
+                (firstArg<UserAttributeListenerType>() as TypedUserAttributeListener).onUserAttributesReceived(
+                    HashMap(storedAttrs),
+                    emptyMap(),
+                    12345L,
+                )
+                null
+            }
+            val identityApi = MParticle.getInstance()!!.Identity()
+            Mockito.`when`(identityApi.currentUser).thenReturn(user)
+            Mockito.`when`(identityApi.getUser(12345L)).thenReturn(user)
+
+            RoktKitRequestHelper.selectPlacements(
+                kitIntegration = roktKit,
+                roktListener = roktKit,
+                viewName = "checkout",
+                attributes = mapOf("kay\u0131t" to ""),
+                placeHolders = null,
+                fontTypefaces = null,
+                config = null,
+                options = null,
+            )
+
+            RoktKitRequestHelper.selectPlacements(
+                kitIntegration = roktKit,
+                roktListener = roktKit,
+                viewName = "checkout",
+                attributes = mapOf("SANDBOX" to "", "kay\u0131t" to ""),
+                placeHolders = null,
+                fontTypefaces = null,
+                config = null,
+                options = null,
+            )
+
+            assertEquals(2, capturedAttributes.size)
+            for (sent in capturedAttributes) {
+                assertEquals("true", sent["Sandbox"])
+                assertEquals("false", sent["sandbox"])
+                assertEquals("", sent["kay\u0131t"])
+                assertFalse(sent.containsKey("KAYIT"))
+            }
+        } finally {
+            unmockkStatic(MPUtility::class)
+            unmockkObject(Rokt)
+        }
+    }
+
+    @Test
+    fun testSelectShoppableAdsAndEnrichAttributes_keepExistingProfileMergeBehavior() {
+        mockkObject(Rokt)
+        val capturedShoppable = mutableListOf<Map<String, String>>()
+        every {
+            Rokt.selectPlacements(
+                any<String>(),
+                capture(capturedShoppable),
+                any(),
+                any(),
+                any(),
+                any(),
+                any(),
+            )
+        } just runs
+        try {
+            val filterUser = selectPlacementsTestUser()
+            val storedAttrs = hashMapOf<String, Any?>("Tier" to "gold")
+            Mockito.`when`(filterUser.userAttributes).thenReturn(storedAttrs)
+
+            roktKit.selectShoppableAds(
+                viewName = "shop",
+                attributes = mapOf("tier" to ""),
+                filterUser = filterUser,
+                roktConfig = null,
+            )
+
+            assertEquals(1, capturedShoppable.size)
+            assertEquals("gold", capturedShoppable[0]["Tier"])
+            assertEquals("", capturedShoppable[0]["tier"])
+
+            val enriched = prepareFinalAttributesWithProfile(
+                profile = mapOf("Tier" to "gold"),
+                callAttributes = mapOf("tier" to ""),
+            )
+            assertEquals("gold", enriched["Tier"])
+            assertEquals("", enriched["tier"])
         } finally {
             unmockkObject(Rokt)
         }
