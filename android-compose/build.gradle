@@ -20,7 +20,6 @@ android {
     defaultConfig {
         minSdk 21
         consumerProguardFiles 'consumer-proguard.pro'
-        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
     buildFeatures {
@@ -61,12 +60,6 @@ dependencies {
     testImplementation 'org.mockito:mockito-core:5.25.0'
     testImplementation 'androidx.navigation:navigation-compose:2.4.0'
     testImplementation "org.jetbrains.kotlinx:kotlinx-coroutines-test:$coroutines_version"
-
-    androidTestImplementation 'androidx.navigation:navigation-compose:2.8.9'
-    androidTestImplementation 'androidx.activity:activity-compose:1.9.0'
-    androidTestImplementation 'androidx.test:core:1.7.0'
-    androidTestImplementation 'androidx.test.ext:junit:1.3.0'
-    androidTestImplementation 'androidx.test:runner:1.7.0'
 }
 
 // Local-only publication for size-report-rokt while Maven Central publishing remains disabled.
