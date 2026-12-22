@@ -2,6 +2,48 @@
 
 ## [Unreleased]
 
+## [6.3.0] - 2026-12-22
+
+### Core
+
+#### Added
+
+- Add automatic screen tracking
+- Add TrackScreen and rememberTrackedNavController in android-compose
+
+#### Fixed
+
+- Fix core nullability, screen_view_id, batch loop, tests
+- Authenticate MPService notification intents
+- Let TrackScreen supersede Compose NavHost route
+- Log fresh screen view ID after excluded screens
+- Avoid VerifyError under test coverage
+- Align auto screen tracking with iOS Stage 2
+
+### Kits
+
+#### Apptentive
+
+##### Fixed
+
+- Fix Branch, Kochava, Iterable, Apptentive, Rokt kits
+
+#### Braze
+
+##### Fixed
+
+- Set Gradle JVM heap in standalone Braze kits
+
+#### Rokt
+
+##### Added
+
+- Add internal wrapper route SPI for auto-tracking
+
+##### Fixed
+
+- Strip case-colliding profile keys on selectPlacements override
+
 ## [6.2.1] - 2026-12-16
 
 ### Core
