@@ -27,6 +27,8 @@ import java.util.IdentityHashMap
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * This class is responsible for maintaining the session state by listening to the Activity lifecycle.
@@ -34,6 +36,8 @@ import java.util.concurrent.atomic.AtomicLong
 open class AppStateManager
 @JvmOverloads
 constructor(context: Context, unitTesting: Boolean = false) {
+    // Not synchronized: coverage tools can turn monitors in our minified bytecode into ART VerifyErrors.
+    private val lock = ReentrantLock()
     private var mConfigManager: ConfigManager? = null
     var mContext: Context
     private val mPreferences: SharedPreferences
@@ -136,26 +140,26 @@ constructor(context: Context, unitTesting: Boolean = false) {
         mAutoScreenTracker = tracker
     }
 
-    internal fun getBoundScreenViewIdForActivity(activity: Activity): String? = synchronized(this) {
+    internal fun getBoundScreenViewIdForActivity(activity: Activity): String? = lock.withLock {
         getBoundScreenViewId(activity)
     }
 
-    internal fun takePendingScreenViewIdForActivity(activity: Activity): String? = synchronized(this) {
-        val pending = pendingScreenViewId ?: return@synchronized null
+    internal fun takePendingScreenViewIdForActivity(activity: Activity): String? = lock.withLock {
+        val pending = pendingScreenViewId ?: return@withLock null
         if (pending.activityRef.get() !== activity) {
-            return@synchronized null
+            return@withLock null
         }
         val nowMs = time
         if (!isPendingScreenViewIdValid(pending, activity, nowMs)) {
             pendingScreenViewId = null
-            return@synchronized null
+            return@withLock null
         }
         pendingScreenViewId = null
         pending.id
     }
 
     internal fun clearBoundScreenViewIdForActivity(activity: Activity, removePartnerOverlayBindings: Boolean = true) {
-        synchronized(this) {
+        lock.withLock {
             removeBoundScreenViewId(activity)
             if (removePartnerOverlayBindings) {
                 removeOverlayBindings(activity)
@@ -171,24 +175,24 @@ constructor(context: Context, unitTesting: Boolean = false) {
         }
     }
 
-    internal fun isOverlayOrNestedOverlayForAutoTracking(activity: Activity): Boolean = synchronized(this) {
+    internal fun isOverlayOrNestedOverlayForAutoTracking(activity: Activity): Boolean = lock.withLock {
         isOverlayOrNestedOverlay(activity)
     }
 
-    internal fun getOverlayPartnerForAutoTracking(activity: Activity): Activity? = synchronized(this) {
+    internal fun getOverlayPartnerForAutoTracking(activity: Activity): Activity? = lock.withLock {
         lookupOverlayBinding(activity)?.partnerRef?.get()
     }
 
-    internal fun isEarlyManualLogRecordedForActivity(activity: Activity): Boolean = synchronized(this) {
+    internal fun isEarlyManualLogRecordedForActivity(activity: Activity): Boolean = lock.withLock {
         containsWeakActivity(earlyManualLogActivities, activity)
     }
 
-    internal fun wasLastResumedActivityRecreated(activity: Activity): Boolean = synchronized(this) {
+    internal fun wasLastResumedActivityRecreated(activity: Activity): Boolean = lock.withLock {
         lastResumedRecreatedActivityRef?.get() === activity
     }
 
     internal fun carryOverConfigChangeScreenViewId(activity: Activity, screenViewId: String) {
-        synchronized(this) {
+        lock.withLock {
             removeWeakActivity(recreatedActivities, activity)
             removeWeakActivity(suppressedPlacementActivities, activity)
             lastPartnerActivityByTask[activity.taskId] = WeakReference(activity)
@@ -483,7 +487,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
 
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
     fun clearScreenViewIds() {
-        synchronized(this) {
+        lock.withLock {
             boundScreenViewIds.clear()
             pendingScreenViewId = null
             pendingPausedExplicitScreenViewId = null
@@ -494,7 +498,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
 
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
     fun clearAllScreenViewState() {
-        synchronized(this) {
+        lock.withLock {
             boundScreenViewIds.clear()
             pendingScreenViewId = null
             lastPartnerActivityByTask.clear()
@@ -512,7 +516,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
     }
 
     private fun clearScreenViewIdsOnSessionStart() {
-        synchronized(this) {
+        lock.withLock {
             val nowMs = time
             val activeActivity = currentActivity?.get()
             val pending = pendingScreenViewId
@@ -534,7 +538,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
         if (activity == null) {
             return
         }
-        synchronized(this) {
+        lock.withLock {
             if (creatingActivity?.get() === activity) {
                 creatingActivity = null
             }
@@ -616,14 +620,14 @@ constructor(context: Context, unitTesting: Boolean = false) {
      */
     @Nullable
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
-    open fun getCurrentScreenViewId(): String? = synchronized(this) {
+    open fun getCurrentScreenViewId(): String? = lock.withLock {
         val activeActivity = currentActivity?.get() ?: return null
         getBoundScreenViewId(activeActivity)
     }
 
     @Nullable
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
-    open fun reservePendingScreenViewId(): String? = synchronized(this) {
+    open fun reservePendingScreenViewId(): String? = lock.withLock {
         if (isScreenViewIdBlockedByConfig()) {
             return null
         }
@@ -671,7 +675,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
         targetActivity: Activity?,
         preservePending: Boolean = false,
         bindToActivity: Boolean = true,
-    ): String? = synchronized(this) {
+    ): String? = lock.withLock {
         if (isScreenViewIdBlockedByConfig()) {
             return null
         }
@@ -761,7 +765,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
      */
     @Nullable
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
-    open fun getOrCreateScreenViewIdForPlacement(): String? = synchronized(this) {
+    open fun getOrCreateScreenViewIdForPlacement(): String? = lock.withLock {
         if (isScreenViewIdBlockedByConfig()) {
             return null
         }
@@ -904,7 +908,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
                 currentActivity?.clear()
                 currentActivity = null
             }
-            synchronized(this) {
+            lock.withLock {
                 if (wasCurrent) {
                     pausedActivity = WeakReference(activity)
                 }
@@ -1045,7 +1049,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
 
     fun onActivityCreated(activity: Activity?, savedInstanceState: Bundle?) {
         if (activity != null) {
-            synchronized(this) {
+            lock.withLock {
                 creatingActivity = WeakReference(activity)
                 startingActivity = null
                 pausedActivity = null
@@ -1067,7 +1071,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
 
     fun onActivityStarted(activity: Activity?) {
         if (activity != null) {
-            synchronized(this) {
+            lock.withLock {
                 startingActivity = WeakReference(activity)
                 creatingActivity = null
                 pausedActivity = null
@@ -1080,7 +1084,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
 
     fun onActivityStopped(activity: Activity?) {
         if (activity != null) {
-            synchronized(this) {
+            lock.withLock {
                 if (pausedActivity?.get() === activity) {
                     pausedActivity = null
                 }
@@ -1096,7 +1100,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
     private fun logBackgrounded() {
         val instance = MParticle.getInstance()
         if (instance != null) {
-            synchronized(this) {
+            lock.withLock {
                 pendingScreenViewId = null
                 pausedActivity = null
                 pendingPausedExplicitScreenViewId = null
@@ -1171,7 +1175,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
     fun onActivityDestroyed(activity: Activity?) {
         mAutoScreenTracker?.onActivityDestroyed(activity)
         if (activity != null) {
-            synchronized(this) {
+            lock.withLock {
                 if (creatingActivity?.get() === activity) {
                     creatingActivity = null
                 }

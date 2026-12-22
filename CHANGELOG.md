@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Core
+
+#### Fixed
+
+- Stop `MParticle.start` failing with a `VerifyError` in builds that enable `enableAndroidTestCoverage` (since 6.1.16)
+
 ### Kits
 
 #### Rokt

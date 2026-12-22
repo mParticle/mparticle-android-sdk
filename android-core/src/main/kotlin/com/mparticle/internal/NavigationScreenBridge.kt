@@ -14,11 +14,15 @@ import androidx.navigation.NavGraph
 import com.mparticle.MParticle
 import java.lang.ref.WeakReference
 import java.util.WeakHashMap
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 internal object NavigationScreenBridge {
     private const val FRAGMENT_DESTINATION_CLASS = "androidx.navigation.fragment.FragmentNavigator\$Destination"
     private const val DIALOG_FRAGMENT_DESTINATION_CLASS = "androidx.navigation.fragment.DialogFragmentNavigator\$Destination"
-    private val lock = Any()
+
+    // Not synchronized: coverage tools can turn monitors in our minified bytecode into ART VerifyErrors.
+    private val lock = ReentrantLock()
     private val dispatchSequence = java.util.concurrent.atomic.AtomicLong(0L)
     private val trackedControllers: WeakHashMap<NavController, TrackedController> = WeakHashMap()
 
@@ -44,7 +48,7 @@ internal object NavigationScreenBridge {
             )
 
             var addedListener: NavController.OnDestinationChangedListener? = null
-            synchronized(lock) {
+            lock.withLock {
                 if (trackedControllers.containsKey(navController)) {
                     return
                 }
@@ -133,7 +137,7 @@ internal object NavigationScreenBridge {
             return
         }
         val isActivityResumed = currentTracker.isActivityResumed(hostActivity)
-        val hasOtherControllerOnActivity = synchronized(lock) {
+        val hasOtherControllerOnActivity = lock.withLock {
             tracked.hostActivityRef = WeakReference(hostActivity)
             trackedControllers.entries.any { (otherController, otherTracked) ->
                 if (otherTracked === tracked) {
@@ -162,7 +166,7 @@ internal object NavigationScreenBridge {
             return
         }
         clearDeferredObserver(tracked)
-        val alreadyLogged = synchronized(lock) {
+        val alreadyLogged = lock.withLock {
             entryId != null && entryId == tracked.lastBackStackEntryId
         }
         if (alreadyLogged) {
@@ -172,7 +176,7 @@ internal object NavigationScreenBridge {
         val resolvedName = resolveDestinationName(controller.context, destination)
         if (resolvedName == null) {
             if (currentTracker.onNavigationDestinationSuppressed(hostActivity, controllerId)) {
-                synchronized(lock) {
+                lock.withLock {
                     markControllerActiveLocked(hostActivity, tracked, entryId)
                 }
             }
@@ -180,7 +184,7 @@ internal object NavigationScreenBridge {
         }
         val destinationIdentity = buildDestinationIdentity(entryId, destination, resolvedName)
         val advanceEntry: () -> Unit = {
-            synchronized(lock) {
+            lock.withLock {
                 markControllerActiveLocked(hostActivity, tracked, entryId)
             }
         }
@@ -238,7 +242,7 @@ internal object NavigationScreenBridge {
             if (event != Lifecycle.Event.ON_RESUME && event != Lifecycle.Event.ON_DESTROY) {
                 return@LifecycleEventObserver
             }
-            val stillTracked = synchronized(lock) {
+            val stillTracked = lock.withLock {
                 val wasCurrent = tracked.deferredObserver === observer
                 if (wasCurrent) {
                     tracked.deferredObserver = null
@@ -277,7 +281,7 @@ internal object NavigationScreenBridge {
         }
 
         val entryOwner: LifecycleOwner = entry
-        val previous: Pair<LifecycleOwner?, LifecycleEventObserver>? = synchronized(lock) {
+        val previous: Pair<LifecycleOwner?, LifecycleEventObserver>? = lock.withLock {
             if (trackedControllers[controller] !== tracked) {
                 return
             }
@@ -296,7 +300,7 @@ internal object NavigationScreenBridge {
         try {
             val entryLifecycle = entryOwner.lifecycle
             entryLifecycle.addObserver(observer)
-            val shouldDetachNow = synchronized(lock) {
+            val shouldDetachNow = lock.withLock {
                 val stillActive = trackedControllers[controller] === tracked && tracked.deferredObserver === observer
                 if (!stillActive) {
                     true
@@ -312,7 +316,7 @@ internal object NavigationScreenBridge {
                 removeLifecycleObserverSafely(entryOwner, observer)
             }
         } catch (e: LinkageError) {
-            synchronized(lock) {
+            lock.withLock {
                 if (tracked.deferredObserver === observer) {
                     tracked.deferredObserver = null
                     tracked.deferredEntryRef = null
@@ -321,7 +325,7 @@ internal object NavigationScreenBridge {
             untrackIncompatibleController(controller, tracked)
             logIncompatibleNavigationRuntime("deferUntilResumed", e)
         } catch (e: RuntimeException) {
-            synchronized(lock) {
+            lock.withLock {
                 if (tracked.deferredObserver === observer) {
                     tracked.deferredObserver = null
                     tracked.deferredEntryRef = null
@@ -332,7 +336,7 @@ internal object NavigationScreenBridge {
     }
 
     private fun clearDeferredObserver(tracked: TrackedController) {
-        val pair: Pair<LifecycleOwner?, LifecycleEventObserver>? = synchronized(lock) {
+        val pair: Pair<LifecycleOwner?, LifecycleEventObserver>? = lock.withLock {
             val obs = tracked.deferredObserver
             val owner = tracked.deferredEntryRef?.get()
             tracked.deferredObserver = null
@@ -370,7 +374,7 @@ internal object NavigationScreenBridge {
     }
 
     private fun querySingleControllerStateInternal(activity: Activity): AutoScreenTracker.SingleControllerState {
-        val matching: List<Pair<NavController, TrackedController>> = synchronized(lock) {
+        val matching: List<Pair<NavController, TrackedController>> = lock.withLock {
             trackedControllers.entries
                 .filter { (controller, tracked) ->
                     val host = findActivity(controller.context) ?: tracked.hostActivityRef?.get()
@@ -402,7 +406,7 @@ internal object NavigationScreenBridge {
                 resumed[0]
             } else {
                 val candidates = if (resumed.isNotEmpty()) resumed else withDest
-                val latest = synchronized(lock) {
+                val latest = lock.withLock {
                     candidates.filter { it.second.lastDispatchedSeq > 0L }.maxByOrNull { it.second.lastDispatchedSeq }
                 } ?: return AutoScreenTracker.SingleControllerState.Multiple
                 latest
@@ -422,7 +426,7 @@ internal object NavigationScreenBridge {
             screenName = resolvedName,
             destinationIdentity = destinationIdentity,
             onLogged = {
-                synchronized(lock) {
+                lock.withLock {
                     markControllerActiveLocked(activity, tracked, entryId)
                 }
             },
@@ -433,7 +437,7 @@ internal object NavigationScreenBridge {
         entryId ?: "${destination.id}:${destination.route ?: resolvedName}"
 
     private fun clearLastBackStackEntries() {
-        synchronized(lock) {
+        lock.withLock {
             for (tracked in trackedControllers.values) {
                 tracked.lastBackStackEntryId = null
                 tracked.lastDispatchedSeq = 0L
@@ -445,7 +449,7 @@ internal object NavigationScreenBridge {
     fun untrack(navController: NavController) {
         var hostActivity: Activity? = null
         var deferredPair: Pair<LifecycleOwner?, LifecycleEventObserver>? = null
-        val removed = synchronized(lock) {
+        val removed = lock.withLock {
             val r = trackedControllers.remove(navController)
             if (r != null) {
                 hostActivity = safeFindActivity(navController, r)
@@ -479,7 +483,7 @@ internal object NavigationScreenBridge {
     internal fun clearAll() {
         val snapshot: List<Pair<NavController, NavController.OnDestinationChangedListener>>
         val deferredSnapshot: List<Pair<LifecycleOwner?, LifecycleEventObserver>>
-        synchronized(lock) {
+        lock.withLock {
             snapshot = trackedControllers.entries.map { it.key to it.value.listener }
             deferredSnapshot = trackedControllers.values.mapNotNull { tracked ->
                 val obs = tracked.deferredObserver
@@ -548,7 +552,7 @@ internal object NavigationScreenBridge {
 
     private fun untrackIncompatibleController(controller: NavController, tracked: TrackedController) {
         var deferredPair: Pair<LifecycleOwner?, LifecycleEventObserver>? = null
-        val removed = synchronized(lock) {
+        val removed = lock.withLock {
             if (trackedControllers[controller] === tracked) {
                 val obs = tracked.deferredObserver
                 val owner = tracked.deferredEntryRef?.get()

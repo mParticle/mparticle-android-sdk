@@ -117,6 +117,15 @@ kotlin {
     jvmToolchain(Integer.parseInt(JAVA_VERSION))
 }
 
+// ReleaseBytecodeMonitorTest checks the R8-minified classes that ship in the release AAR.
+tasks.withType(Test).configureEach { test ->
+    if (test.name == 'testReleaseUnitTest') {
+        def releaseAar = tasks.named('bundleReleaseAar').flatMap { it.archiveFile }
+        test.inputs.file(releaseAar).withPropertyName('releaseAar').withPathSensitivity(PathSensitivity.NONE)
+        test.jvmArgumentProviders.add({ ["-Dmparticle.releaseAar=${releaseAar.get().asFile.absolutePath}".toString()] } as CommandLineArgumentProvider)
+    }
+}
+
 dependencies {
     //noinspection GradleCompatible
     compileOnly 'com.google.firebase:firebase-messaging:[10.2.1, )'
@@ -142,6 +151,7 @@ dependencies {
     testImplementation "org.jetbrains.kotlin:kotlin-test-junit:$kotlin_version"
     implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:$coroutines_version"
     testImplementation "org.jetbrains.kotlinx:kotlinx-coroutines-test:$coroutines_version"
+    testImplementation 'org.jacoco:org.jacoco.core:0.8.14'
 
     androidTestImplementation project(':testutils')
     androidTestImplementation 'androidx.navigation:navigation-fragment:2.4.0'
