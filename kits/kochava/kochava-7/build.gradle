@@ -61,5 +61,5 @@ dependencies {
     implementation("com.kochava.measurement:google:7.0.0")
     implementation("com.kochava.measurement:googletracking:7.0.0")
 
-    testImplementation 'org.json:json:20260814'
+    testImplementation 'org.json:json:20261213'
 }
