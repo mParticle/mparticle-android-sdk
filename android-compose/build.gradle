@@ -1,4 +1,5 @@
 apply plugin: 'com.android.library'
+apply plugin: 'mparticle.android.library.publish'
 apply plugin: 'kotlin-android'
 apply plugin: 'org.jetbrains.kotlin.plugin.compose'
 apply plugin: 'org.jetbrains.kotlinx.binary-compatibility-validator'
@@ -6,6 +7,11 @@ apply plugin: 'org.jetbrains.kotlinx.binary-compatibility-validator'
 apiValidation {
     ignoredClasses.add('com.mparticle.compose.BuildConfig')
     nonPublicMarkers.add('androidx.annotation.RestrictTo')
+}
+
+mparticleMavenPublish {
+    artifactId.set('android-compose')
+    description.set('Jetpack Compose screen-tracking helpers for the mParticle Android SDK.')
 }
 
 android {
@@ -60,28 +66,4 @@ dependencies {
     testImplementation 'org.mockito:mockito-core:5.25.0'
     testImplementation 'androidx.navigation:navigation-compose:2.4.0'
     testImplementation "org.jetbrains.kotlinx:kotlinx-coroutines-test:$coroutines_version"
-}
-
-// Local-only publication for size-report-rokt while Maven Central publishing remains disabled.
-if (gradle.startParameter.projectProperties['size.report'] == 'true' && !plugins.hasPlugin('com.vanniktech.maven.publish')) {
-    apply plugin: 'maven-publish'
-
-    android {
-        publishing {
-            singleVariant('release') {}
-        }
-    }
-
-    afterEvaluate {
-        publishing {
-            publications {
-                sizeReport(MavenPublication) {
-                    from components.release
-                    groupId = 'com.mparticle'
-                    artifactId = 'android-compose'
-                    version = (project.findProperty('VERSION') ?: '0.0.0').toString()
-                }
-            }
-        }
-    }
 }

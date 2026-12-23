@@ -54,12 +54,29 @@ build() {
     cd "${REPO_ROOT}"
     export MP_GIT_SHA="${sha}"
 
-    log "Publishing com.mparticle:*:${version} to mavenLocal..."
-    ./gradlew publishMavenPublicationToMavenLocal -PVERSION="${version}" --no-daemon --quiet >&2
-
     local compose_gradle="${REPO_ROOT}/android-compose/build.gradle"
+    local compose_uses_maven_publish=false
     if [[ -f ${compose_gradle} ]] && grep -Eq "^[[:space:]]*(apply[[:space:]]+plugin:|id)[[:space:]]+['\"]mparticle\.android\.library\.publish['\"]" "${compose_gradle}"; then
-        HAS_COMPOSE=true
+        compose_uses_maven_publish=true
+    fi
+
+    local publish_args=(publishMavenPublicationToMavenLocal)
+    if [[ ${compose_uses_maven_publish} == true ]]; then
+        publish_args+=(-x :android-compose:publishMavenPublicationToMavenLocal)
+    fi
+
+    log "Publishing com.mparticle:*:${version} to mavenLocal..."
+    ./gradlew "${publish_args[@]}" -PVERSION="${version}" --no-daemon --quiet >&2
+
+    if [[ ${compose_uses_maven_publish} == true ]]; then
+        log "Publishing com.mparticle:android-compose:${version} to mavenLocal..."
+        if ./gradlew :android-compose:publishMavenPublicationToMavenLocal \
+            -PVERSION="${version}" --no-daemon --quiet >&2; then
+            HAS_COMPOSE=true
+        else
+            log "WARNING: failed to publish :android-compose to mavenLocal; skipping compose flavor."
+            HAS_COMPOSE=false
+        fi
     elif [[ -f ${compose_gradle} ]] && grep -q 'sizeReport(MavenPublication)' "${compose_gradle}"; then
         log "Publishing com.mparticle:android-compose:${version} to mavenLocal (size-report)..."
         if ./gradlew -Psize.report=true \
