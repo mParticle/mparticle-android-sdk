@@ -9,16 +9,14 @@
 #### Added
 
 - Add automatic screen tracking
-- Add TrackScreen and rememberTrackedNavController in android-compose
 
 #### Fixed
 
 - Fix core nullability, screen_view_id, batch loop, tests
 - Authenticate MPService notification intents
-- Let TrackScreen supersede Compose NavHost route
 - Log fresh screen view ID after excluded screens
-- Avoid VerifyError under test coverage
-- Align auto screen tracking with iOS Stage 2
+- Stop `MParticle.start` failing with a `VerifyError` under `enableAndroidTestCoverage` (6.1.16–6.2.1)
+- Manual screen logging disables automatic tracking for the current app version. Calls made while opted out do not disable it. Entering an excluded route suspends the previous screen ID.
 
 ### Kits
 
