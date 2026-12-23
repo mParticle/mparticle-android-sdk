@@ -232,7 +232,7 @@ jobs:
       - name: "Run Isolated Kit Compatibility Tests (ga4)"
         run: ./gradlew -Pmparticle.kit.mparticleFromMavenLocalOnly=true -p kits/ga4/ga4-23 -PisRelease=true testRelease
       # A Kotlin or dependency bump moves these kits' published POMs, so build each publication
-      # here, as release-draft.yml's smoke test does, before a release workflow first meets it.
+      # here before a release build first meets it.
       - name: "Publish Isolated Kit to Maven Local (urbanairship-20)"
         run: ./gradlew -Pmparticle.kit.mparticleFromMavenLocalOnly=true -p kits/urbanairship/urbanairship-20 publishMavenPublicationToMavenLocal
       - name: "Publish Isolated Kit to Maven Local (braze-43)"

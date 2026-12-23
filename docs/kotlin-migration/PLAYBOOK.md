@@ -11,7 +11,7 @@ The two rules that every other rule follows from:
 
 1. **No breaking change.** The public API, its binary signatures, its nullability behaviour and every
    name-based contract stay exactly as they are for Java consumers, Kotlin consumers and kit authors.
-2. **`main` is always releasable.** Every merged commit can be shipped through `Release – Draft`
+2. **`main` is always releasable.** Every merged commit can be shipped in a release
    without follow-up work. The migration itself does not schedule releases; other work may need one at
    any time.
 
@@ -201,7 +201,7 @@ independently because they never share a commit with code.
 
 ### Releasing while the migration is in flight
 
-Whoever runs `Release – Draft` for unrelated work while migration pull requests are unreleased on
+Whoever prepares a release for unrelated work while migration pull requests are unreleased on
 `main` adds these steps:
 
 - Confirm the Binary Compatibility job on the release commit is green.
