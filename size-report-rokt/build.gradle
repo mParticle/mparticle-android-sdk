@@ -1,5 +1,5 @@
 plugins {
-    id 'com.android.application' version '8.9.1'
+    id 'com.android.application' version '8.13.2'
     id 'org.jetbrains.kotlin.android' version '2.1.21'
     // Module-level, not per-flavor: the Compose compiler cannot be scoped to a flavor, and it
     // does not need to be -- it is compile-time only and contributes nothing to a flavor with
