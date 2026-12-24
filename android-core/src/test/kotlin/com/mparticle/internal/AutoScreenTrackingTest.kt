@@ -63,6 +63,7 @@ class AutoScreenTrackingTest {
     private var configOptedOut: Boolean = false
     private val pendingFrames: MutableList<Runnable> = ArrayList()
     private val pendingMainThreadRunnables: MutableList<Runnable> = ArrayList()
+    private val pendingDelayedRunnables: MutableList<Pair<Runnable, Long>> = ArrayList()
 
     open class SampleMainActivity : Activity()
     open class SampleDetailActivity : Activity()
@@ -76,6 +77,7 @@ class AutoScreenTrackingTest {
         AutoScreenTracker.resetComposeScreenRegistry()
         pendingFrames.clear()
         pendingMainThreadRunnables.clear()
+        pendingDelayedRunnables.clear()
         looperStatic = Mockito.mockStatic(Looper::class.java)
         mainLooper = Mockito.mock(Looper::class.java)
         Mockito.`when`(Looper.getMainLooper()).thenReturn(mainLooper)
@@ -108,6 +110,8 @@ class AutoScreenTrackingTest {
         autoScreenTracker.appVersionProvider = { currentAppVersion }
         autoScreenTracker.mainThreadPoster = { runnable -> pendingMainThreadRunnables.add(runnable) }
         autoScreenTracker.mainThreadCanceller = { runnable -> pendingMainThreadRunnables.remove(runnable) }
+        autoScreenTracker.delayedMainThreadPoster = { runnable, delayMs -> pendingDelayedRunnables.add(runnable to delayMs) }
+        autoScreenTracker.delayedMainThreadCanceller = { runnable -> pendingDelayedRunnables.removeAll { it.first === runnable } }
         autoScreenTracker.frameScheduler = { runnable -> pendingFrames.add(runnable) }
         autoScreenTracker.frameCanceller = { runnable -> pendingFrames.remove(runnable) }
         appStateManager.setAutoScreenTracker(autoScreenTracker)
@@ -7559,6 +7563,156 @@ class AutoScreenTrackingTest {
         assertEquals("Filters", msgs[1].optString(MessageKey.NAME))
         assertNotNull(appStateManager.getCurrentScreenViewId())
         NavigationScreenBridge.untrack(controller)
+    }
+
+    @Test
+    fun testWrapperHostWithoutRouteLogsSingleDebugWarningAfterDelayAndResetsPerSession() {
+        val hostActivity = Mockito.mock(crc64SampleWrapperActivity::class.java)
+        Mockito.`when`(hostActivity.taskId).thenReturn(1)
+
+        val debugLogs = ArrayList<String>()
+        val previousHandler = Logger.getLogHandler()
+        val previousMinLevel = Logger.getMinLogLevel()
+        val explicitField = Logger::class.java.getDeclaredField("sExplicitlySet").apply { isAccessible = true }
+        val previousExplicit = explicitField.getBoolean(null)
+        try {
+            Logger.setMinLogLevel(MParticle.LogLevel.DEBUG, true)
+            Logger.setLogHandler(
+                object : Logger.DefaultLogHandler() {
+                    override fun isADBLoggable(tag: String?, logLevel: Int): Boolean = true
+
+                    override fun debug(error: Throwable?, message: String?) {
+                        if (message != null) {
+                            debugLogs.add(message)
+                        }
+                    }
+                },
+            )
+
+            // When DEBUG is filtered out, firing the timer does not consume the session warning.
+            Logger.setMinLogLevel(MParticle.LogLevel.WARNING, true)
+            appStateManager.onActivityResumed(hostActivity)
+            assertEquals(1, pendingDelayedRunnables.size)
+            pendingDelayedRunnables.removeAt(0).first.run()
+            assertTrue(debugLogs.none { it == AutoScreenTracker.WRAPPER_MISSING_ROUTE_WARNING })
+
+            Logger.setMinLogLevel(MParticle.LogLevel.DEBUG, true)
+            appStateManager.onActivityResumed(hostActivity)
+            assertEquals(1, pendingDelayedRunnables.size)
+            assertEquals(AutoScreenTracker.WRAPPER_MISSING_ROUTE_WARNING_DELAY_MS, pendingDelayedRunnables[0].second)
+            assertTrue(debugLogs.none { it == AutoScreenTracker.WRAPPER_MISSING_ROUTE_WARNING })
+
+            // An enabled config refresh on the same foreground host keeps the running timer.
+            val originalWarning = pendingDelayedRunnables[0].first
+            autoScreenTracker.onConfigUpdated()
+            flushMainThread()
+            assertEquals(1, pendingDelayedRunnables.size)
+            assertTrue(pendingDelayedRunnables[0].first === originalWarning)
+
+            pendingDelayedRunnables.removeAt(0).first.run()
+            assertEquals(1, debugLogs.count { it == AutoScreenTracker.WRAPPER_MISSING_ROUTE_WARNING })
+            assertTrue(debugLogs.first { it == AutoScreenTracker.WRAPPER_MISSING_ROUTE_WARNING }.contains("navigation tracking helper"))
+
+            // Pausing and resuming in the same session does not log a second warning.
+            appStateManager.onActivityPaused(hostActivity)
+            appStateManager.onActivityResumed(hostActivity)
+            assertTrue(pendingDelayedRunnables.isEmpty())
+            assertEquals(1, debugLogs.count { it == AutoScreenTracker.WRAPPER_MISSING_ROUTE_WARNING })
+
+            // A new session clears the guard and rearms for the foregrounded wrapper host.
+            autoScreenTracker.onScreenViewIdsCleared()
+            assertEquals(1, pendingDelayedRunnables.size)
+            pendingDelayedRunnables.removeAt(0).first.run()
+            assertEquals(2, debugLogs.count { it == AutoScreenTracker.WRAPPER_MISSING_ROUTE_WARNING })
+        } finally {
+            Logger.setLogHandler(previousHandler)
+            Logger.setMinLogLevel(previousMinLevel, previousExplicit)
+        }
+    }
+
+    @Test
+    fun testWrapperHostMissingRouteWarningSuppressedWhenRouteArrivesOrFlagOffOrExcludedOrPaused() {
+        val hostActivity = Mockito.mock(crc64SampleWrapperActivity::class.java)
+        Mockito.`when`(hostActivity.taskId).thenReturn(1)
+
+        val debugLogs = ArrayList<String>()
+        val previousHandler = Logger.getLogHandler()
+        val previousMinLevel = Logger.getMinLogLevel()
+        val explicitField = Logger::class.java.getDeclaredField("sExplicitlySet").apply { isAccessible = true }
+        val previousExplicit = explicitField.getBoolean(null)
+        try {
+            Logger.setMinLogLevel(MParticle.LogLevel.DEBUG, true)
+            Logger.setLogHandler(
+                object : Logger.DefaultLogHandler() {
+                    override fun isADBLoggable(tag: String?, logLevel: Int): Boolean = true
+
+                    override fun debug(error: Throwable?, message: String?) {
+                        if (message != null) {
+                            debugLogs.add(message)
+                        }
+                    }
+                },
+            )
+
+            // Flag off: never schedules or logs.
+            autoLogPageViewEnabled = false
+            appStateManager.onActivityResumed(hostActivity)
+            assertTrue(pendingDelayedRunnables.isEmpty())
+
+            // Route arrives before the delay expires: cancels warning and does not log even if run directly.
+            autoLogPageViewEnabled = true
+            appStateManager.onActivityResumed(hostActivity)
+            assertEquals(1, pendingDelayedRunnables.size)
+            val staleRunnable = pendingDelayedRunnables[0].first
+            mp.Internal().reportWrapperRoute("/home", "/home-1", null, hostActivity)
+            assertTrue(pendingDelayedRunnables.isEmpty())
+            staleRunnable.run()
+            assertTrue(debugLogs.none { it == AutoScreenTracker.WRAPPER_MISSING_ROUTE_WARNING })
+
+            // Fresh state: pause cancels pending warning before it fires.
+            autoScreenTracker.reset()
+            appStateManager.onActivityResumed(hostActivity)
+            assertEquals(1, pendingDelayedRunnables.size)
+            val pausedRunnable = pendingDelayedRunnables[0].first
+            appStateManager.onActivityPaused(hostActivity)
+            assertTrue(pendingDelayedRunnables.isEmpty())
+            pausedRunnable.run()
+            assertTrue(debugLogs.none { it == AutoScreenTracker.WRAPPER_MISSING_ROUTE_WARNING })
+
+            // Config toggle off cancels pending warning before it fires.
+            appStateManager.onActivityResumed(hostActivity)
+            assertEquals(1, pendingDelayedRunnables.size)
+            val configOffRunnable = pendingDelayedRunnables[0].first
+            autoLogPageViewEnabled = false
+            autoScreenTracker.onConfigUpdated()
+            assertTrue(pendingDelayedRunnables.isEmpty())
+            configOffRunnable.run()
+            assertTrue(debugLogs.none { it == AutoScreenTracker.WRAPPER_MISSING_ROUTE_WARNING })
+
+            // Opt-out cancels pending warning and opt-in rearms it for the foreground host.
+            autoLogPageViewEnabled = true
+            autoScreenTracker.reset()
+            appStateManager.onActivityResumed(hostActivity)
+            assertEquals(1, pendingDelayedRunnables.size)
+            configOptedOut = true
+            autoScreenTracker.onOptOutChanged(true)
+            assertTrue(pendingDelayedRunnables.isEmpty())
+            configOptedOut = false
+            autoScreenTracker.onOptOutChanged(false)
+            assertEquals(1, pendingDelayedRunnables.size)
+
+            // Explicitly excluded wrapper host never schedules or logs.
+            autoScreenTracker.reset()
+            pendingDelayedRunnables.clear()
+            autoLogPageViewEnabled = true
+            AutoScreenSkipList.excludeActivities(crc64SampleWrapperActivity::class.java)
+            appStateManager.onActivityResumed(hostActivity)
+            assertTrue(pendingDelayedRunnables.isEmpty())
+            assertTrue(debugLogs.none { it == AutoScreenTracker.WRAPPER_MISSING_ROUTE_WARNING })
+        } finally {
+            Logger.setLogHandler(previousHandler)
+            Logger.setMinLogLevel(previousMinLevel, previousExplicit)
+        }
     }
 }
 

@@ -49,6 +49,9 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
     private var lastNotifiedAutoScreenActive: Boolean? = null
     private var notifyingAutoScreenListeners: Boolean = false
     private var wrapperManualLatchWarningLogged: Boolean = false
+    private var wrapperMissingRouteWarningLogged: Boolean = false
+    private var pendingWrapperMissingRouteRunnable: Runnable? = null
+    private var pendingWrapperMissingRouteHostRef: WeakReference<Activity>? = null
     private val pendingNavigationDestinations: MutableList<PendingNavigationDestination> = ArrayList()
     private var nextComposeSequence: Long = 0L
     private var pendingConfigChangeVisit: PendingConfigChangeVisit? = null
@@ -60,11 +63,14 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
     internal var mainHandler: Handler? = null
     internal var mainThreadPoster: ((Runnable) -> Unit)? = null
     internal var mainThreadCanceller: ((Runnable) -> Unit)? = null
+    internal var delayedMainThreadPoster: ((Runnable, Long) -> Unit)? = null
+    internal var delayedMainThreadCanceller: ((Runnable) -> Unit)? = null
     internal var frameScheduler: ((Runnable) -> Unit)? = null
     internal var frameCanceller: ((Runnable) -> Unit)? = null
     internal var choreographerProvider: (() -> Choreographer?)? = null
     internal var clockOverrideMs: (() -> Long)? = null
     internal var appVersionProvider: (() -> String?)? = null
+    internal var wrapperMissingRouteWarningDelayMs: Long = WRAPPER_MISSING_ROUTE_WARNING_DELAY_MS
 
     internal sealed class SingleControllerState {
         object None : SingleControllerState()
@@ -261,6 +267,8 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         ?.takeIf { it.isNotBlank() && it != Constants.NO_SESSION_ID }
 
     internal fun onScreenViewIdsCleared() {
+        var warningToSchedule: Runnable? = null
+        var warningDelayMs = WRAPPER_MISSING_ROUTE_WARNING_DELAY_MS
         synchronized(this) {
             pendingConfigChangeVisit = null
             lastPausedActiveVisit = null
@@ -278,6 +286,20 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 mark.hadManualOrBridgeScreenDuringExclusion = false
             }
             resetWrapperRouteEmittedStateLocked()
+            cancelPendingWrapperMissingRouteWarningLocked()
+            wrapperMissingRouteWarningLogged = false
+            appStateManager.currentActivity?.get()?.let { current ->
+                scheduleWrapperMissingRouteWarningLocked(current)
+            }?.let { (runnable, delayMs) ->
+                warningToSchedule = runnable
+                warningDelayMs = delayMs
+            }
+        }
+        warningToSchedule?.let { runnable ->
+            val stillPending = synchronized(this) { pendingWrapperMissingRouteRunnable === runnable }
+            if (stillPending) {
+                postDelayedToMainThread(runnable, warningDelayMs)
+            }
         }
     }
 
@@ -2030,6 +2052,92 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         }
     }
 
+    private fun cancelPendingWrapperMissingRouteWarningLocked() {
+        val pending = pendingWrapperMissingRouteRunnable ?: return
+        pendingWrapperMissingRouteRunnable = null
+        pendingWrapperMissingRouteHostRef = null
+        val canceller = delayedMainThreadCanceller
+        if (canceller != null) {
+            canceller(pending)
+        } else {
+            mainHandler?.removeCallbacks(pending)
+        }
+    }
+
+    private fun postDelayedToMainThread(runnable: Runnable, delayMs: Long) {
+        val poster = delayedMainThreadPoster
+        if (poster != null) {
+            poster(runnable, delayMs)
+        } else {
+            getOrCreateHandler().postDelayed(runnable, delayMs)
+        }
+    }
+
+    private fun scheduleWrapperMissingRouteWarningLocked(activity: Activity): Pair<Runnable, Long>? {
+        if (
+            wrapperMissingRouteWarningLogged ||
+            !isTrackingPermitted() ||
+            manualScreenLoggingDetected ||
+            activity.isFinishing ||
+            isActivityDestroyedLocked(activity) ||
+            appStateManager.currentActivity?.get() !== activity ||
+            findWrapperHostRouteLocked(activity) != null ||
+            hasActiveBridgeClaimLocked(activity) ||
+            isWrapperHostActivityExcludedLocked(activity) ||
+            !AutoScreenSkipList.isWrapperHostActivity(activity)
+        ) {
+            return null
+        }
+        if (pendingWrapperMissingRouteRunnable != null && pendingWrapperMissingRouteHostRef?.get() === activity) {
+            return null
+        }
+        cancelPendingWrapperMissingRouteWarningLocked()
+        val activityRef = WeakReference(activity)
+        lateinit var warningRunnable: Runnable
+        warningRunnable = Runnable { evaluateMissingWrapperRouteWarning(activityRef, warningRunnable) }
+        pendingWrapperMissingRouteRunnable = warningRunnable
+        pendingWrapperMissingRouteHostRef = activityRef
+        return warningRunnable to wrapperMissingRouteWarningDelayMs
+    }
+
+    private fun evaluateMissingWrapperRouteWarning(activityRef: WeakReference<Activity>, expectedRunnable: Runnable) {
+        val shouldLog = synchronized(this) {
+            if (pendingWrapperMissingRouteRunnable !== expectedRunnable) {
+                return
+            }
+            pendingWrapperMissingRouteRunnable = null
+            pendingWrapperMissingRouteHostRef = null
+            ensureManualLatchSynced()
+            if (wrapperMissingRouteWarningLogged || !isTrackingPermitted() || manualScreenLoggingDetected) {
+                return@synchronized false
+            }
+            val act = activityRef.get() ?: return@synchronized false
+            if (
+                act.isFinishing ||
+                isActivityDestroyedLocked(act) ||
+                appStateManager.currentActivity?.get() !== act
+            ) {
+                return@synchronized false
+            }
+            if (
+                findWrapperHostRouteLocked(act) != null ||
+                hasActiveBridgeClaimLocked(act) ||
+                isWrapperHostActivityExcludedLocked(act) ||
+                !AutoScreenSkipList.isWrapperHostActivity(act)
+            ) {
+                return@synchronized false
+            }
+            if (Logger.getMinLogLevel().logLevel > MParticle.LogLevel.DEBUG.logLevel) {
+                return@synchronized false
+            }
+            wrapperMissingRouteWarningLogged = true
+            true
+        }
+        if (shouldLog) {
+            Logger.debug(WRAPPER_MISSING_ROUTE_WARNING)
+        }
+    }
+
     private fun postNextFrame(activity: Activity, runnable: Runnable, delayMs: Long = ONE_FRAME_DELAY_MS) {
         val scheduler = frameScheduler
         if (scheduler != null) {
@@ -2308,8 +2416,13 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         var wrapperRouteToLog: WrapperRouteEmission? = null
         var carriedOverNavCallback: (() -> Unit)? = null
         var fallbackDelayMs = ONE_FRAME_DELAY_MS
+        var wrapperWarningToSchedule: Runnable? = null
+        var wrapperWarningDelayMs = WRAPPER_MISSING_ROUTE_WARNING_DELAY_MS
         val runnableToSchedule: Runnable? = synchronized(this) {
             cancelPendingConfigUpdateLocked()
+            if (pendingWrapperMissingRouteHostRef?.get() !== activity) {
+                cancelPendingWrapperMissingRouteWarningLocked()
+            }
             ensureManualLatchSynced()
             val autoTrackingActive = isTrackingPermitted() && !manualScreenLoggingDetected
             val controllerState = if (autoTrackingActive) liveControllerState else SingleControllerState.None
@@ -2317,6 +2430,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             if (!composeClaimActive) {
                 cancelPendingActivityLocked()
                 cancelPendingNavLogLocked()
+                cancelPendingWrapperMissingRouteWarningLocked()
                 pendingConfigChangeVisit = null
                 lastPausedActiveVisit = null
                 skippedInterstitialReturnVisit = null
@@ -2331,6 +2445,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             if (!configManager.isAutoLogPageViewEnabled) {
                 cancelPendingActivityLocked()
                 cancelPendingNavLogLocked()
+                cancelPendingWrapperMissingRouteWarningLocked()
                 if (!isComposeVisit(pendingConfigChangeVisit?.destinationIdentity)) {
                     pendingConfigChangeVisit = null
                 }
@@ -2429,6 +2544,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     !isWrapperHostActivityExcludedLocked(activity) &&
                     autoTrackingActive
                 ) {
+                    cancelPendingWrapperMissingRouteWarningLocked()
                     lastPausedActiveVisit = null
                     skippedInterstitialReturnVisit = null
                     val pendingBridge = pendingConfigChangeVisit
@@ -2567,6 +2683,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             val skipReason = classifyActivitySkipLocked(activity)
             if (skipReason != AutoScreenSkipList.ActivitySkipReason.NONE) {
                 if (skipReason == AutoScreenSkipList.ActivitySkipReason.SDK_OR_SYSTEM_INTERSTITIAL) {
+                    cancelPendingWrapperMissingRouteWarningLocked()
                     val paused = lastPausedActiveVisit
                     if (
                         (autoTrackingActive || isComposeVisit(paused?.destinationIdentity)) &&
@@ -2590,6 +2707,10 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     }
                     lastPausedActiveVisit = null
                     skippedInterstitialReturnVisit = null
+                    scheduleWrapperMissingRouteWarningLocked(activity)?.let { (warningRunnable, delayMs) ->
+                        wrapperWarningToSchedule = warningRunnable
+                        wrapperWarningDelayMs = delayMs
+                    }
                 }
                 return@synchronized null
             }
@@ -2908,6 +3029,13 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             clearNavigationEntryState()
         }
 
+        wrapperWarningToSchedule?.let { runnable ->
+            val stillPending = synchronized(this) { pendingWrapperMissingRouteRunnable === runnable }
+            if (stillPending) {
+                postDelayedToMainThread(runnable, wrapperWarningDelayMs)
+            }
+        }
+
         carriedOverNavCallback?.invoke()
 
         wrapperRouteToLog?.let { emission ->
@@ -3201,6 +3329,9 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             if (isWrapperActivityBlockedLocked(targetHost)) {
                 return@synchronized null
             }
+            if (pendingWrapperMissingRouteHostRef?.get() === targetHost) {
+                cancelPendingWrapperMissingRouteWarningLocked()
+            }
             val activeActivity = appStateManager.currentActivity?.get()
             val awaitingLateBridgeCarryOver = pendingConfigChangeVisit?.let { pending ->
                 pending.isBridgeClaim &&
@@ -3350,6 +3481,9 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         flushPendingNavLogs(onlyForActivity = activity, allowFinishing = true)
         synchronized(this) {
             cancelPendingActivityLocked(onlyForActivity = activity)
+            if (pendingWrapperMissingRouteHostRef?.get() === activity) {
+                cancelPendingWrapperMissingRouteWarningLocked()
+            }
             clearPendingConfigChangeForActivityLocked(activity)
             if (!isActivitySkipped(activity)) {
                 val autoTrackingActive = isTrackingPermitted() && !manualScreenLoggingDetected
@@ -3391,6 +3525,9 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         flushPendingNavLogs(onlyForActivity = activity, allowFinishing = true)
         synchronized(this) {
             cancelPendingActivityLocked(onlyForActivity = activity)
+            if (pendingWrapperMissingRouteHostRef?.get() === activity) {
+                cancelPendingWrapperMissingRouteWarningLocked()
+            }
             clearPendingConfigChangeForActivityLocked(activity)
             if (lastPausedActiveVisit?.activityRef?.get() === activity) {
                 lastPausedActiveVisit = null
@@ -4871,6 +5008,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             if (!enabledNow) {
                 cancelPendingActivityLocked()
                 cancelPendingNavLogLocked()
+                cancelPendingWrapperMissingRouteWarningLocked()
                 if (!isComposeVisit(pendingConfigChangeVisit?.destinationIdentity)) {
                     pendingConfigChangeVisit = null
                 }
@@ -4887,6 +5025,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 return@synchronized null
             }
             if (!isTrackingPermitted() || manualScreenLoggingDetected) {
+                cancelPendingWrapperMissingRouteWarningLocked()
                 return@synchronized null
             }
             if (appStateManager.currentActivity?.get() == null) {
@@ -4934,6 +5073,8 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 cancelPendingConfigUpdateLocked()
                 cancelPendingActivityLocked()
                 cancelPendingNavLogLocked()
+                cancelPendingWrapperMissingRouteWarningLocked()
+                wrapperMissingRouteWarningLogged = false
                 autoLoggedVisits.clear()
                 pruneStaleBridgeClaimsLocked()
                 resetComposeClaimLoggedStateLocked()
@@ -4958,8 +5099,27 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 }
             }
             clearNavigationEntryState()
-        } else if (isComposeClaimPermitted()) {
-            appStateManager.currentActivity?.get()?.let { refreshExcludedNavRouteMarksFromBridge(it) }
+        } else {
+            var warningToSchedule: Runnable? = null
+            var warningDelayMs = WRAPPER_MISSING_ROUTE_WARNING_DELAY_MS
+            val currentActivity = appStateManager.currentActivity?.get()
+            if (isComposeClaimPermitted()) {
+                currentActivity?.let { refreshExcludedNavRouteMarksFromBridge(it) }
+            }
+            if (currentActivity != null) {
+                synchronized(this) {
+                    scheduleWrapperMissingRouteWarningLocked(currentActivity)?.let { (runnable, delayMs) ->
+                        warningToSchedule = runnable
+                        warningDelayMs = delayMs
+                    }
+                }
+            }
+            warningToSchedule?.let { runnable ->
+                val stillPending = synchronized(this) { pendingWrapperMissingRouteRunnable === runnable }
+                if (stillPending) {
+                    postDelayedToMainThread(runnable, warningDelayMs)
+                }
+            }
         }
         notifyAutoScreenEnabledListenersIfChanged()
     }
@@ -4969,6 +5129,8 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             cancelPendingConfigUpdateLocked()
             cancelPendingActivityLocked()
             cancelPendingNavLogLocked()
+            cancelPendingWrapperMissingRouteWarningLocked()
+            wrapperMissingRouteWarningLogged = false
             autoLoggedVisits.clear()
             bridgeOwnedClaims.clear()
             composeScreenClaims.clear()
@@ -5019,6 +5181,10 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         private const val WRAPPER_IDENTITY_PREFIX: String = "wrapper:"
         internal const val WRAPPER_MANUAL_LATCH_WARNING: String =
             "Automatic wrapper screen tracking is suppressed because manual screen logging was detected for this app version."
+        internal const val WRAPPER_MISSING_ROUTE_WARNING_DELAY_MS: Long = 5000L
+        internal const val WRAPPER_MISSING_ROUTE_WARNING: String =
+            "Automatic screen tracking is enabled on a wrapper host, but no wrapper route has been reported. " +
+                "Attach your wrapper SDK's navigation tracking helper (or call reportWrapperRoute) so screen views are logged."
 
         private val composeClaimIdSequence: java.util.concurrent.atomic.AtomicInteger =
             java.util.concurrent.atomic.AtomicInteger(0)
