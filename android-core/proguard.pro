@@ -140,6 +140,8 @@
 
 -keep class com.mparticle.internal.KitManager { *; }
 -keep class com.mparticle.internal.KitManager$* { *; }
+# MParticle.Internal.getKitManager() returns KitFrameworkWrapper across the published AAR boundary.
+-keepnames class com.mparticle.internal.KitFrameworkWrapper
 -keep class com.mparticle.internal.CoreCallbacks { *; }
 -keep class com.mparticle.internal.CoreCallbacks$KitListener { *; }
 -keep class com.mparticle.internal.ReportingManager { *; }

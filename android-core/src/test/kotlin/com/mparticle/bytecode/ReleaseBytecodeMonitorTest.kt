@@ -5,11 +5,14 @@ import org.jacoco.core.instr.Instrumenter
 import org.jacoco.core.runtime.OfflineInstrumentationAccessGenerator
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeFalse
 import org.junit.Test
+import org.objectweb.asm.ClassReader
 import org.objectweb.asm.ClassWriter
 import org.objectweb.asm.Label
 import org.objectweb.asm.Opcodes
+import org.objectweb.asm.tree.ClassNode
 import java.io.File
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
@@ -32,6 +35,19 @@ class ReleaseBytecodeMonitorTest {
     fun releaseClassesHoldMonitorsOnlyInsideCatchAllAfterJacocoInstrumentation() {
         val violations = releaseClasses().flatMap { (name, bytes) -> MonitorCatchAllCheck.violations(jacoco.instrument(bytes, name)) }
         assertEquals(emptyList<String>(), violations)
+    }
+
+    @Test
+    fun releaseKitManagerGetterKeepsKitFrameworkWrapperDescriptor() {
+        val classes = releaseClasses().toMap()
+        val internalBytes = checkNotNull(classes["com/mparticle/MParticle\$Internal"]) {
+            "Missing com/mparticle/MParticle\$Internal in release AAR"
+        }
+        val classNode = ClassNode()
+        ClassReader(internalBytes).accept(classNode, ClassReader.SKIP_CODE)
+        val descriptors = classNode.methods.filter { it.name == "getKitManager" }.map { it.desc }
+        assertEquals(listOf("()Lcom/mparticle/internal/KitFrameworkWrapper;"), descriptors)
+        assertTrue("Missing com/mparticle/internal/KitFrameworkWrapper in release AAR", classes.containsKey("com/mparticle/internal/KitFrameworkWrapper"))
     }
 
     @Test
