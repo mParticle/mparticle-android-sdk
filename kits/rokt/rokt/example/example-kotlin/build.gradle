@@ -1,6 +1,6 @@
 plugins {
-    id 'com.android.application' version '8.9.1'
-    id 'org.jetbrains.kotlin.android' version '2.1.20'
+    id 'com.android.application' version '8.13.2'
+    id 'org.jetbrains.kotlin.android' version '2.1.21'
 }
 
 // Standalone build: the Rokt SDK requires a newer AGP than the shared
@@ -50,7 +50,7 @@ dependencies {
     // Rokt SDK+ umbrella: transitively provides android-core, android-rokt-kit,
     // com.rokt:roktsdk, and com.rokt:payment-extension.
     implementation "com.rokt:rokt-sdk-plus:${mparticleVersion}"
-    implementation 'androidx.appcompat:appcompat:1.6.1'
+    implementation 'androidx.appcompat:appcompat:1.8.0'
     implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.7.0'
-    implementation 'com.google.android.material:material:1.11.0'
+    implementation 'com.google.android.material:material:1.14.0'
 }
