@@ -31,12 +31,14 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.mockito.ArgumentCaptor
 import org.mockito.MockedStatic
 import org.mockito.Mockito
+import java.lang.ref.WeakReference
 import java.util.Random
 
 class AutoScreenTrackingTest {
@@ -6524,6 +6526,262 @@ class AutoScreenTrackingTest {
         @Suppress("UNCHECKED_CAST")
         val cacheMap = cacheField.get(autoScreenTracker) as Map<String, *>
         assertFalse(cacheMap.containsKey("route-manual-drop"))
+    }
+
+    @Test
+    fun testWrapperRouteRotationTransfersCacheOwnershipAndDropFromReplacementClearsId() {
+        val cacheField = AutoScreenTracker::class.java.getDeclaredField("wrapperRouteScreenViewIds")
+        cacheField.isAccessible = true
+        val recordMethod = AutoScreenTracker::class.java.getDeclaredMethod(
+            "recordWrapperRouteScreenViewIdLocked",
+            String::class.java,
+            String::class.java,
+            Activity::class.java,
+        )
+        recordMethod.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val cacheMap = cacheField.get(autoScreenTracker) as MutableMap<String, Any>
+
+        fun cachedOwnerOf(routeKey: String): Activity? {
+            val entry = cacheMap[routeKey] ?: return null
+            val ownerRefField = entry.javaClass.getDeclaredField("ownerHostRef")
+            ownerRefField.isAccessible = true
+            @Suppress("UNCHECKED_CAST")
+            val ownerRef = ownerRefField.get(entry) as? WeakReference<Activity>
+            return ownerRef?.get()
+        }
+
+        fun cachedScreenViewIdOf(routeKey: String): String? {
+            val entry = cacheMap[routeKey] ?: return null
+            val idField = entry.javaClass.getDeclaredField("screenViewId")
+            idField.isAccessible = true
+            return idField.get(entry) as? String
+        }
+
+        // 1. Rotation transfers ownerHostRef to replacement; stale old-host drop preserves it;
+        // replacement drop clears it even while oldHost stays strongly referenced.
+        val oldHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(oldHost.taskId).thenReturn(1)
+        Mockito.`when`(oldHost.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityResumed(oldHost)
+        mp.Internal().reportWrapperRoute("/checkout", "route-rotate-drop", mapOf("step" to "1"), oldHost)
+        flushFrames()
+        val originalId = mp.Internal().resolveWrapperRouteScreenViewId("route-rotate-drop")
+        assertNotNull(originalId)
+        assertSame(oldHost, cachedOwnerOf("route-rotate-drop"))
+
+        appStateManager.onActivityPaused(oldHost)
+        appStateManager.onActivityDestroyed(oldHost)
+
+        val newHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(newHost.taskId).thenReturn(1)
+        Mockito.`when`(newHost.isChangingConfigurations).thenReturn(false)
+        appStateManager.onActivityCreated(newHost, Mockito.mock(Bundle::class.java))
+        appStateManager.onActivityResumed(newHost)
+        flushFrames()
+
+        assertSame(newHost, cachedOwnerOf("route-rotate-drop"))
+        assertEquals(originalId, mp.Internal().resolveWrapperRouteScreenViewId("route-rotate-drop"))
+
+        // Late drop against destroyed oldHost must not clear newHost's transferred live entry.
+        mp.Internal().reportWrapperRoute("", "route-rotate-drop", null, oldHost)
+        assertEquals(originalId, mp.Internal().resolveWrapperRouteScreenViewId("route-rotate-drop"))
+
+        // Drop against replacement newHost clears the cached ID even with oldHost still referenced.
+        mp.Internal().reportWrapperRoute("", "route-rotate-drop", null, newHost)
+        assertNull(mp.Internal().resolveWrapperRouteScreenViewId("route-rotate-drop"))
+        assertEquals(
+            AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.UNKNOWN_ROUTE_KEY,
+            mp.Internal().resolveWrapperRouteScreenViewIdResult("route-rotate-drop").status,
+        )
+        assertNotNull(oldHost)
+
+        // 2. Evicted or dropped cache entry is not resurrected when replacement resumes.
+        Mockito.`when`(newHost.isChangingConfigurations).thenReturn(true)
+        mp.Internal().reportWrapperRoute("/cart", "route-evicted", null, newHost)
+        flushFrames()
+        val evictedOriginalId = mp.Internal().resolveWrapperRouteScreenViewId("route-evicted")
+        assertNotNull(evictedOriginalId)
+        appStateManager.onActivityPaused(newHost)
+        appStateManager.onActivityDestroyed(newHost)
+        cacheMap.remove("route-evicted")
+
+        val afterEvictHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(afterEvictHost.taskId).thenReturn(1)
+        Mockito.`when`(afterEvictHost.isChangingConfigurations).thenReturn(false)
+        appStateManager.onActivityCreated(afterEvictHost, Mockito.mock(Bundle::class.java))
+        appStateManager.onActivityResumed(afterEvictHost)
+        flushFrames()
+
+        assertEquals(evictedOriginalId, appStateManager.getBoundScreenViewIdForActivity(afterEvictHost))
+        assertFalse(cacheMap.containsKey("route-evicted"))
+        assertEquals(
+            AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.UNKNOWN_ROUTE_KEY,
+            mp.Internal().resolveWrapperRouteScreenViewIdResult("route-evicted").status,
+        )
+
+        // 3a. Mismatched screenViewId (same owner) is not overwritten on rotation transfer.
+        Mockito.`when`(afterEvictHost.isChangingConfigurations).thenReturn(true)
+        mp.Internal().reportWrapperRoute("/details", "route-mismatch-id", null, afterEvictHost)
+        flushFrames()
+        assertNotNull(mp.Internal().resolveWrapperRouteScreenViewId("route-mismatch-id"))
+        appStateManager.onActivityPaused(afterEvictHost)
+        appStateManager.onActivityDestroyed(afterEvictHost)
+        recordMethod.invoke(autoScreenTracker, "route-mismatch-id", "sv-other-id", afterEvictHost)
+
+        val afterMismatchIdHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(afterMismatchIdHost.taskId).thenReturn(1)
+        Mockito.`when`(afterMismatchIdHost.isChangingConfigurations).thenReturn(false)
+        appStateManager.onActivityCreated(afterMismatchIdHost, Mockito.mock(Bundle::class.java))
+        appStateManager.onActivityResumed(afterMismatchIdHost)
+        flushFrames()
+
+        assertEquals("sv-other-id", cachedScreenViewIdOf("route-mismatch-id"))
+        assertSame(afterEvictHost, cachedOwnerOf("route-mismatch-id"))
+
+        // 3b. Matching screenViewId owned by another live host is not stolen on rotation transfer.
+        val otherLiveHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(otherLiveHost.taskId).thenReturn(2)
+        Mockito.`when`(afterMismatchIdHost.isChangingConfigurations).thenReturn(true)
+        mp.Internal().reportWrapperRoute("/summary", "route-mismatch-owner", null, afterMismatchIdHost)
+        flushFrames()
+        val matchingId = mp.Internal().resolveWrapperRouteScreenViewId("route-mismatch-owner")!!
+        appStateManager.onActivityPaused(afterMismatchIdHost)
+        appStateManager.onActivityDestroyed(afterMismatchIdHost)
+        recordMethod.invoke(autoScreenTracker, "route-mismatch-owner", matchingId, otherLiveHost)
+
+        val afterMismatchOwnerHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(afterMismatchOwnerHost.taskId).thenReturn(1)
+        Mockito.`when`(afterMismatchOwnerHost.isChangingConfigurations).thenReturn(false)
+        appStateManager.onActivityCreated(afterMismatchOwnerHost, Mockito.mock(Bundle::class.java))
+        appStateManager.onActivityResumed(afterMismatchOwnerHost)
+        flushFrames()
+
+        assertEquals(matchingId, cachedScreenViewIdOf("route-mismatch-owner"))
+        assertSame(otherLiveHost, cachedOwnerOf("route-mismatch-owner"))
+
+        // 4. Unchanged route reported on replacement before resume preserves cache entry through handoff.
+        Mockito.`when`(afterMismatchOwnerHost.isChangingConfigurations).thenReturn(true)
+        mp.Internal().reportWrapperRoute("/profile", "route-pre-resume-same", null, afterMismatchOwnerHost)
+        flushFrames()
+        val preResumeId = mp.Internal().resolveWrapperRouteScreenViewId("route-pre-resume-same")!!
+        appStateManager.onActivityPaused(afterMismatchOwnerHost)
+        appStateManager.onActivityDestroyed(afterMismatchOwnerHost)
+
+        val preResumeReplacement = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(preResumeReplacement.taskId).thenReturn(1)
+        Mockito.`when`(preResumeReplacement.isChangingConfigurations).thenReturn(false)
+        appStateManager.onActivityCreated(preResumeReplacement, Mockito.mock(Bundle::class.java))
+        mp.Internal().reportWrapperRoute("/profile", "route-pre-resume-same", null, preResumeReplacement)
+        assertEquals(preResumeId, mp.Internal().resolveWrapperRouteScreenViewId("route-pre-resume-same"))
+        appStateManager.onActivityResumed(preResumeReplacement)
+        flushFrames()
+
+        assertEquals(preResumeId, mp.Internal().resolveWrapperRouteScreenViewId("route-pre-resume-same"))
+        assertSame(preResumeReplacement, cachedOwnerOf("route-pre-resume-same"))
+
+        // 5. Different route reported before replacement resume rejects carry-over, keeps old key owner,
+        // and logs a fresh ID for the new route.
+        Mockito.`when`(preResumeReplacement.isChangingConfigurations).thenReturn(true)
+        mp.Internal().reportWrapperRoute("/old", "route-diff-old", null, preResumeReplacement)
+        flushFrames()
+        val diffOldId = mp.Internal().resolveWrapperRouteScreenViewId("route-diff-old")!!
+        appStateManager.onActivityPaused(preResumeReplacement)
+        appStateManager.onActivityDestroyed(preResumeReplacement)
+
+        val diffReplacement = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(diffReplacement.taskId).thenReturn(1)
+        Mockito.`when`(diffReplacement.isChangingConfigurations).thenReturn(false)
+        appStateManager.onActivityCreated(diffReplacement, Mockito.mock(Bundle::class.java))
+        mp.Internal().reportWrapperRoute("/new", "route-diff-new", null, diffReplacement)
+        appStateManager.onActivityResumed(diffReplacement)
+        flushFrames()
+
+        assertSame(preResumeReplacement, cachedOwnerOf("route-diff-old"))
+        val diffNewId = appStateManager.getBoundScreenViewIdForActivity(diffReplacement)
+        assertNotNull(diffNewId)
+        assertNotEquals(diffOldId, diffNewId)
+        assertEquals(diffNewId, mp.Internal().resolveWrapperRouteScreenViewId("route-diff-new"))
+
+        // 6. Destroyed host reporting a different key before replacement reports the original route
+        // preserves the original cached ID through handoff.
+        Mockito.`when`(diffReplacement.isChangingConfigurations).thenReturn(true)
+        mp.Internal().reportWrapperRoute("/orig", "route-orig-after-change", null, diffReplacement)
+        flushFrames()
+        val origAfterChangeId = mp.Internal().resolveWrapperRouteScreenViewId("route-orig-after-change")!!
+        appStateManager.onActivityPaused(diffReplacement)
+        appStateManager.onActivityDestroyed(diffReplacement)
+        mp.Internal().reportWrapperRoute("/temp", "route-temp-key", null, diffReplacement)
+
+        val restoredOrigReplacement = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(restoredOrigReplacement.taskId).thenReturn(1)
+        Mockito.`when`(restoredOrigReplacement.isChangingConfigurations).thenReturn(false)
+        appStateManager.onActivityCreated(restoredOrigReplacement, Mockito.mock(Bundle::class.java))
+        mp.Internal().reportWrapperRoute("/orig", "route-orig-after-change", null, restoredOrigReplacement)
+        assertEquals(origAfterChangeId, mp.Internal().resolveWrapperRouteScreenViewId("route-orig-after-change"))
+        appStateManager.onActivityResumed(restoredOrigReplacement)
+        flushFrames()
+
+        assertEquals(origAfterChangeId, mp.Internal().resolveWrapperRouteScreenViewId("route-orig-after-change"))
+        assertSame(restoredOrigReplacement, cachedOwnerOf("route-orig-after-change"))
+    }
+
+    @Test
+    fun testDroppedWrapperRouteClearsEntryWithDestroyedOrFinishingOwner() {
+        val destroyedOwner = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(destroyedOwner.taskId).thenReturn(1)
+        Mockito.`when`(destroyedOwner.isChangingConfigurations).thenReturn(false)
+        appStateManager.onActivityResumed(destroyedOwner)
+        mp.Internal().reportWrapperRoute("/dead", "route-dead-owner", null, destroyedOwner)
+        flushFrames()
+        val deadOwnerId = mp.Internal().resolveWrapperRouteScreenViewId("route-dead-owner")
+        assertNotNull(deadOwnerId)
+        appStateManager.onActivityPaused(destroyedOwner)
+        appStateManager.onActivityDestroyed(destroyedOwner)
+
+        // Ignored hostless report keeps a destroyed owner's cached ID intact.
+        mp.Internal().reportWrapperRoute("/ignored", "route-dead-owner", null, null)
+        assertEquals(deadOwnerId, mp.Internal().resolveWrapperRouteScreenViewId("route-dead-owner"))
+
+        val inactiveHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(inactiveHost.taskId).thenReturn(4)
+        // Ignored nonblank report from an inactive host keeps a destroyed owner's cached ID intact.
+        mp.Internal().reportWrapperRoute("/ignored", "route-dead-owner", null, inactiveHost)
+        assertEquals(deadOwnerId, mp.Internal().resolveWrapperRouteScreenViewId("route-dead-owner"))
+
+        val otherHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(otherHost.taskId).thenReturn(2)
+        appStateManager.onActivityResumed(otherHost)
+        mp.Internal().reportWrapperRoute("", "route-dead-owner", null, otherHost)
+        assertNull(mp.Internal().resolveWrapperRouteScreenViewId("route-dead-owner"))
+        assertEquals(
+            AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.UNKNOWN_ROUTE_KEY,
+            mp.Internal().resolveWrapperRouteScreenViewIdResult("route-dead-owner").status,
+        )
+        assertNotNull(destroyedOwner)
+
+        val finishingOwner = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(finishingOwner.taskId).thenReturn(3)
+        appStateManager.onActivityPaused(otherHost)
+        appStateManager.onActivityResumed(finishingOwner)
+        mp.Internal().reportWrapperRoute("/finishing", "route-finishing-owner", null, finishingOwner)
+        flushFrames()
+        val finishingId = mp.Internal().resolveWrapperRouteScreenViewId("route-finishing-owner")
+        assertNotNull(finishingId)
+        Mockito.`when`(finishingOwner.isFinishing).thenReturn(true)
+        // Ignored hostless report keeps a finishing owner's cached ID intact.
+        mp.Internal().reportWrapperRoute("/ignored", "route-finishing-owner", null, null)
+        assertEquals(finishingId, mp.Internal().resolveWrapperRouteScreenViewId("route-finishing-owner"))
+        // Ignored nonblank report from an inactive host keeps a finishing owner's cached ID intact.
+        mp.Internal().reportWrapperRoute("/ignored", "route-finishing-owner", null, otherHost)
+        assertEquals(finishingId, mp.Internal().resolveWrapperRouteScreenViewId("route-finishing-owner"))
+        mp.Internal().reportWrapperRoute("", "route-finishing-owner", null, otherHost)
+        assertNull(mp.Internal().resolveWrapperRouteScreenViewId("route-finishing-owner"))
+        assertEquals(
+            AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.UNKNOWN_ROUTE_KEY,
+            mp.Internal().resolveWrapperRouteScreenViewIdResult("route-finishing-owner").status,
+        )
+        assertNotNull(finishingOwner)
     }
 
     @Test

@@ -942,6 +942,7 @@ class RoktKit :
             -> null
             com.mparticle.internal.AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.FALLBACK_ALLOWED ->
                 fallbackScreenViewId
+            else -> fallbackScreenViewId
         }
     }
 

@@ -1612,7 +1612,47 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         }
     }
 
-    private fun removeWrapperRouteScreenViewIdForHostLocked(routeKey: String?, ownerHost: Activity?) {
+    private fun transferWrapperRouteScreenViewIdOwnerLocked(routeKey: String?, screenViewId: String?, fromHost: Activity?, toHost: Activity) {
+        if (routeKey.isNullOrBlank() || screenViewId.isNullOrBlank()) {
+            return
+        }
+        val cached = wrapperRouteScreenViewIds[routeKey] ?: return
+        if (cached.screenViewId != screenViewId || cached.sessionId != currentActiveSessionId()) {
+            return
+        }
+        val cachedOwner = cached.ownerHostRef?.get()
+        val ownerTransferAllowed = cachedOwner == null ||
+            cachedOwner === fromHost ||
+            cachedOwner === toHost ||
+            cachedOwner.isFinishing ||
+            isActivityDestroyedNoPruneLocked(cachedOwner)
+        if (!ownerTransferAllowed) {
+            return
+        }
+        if (cachedOwner !== toHost) {
+            wrapperRouteScreenViewIds[routeKey] = WrapperRouteScreenViewId(
+                screenViewId = cached.screenViewId,
+                sessionId = cached.sessionId,
+                ownerHostRef = WeakReference(toHost),
+            )
+        }
+    }
+
+    private fun isPendingConfigChangeOwnerLocked(cachedOwner: Activity, routeKey: String, screenViewId: String): Boolean {
+        val pending = pendingConfigChangeWrapperRoute ?: return false
+        val elapsed = nowMs - pending.capturedAtMs
+        return !cachedOwner.isFinishing &&
+            elapsed in 0L..CONFIG_CHANGE_TTL_MS &&
+            pending.sourceActivityRef?.get() === cachedOwner &&
+            pending.lastEmittedRouteKey == routeKey &&
+            pending.lastEmittedScreenViewId == screenViewId
+    }
+
+    private fun removeWrapperRouteScreenViewIdForHostLocked(
+        routeKey: String?,
+        ownerHost: Activity?,
+        allowStaleForeignOwnerRemoval: Boolean = false,
+    ) {
         if (routeKey.isNullOrBlank()) {
             return
         }
@@ -1620,7 +1660,13 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         if (cached != null) {
             val cachedOwner = cached.ownerHostRef?.get()
             if (cachedOwner != null && cachedOwner !== ownerHost) {
-                return
+                if (!allowStaleForeignOwnerRemoval || ownerHost == null) {
+                    return
+                }
+                val ownerLive = !cachedOwner.isFinishing && !isActivityDestroyedNoPruneLocked(cachedOwner)
+                if (ownerLive || isPendingConfigChangeOwnerLocked(cachedOwner, routeKey, cached.screenViewId)) {
+                    return
+                }
             }
             wrapperRouteScreenViewIds.remove(routeKey)
         }
@@ -2653,6 +2699,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                                 pendingWrapper.routeKey != pendingWrapper.lastEmittedRouteKey ||
                                 pendingWrapper.screenName != pendingWrapper.lastEmittedScreenName
                         }
+                        val transferredFromPending = existingForReplacement == null || existingForReplacement.lastEmittedScreenViewId == null
                         val transferred = if (existingForReplacement != null) {
                             if (existingForReplacement.lastEmittedScreenViewId == null) {
                                 existingForReplacement.lastEmittedRouteKey = pendingWrapper.lastEmittedRouteKey
@@ -2695,6 +2742,14 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                             transferred.lastEmittedScreenName == transferred.screenName
                         ) {
                             pendingConfigChangeVisit = null
+                            if (transferredFromPending) {
+                                transferWrapperRouteScreenViewIdOwnerLocked(
+                                    routeKey = transferred.lastEmittedRouteKey,
+                                    screenViewId = transferred.lastEmittedScreenViewId,
+                                    fromHost = pendingWrapper.sourceActivityRef?.get(),
+                                    toHost = activity,
+                                )
+                            }
                             appStateManager.carryOverConfigChangeScreenViewId(activity, configChange.screenViewId)
                             putAutoLoggedVisitLocked(
                                 AutoActivityVisit(
@@ -3519,7 +3574,13 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             return
         }
         if (screenName.isNullOrBlank() || screenName.length > Constants.LIMIT_ATTR_KEY || configManager.optedOut) {
-            synchronized(this) { removeWrapperRouteScreenViewIdForHostLocked(routeKey, hostActivity) }
+            synchronized(this) {
+                removeWrapperRouteScreenViewIdForHostLocked(
+                    routeKey,
+                    hostActivity,
+                    allowStaleForeignOwnerRemoval = screenName.isNullOrBlank(),
+                )
+            }
             return
         }
         val attrsCopy = attributes?.takeIf { it.isNotEmpty() }?.let { HashMap(it) }
