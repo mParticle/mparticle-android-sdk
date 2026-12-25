@@ -56,9 +56,17 @@
 -keep,allowshrinking class com.mparticle.MParticle$Internal {
     public void reportWrapperRoute(java.lang.String, java.lang.String, java.util.Map, android.app.Activity);
     public java.lang.String resolveWrapperRouteScreenViewId(java.lang.String);
+    public com.mparticle.internal.AutoScreenTracker$WrapperRouteScreenViewIdResult resolveWrapperRouteScreenViewIdResult(java.lang.String);
     public boolean isAutoScreenTrackingActive();
     public void addAutoScreenEnabledListener(com.mparticle.MParticle$AutoScreenEnabledListener);
     public void removeAutoScreenEnabledListener(com.mparticle.MParticle$AutoScreenEnabledListener);
+}
+-keep,allowshrinking class com.mparticle.internal.AutoScreenTracker$WrapperRouteScreenViewIdResult {
+    public com.mparticle.internal.AutoScreenTracker$WrapperRouteScreenViewIdResult$Status getStatus();
+    public java.lang.String getScreenViewId();
+}
+-keep,allowshrinking enum com.mparticle.internal.AutoScreenTracker$WrapperRouteScreenViewIdResult$Status {
+    *;
 }
 -keep,allowshrinking interface com.mparticle.MParticle$AutoScreenEnabledListener {
     public void onAutoScreenEnabledChanged(boolean);

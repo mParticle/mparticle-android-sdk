@@ -85,6 +85,8 @@
 -keep class com.mparticle.MPEvent$* { *; }
 -keep class com.mparticle.MParticle { *; }
 -keep class com.mparticle.MParticle$Internal { *; }
+-keep class com.mparticle.internal.AutoScreenTracker$WrapperRouteScreenViewIdResult { *; }
+-keep enum com.mparticle.internal.AutoScreenTracker$WrapperRouteScreenViewIdResult$Status { *; }
 -keep class com.mparticle.internal.ConfigManager {
     public com.mparticle.networking.NetworkOptions getNetworkOptions();
     public boolean hasDeviceConsentOverride();

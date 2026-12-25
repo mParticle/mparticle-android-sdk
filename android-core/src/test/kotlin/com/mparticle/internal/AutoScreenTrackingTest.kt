@@ -6368,6 +6368,165 @@ class AutoScreenTrackingTest {
     }
 
     @Test
+    fun testResolveWrapperRouteScreenViewIdResultDistinguishesOutcomes() {
+        val hostActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(hostActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(hostActivity)
+
+        mp.Internal().reportWrapperRoute("/screen-a", "route-known", null, hostActivity)
+        val knownResult = mp.Internal().resolveWrapperRouteScreenViewIdResult("route-known")
+        assertEquals(AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.RESOLVED, knownResult.status)
+        assertNotNull(knownResult.screenViewId)
+
+        // 1. Unknown routeKey with AutoLogPageView on (no manual log, not opted out) -> UNKNOWN_ROUTE_KEY.
+        val unknownResult = mp.Internal().resolveWrapperRouteScreenViewIdResult("route-unknown")
+        assertEquals(AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.UNKNOWN_ROUTE_KEY, unknownResult.status)
+        assertNull(unknownResult.screenViewId)
+
+        // 2. Blank / null routeKey -> FALLBACK_ALLOWED.
+        assertEquals(
+            AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.FALLBACK_ALLOWED,
+            mp.Internal().resolveWrapperRouteScreenViewIdResult(null).status,
+        )
+        assertEquals(
+            AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.FALLBACK_ALLOWED,
+            mp.Internal().resolveWrapperRouteScreenViewIdResult("   ").status,
+        )
+
+        // 3. Unknown routeKey with AutoLogPageView off -> FALLBACK_ALLOWED.
+        autoLogPageViewEnabled = false
+        assertEquals(
+            AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.FALLBACK_ALLOWED,
+            mp.Internal().resolveWrapperRouteScreenViewIdResult("route-unknown").status,
+        )
+        autoLogPageViewEnabled = true
+
+        // 4. Opted out -> OPTED_OUT.
+        configOptedOut = true
+        assertEquals(
+            AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.OPTED_OUT,
+            mp.Internal().resolveWrapperRouteScreenViewIdResult("route-known").status,
+        )
+        assertEquals(
+            AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.OPTED_OUT,
+            mp.Internal().resolveWrapperRouteScreenViewIdResult("route-unknown").status,
+        )
+        configOptedOut = false
+
+        // 5. Stale session routeKey -> UNKNOWN_ROUTE_KEY.
+        appStateManager.endSession()
+        appStateManager.startSession()
+        assertEquals(
+            AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.UNKNOWN_ROUTE_KEY,
+            mp.Internal().resolveWrapperRouteScreenViewIdResult("route-known").status,
+        )
+
+        // 6. Unknown routeKey after manual logScreen -> FALLBACK_ALLOWED.
+        mp.logScreen("ManualScreen")
+        assertEquals(
+            AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.FALLBACK_ALLOWED,
+            mp.Internal().resolveWrapperRouteScreenViewIdResult("route-unknown").status,
+        )
+    }
+
+    @Test
+    fun testDroppedWrapperRouteReportClearsCachedScreenViewId() {
+        val hostActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(hostActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(hostActivity)
+
+        // Drop due to Compose exclusion (blocked host).
+        mp.Internal().reportWrapperRoute("/home", "route-blocked", null, hostActivity)
+        assertNotNull(mp.Internal().resolveWrapperRouteScreenViewId("route-blocked"))
+        val exclusion = Any()
+        autoScreenTracker.onComposeScreenExcluded(hostActivity, exclusion, null)
+        mp.Internal().reportWrapperRoute("/home-blocked", "route-blocked", null, hostActivity)
+        autoScreenTracker.onComposeScreenExclusionReleased(hostActivity, exclusion)
+        assertNull(mp.Internal().resolveWrapperRouteScreenViewId("route-blocked"))
+        assertEquals(
+            AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.UNKNOWN_ROUTE_KEY,
+            mp.Internal().resolveWrapperRouteScreenViewIdResult("route-blocked").status,
+        )
+
+        // Drop due to blank screenName.
+        mp.Internal().reportWrapperRoute("/cart", "route-blank-name", null, hostActivity)
+        assertNotNull(mp.Internal().resolveWrapperRouteScreenViewId("route-blank-name"))
+        mp.Internal().reportWrapperRoute("", "route-blank-name", null, hostActivity)
+        assertNull(mp.Internal().resolveWrapperRouteScreenViewId("route-blank-name"))
+
+        // Drop due to opted-out state.
+        mp.Internal().reportWrapperRoute("/profile", "route-optout-drop", null, hostActivity)
+        assertNotNull(mp.Internal().resolveWrapperRouteScreenViewId("route-optout-drop"))
+        configOptedOut = true
+        mp.Internal().reportWrapperRoute("/profile-2", "route-optout-drop", null, hostActivity)
+        configOptedOut = false
+        assertNull(mp.Internal().resolveWrapperRouteScreenViewId("route-optout-drop"))
+
+        // Drop due to null hostActivity via SPI: preserves a key owned by a live host, and clears an unowned key.
+        mp.Internal().reportWrapperRoute("/orders", "route-null-host", null, hostActivity)
+        assertNotNull(mp.Internal().resolveWrapperRouteScreenViewId("route-null-host"))
+        mp.Internal().reportWrapperRoute("/orders-2", "route-null-host", null, null)
+        assertNotNull(mp.Internal().resolveWrapperRouteScreenViewId("route-null-host"))
+        val recordMethod = AutoScreenTracker::class.java.getDeclaredMethod(
+            "recordWrapperRouteScreenViewIdLocked",
+            String::class.java,
+            String::class.java,
+            android.app.Activity::class.java,
+        )
+        recordMethod.isAccessible = true
+        recordMethod.invoke(autoScreenTracker, "route-null-unowned", "sv-unowned", null)
+        assertEquals("sv-unowned", mp.Internal().resolveWrapperRouteScreenViewId("route-null-unowned"))
+        mp.Internal().reportWrapperRoute("/orders-3", "route-null-unowned", null, null)
+        assertNull(mp.Internal().resolveWrapperRouteScreenViewId("route-null-unowned"))
+
+        // Inactive other host reporting an earlier routeKey owned by the visible host (after A emits X then Y)
+        // must not erase A's cached ID for X.
+        val otherHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(otherHost.taskId).thenReturn(2)
+        mp.Internal().reportWrapperRoute("/visible-x", "route-shared-x", null, hostActivity)
+        val ownerIdX = mp.Internal().resolveWrapperRouteScreenViewId("route-shared-x")
+        assertNotNull(ownerIdX)
+        mp.Internal().reportWrapperRoute("/visible-y", "route-shared-y", null, hostActivity)
+        mp.Internal().reportWrapperRoute("/other-host-drop", "route-shared-x", null, otherHost)
+        assertEquals(ownerIdX, mp.Internal().resolveWrapperRouteScreenViewId("route-shared-x"))
+
+        // Drop due to blank screenName clears both cache and duplicate state so the next valid report re-emits.
+        mp.Internal().reportWrapperRoute("/cart", "route-blank-name", null, hostActivity)
+        assertNotNull(mp.Internal().resolveWrapperRouteScreenViewId("route-blank-name"))
+        mp.Internal().reportWrapperRoute("", "route-blank-name", null, hostActivity)
+        assertNull(mp.Internal().resolveWrapperRouteScreenViewId("route-blank-name"))
+        mp.Internal().reportWrapperRoute("/cart", "route-blank-name", null, hostActivity)
+        assertNotNull(mp.Internal().resolveWrapperRouteScreenViewId("route-blank-name"))
+
+        // Drop due to finishing hostActivity.
+        mp.Internal().reportWrapperRoute("/checkout", "route-finishing", null, hostActivity)
+        assertNotNull(mp.Internal().resolveWrapperRouteScreenViewId("route-finishing"))
+        Mockito.`when`(hostActivity.isFinishing).thenReturn(true)
+        mp.Internal().reportWrapperRoute("/checkout-2", "route-finishing", null, hostActivity)
+        Mockito.`when`(hostActivity.isFinishing).thenReturn(false)
+        assertNull(mp.Internal().resolveWrapperRouteScreenViewId("route-finishing"))
+
+        // Drop due to AutoLogPageView disabled; stays cleared when re-enabled.
+        mp.Internal().reportWrapperRoute("/settings", "route-flag-off-drop", null, hostActivity)
+        assertNotNull(mp.Internal().resolveWrapperRouteScreenViewId("route-flag-off-drop"))
+        autoLogPageViewEnabled = false
+        mp.Internal().reportWrapperRoute("/settings-2", "route-flag-off-drop", null, hostActivity)
+        autoLogPageViewEnabled = true
+        assertNull(mp.Internal().resolveWrapperRouteScreenViewId("route-flag-off-drop"))
+
+        // Drop due to manual log latch: verify the cache entry itself is removed (not just masked by the latch).
+        mp.Internal().reportWrapperRoute("/account", "route-manual-drop", null, hostActivity)
+        assertNotNull(mp.Internal().resolveWrapperRouteScreenViewId("route-manual-drop"))
+        mp.logScreen("ManualScreen")
+        mp.Internal().reportWrapperRoute("/account-2", "route-manual-drop", null, hostActivity)
+        val cacheField = AutoScreenTracker::class.java.getDeclaredField("wrapperRouteScreenViewIds")
+        cacheField.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val cacheMap = cacheField.get(autoScreenTracker) as Map<String, *>
+        assertFalse(cacheMap.containsKey("route-manual-drop"))
+    }
+
+    @Test
     fun testAutoScreenEnabledListenerNotifiesOnConfigOptOutAndManualLatchChanges() {
         val hostActivity = Mockito.mock(SampleMainActivity::class.java)
         Mockito.`when`(hostActivity.taskId).thenReturn(1)

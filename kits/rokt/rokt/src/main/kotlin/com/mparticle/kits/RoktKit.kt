@@ -581,8 +581,10 @@ class RoktKit :
                 val capturedScreenViewId = currentCapturedScreenViewId()
                 val resolvedScreenViewId = if (capturedScreenViewId != null) {
                     if (isScreenViewIdSnapshotValid(capturedScreenViewId)) {
-                        resolveWrapperRouteScreenViewId(capturedScreenViewId.routeKey)
-                            ?: capturedScreenViewId.value
+                        resolveWrapperRouteScreenViewId(
+                            capturedScreenViewId.routeKey,
+                            capturedScreenViewId.value,
+                        )
                     } else {
                         null
                     }
@@ -918,17 +920,28 @@ class RoktKit :
         null
     }
 
-    internal fun resolveWrapperRouteScreenViewId(routeKey: String?): String? {
+    internal fun resolveWrapperRouteScreenViewId(routeKey: String?, fallbackScreenViewId: String? = null): String? {
         if (routeKey.isNullOrBlank()) {
-            return null
+            return fallbackScreenViewId
         }
-        return try {
-            MParticle.getInstance()
-                ?.Internal()
-                ?.resolveWrapperRouteScreenViewId(routeKey)
-                ?.takeIf { it.isNotBlank() }
+        val internal = try {
+            MParticle.getInstance()?.Internal()
         } catch (_: Throwable) {
-            null
+            return fallbackScreenViewId
+        } ?: return fallbackScreenViewId
+        val resolution = try {
+            internal.resolveWrapperRouteScreenViewIdResult(routeKey)
+        } catch (_: Throwable) {
+            return fallbackScreenViewId
+        } ?: return fallbackScreenViewId
+        return when (resolution.status) {
+            com.mparticle.internal.AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.RESOLVED ->
+                resolution.screenViewId?.takeIf { it.isNotBlank() }
+            com.mparticle.internal.AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.UNKNOWN_ROUTE_KEY,
+            com.mparticle.internal.AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.OPTED_OUT,
+            -> null
+            com.mparticle.internal.AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.FALLBACK_ALLOWED ->
+                fallbackScreenViewId
         }
     }
 

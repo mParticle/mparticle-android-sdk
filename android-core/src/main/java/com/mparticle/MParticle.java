@@ -2226,9 +2226,9 @@ public class MParticle {
                 @Nullable String screenName,
                 @Nullable String routeKey,
                 @Nullable Map<String, String> attributes,
-                @NonNull Activity hostActivity
+                @Nullable Activity hostActivity
         ) {
-            if (hostActivity != null && mAutoScreenTracker != null) {
+            if (mAutoScreenTracker != null) {
                 mAutoScreenTracker.onWrapperRouteReported(screenName, routeKey, attributes, hostActivity);
             }
         }
@@ -2240,6 +2240,18 @@ public class MParticle {
                 return null;
             }
             return mAutoScreenTracker.resolveWrapperRouteScreenViewId(routeKey);
+        }
+
+        @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+        @NonNull
+        public AutoScreenTracker.WrapperRouteScreenViewIdResult resolveWrapperRouteScreenViewIdResult(@Nullable String routeKey) {
+            if (mAutoScreenTracker == null) {
+                return new AutoScreenTracker.WrapperRouteScreenViewIdResult(
+                        AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.FALLBACK_ALLOWED,
+                        null
+                );
+            }
+            return mAutoScreenTracker.resolveWrapperRouteScreenViewIdResult(routeKey);
         }
 
         @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)

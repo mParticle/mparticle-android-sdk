@@ -180,7 +180,18 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         var suppressedByExcludedNavRoute: Boolean = false,
     )
 
-    private class WrapperRouteScreenViewId(val screenViewId: String, val sessionId: String?)
+    private class WrapperRouteScreenViewId(val screenViewId: String, val sessionId: String?, val ownerHostRef: WeakReference<Activity>? = null)
+
+    @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+    data class WrapperRouteScreenViewIdResult(val status: Status, val screenViewId: String? = null) {
+        @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+        enum class Status {
+            RESOLVED,
+            UNKNOWN_ROUTE_KEY,
+            FALLBACK_ALLOWED,
+            OPTED_OUT,
+        }
+    }
 
     private class PendingConfigChangeWrapperRoute(
         val activityClassName: String,
@@ -1585,34 +1596,67 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         }
     }
 
-    private fun recordWrapperRouteScreenViewIdLocked(routeKey: String?, screenViewId: String) {
+    private fun recordWrapperRouteScreenViewIdLocked(routeKey: String?, screenViewId: String, ownerHost: Activity? = null) {
         if (routeKey.isNullOrBlank() || screenViewId.isBlank()) {
             return
         }
         wrapperRouteScreenViewIds.remove(routeKey)
-        wrapperRouteScreenViewIds[routeKey] = WrapperRouteScreenViewId(screenViewId, currentActiveSessionId())
+        wrapperRouteScreenViewIds[routeKey] = WrapperRouteScreenViewId(
+            screenViewId = screenViewId,
+            sessionId = currentActiveSessionId(),
+            ownerHostRef = ownerHost?.let { WeakReference(it) },
+        )
         while (wrapperRouteScreenViewIds.size > MAX_WRAPPER_ROUTE_SCREEN_VIEW_IDS) {
             val oldestKey = wrapperRouteScreenViewIds.entries.iterator().next().key
             wrapperRouteScreenViewIds.remove(oldestKey)
         }
     }
 
-    fun resolveWrapperRouteScreenViewId(routeKey: String?): String? {
+    private fun removeWrapperRouteScreenViewIdForHostLocked(routeKey: String?, ownerHost: Activity?) {
         if (routeKey.isNullOrBlank()) {
-            return null
+            return
+        }
+        val cached = wrapperRouteScreenViewIds[routeKey]
+        if (cached != null) {
+            val cachedOwner = cached.ownerHostRef?.get()
+            if (cachedOwner != null && cachedOwner !== ownerHost) {
+                return
+            }
+            wrapperRouteScreenViewIds.remove(routeKey)
+        }
+        if (ownerHost != null) {
+            for (route in wrapperHostRoutes) {
+                if (route.activityRef.get() === ownerHost && route.lastEmittedRouteKey == routeKey) {
+                    route.lastEmittedRouteKey = null
+                    route.lastEmittedScreenName = null
+                    route.lastEmittedScreenViewId = null
+                }
+            }
+        }
+    }
+
+    fun resolveWrapperRouteScreenViewIdResult(routeKey: String?): WrapperRouteScreenViewIdResult {
+        if (routeKey.isNullOrBlank()) {
+            return WrapperRouteScreenViewIdResult(WrapperRouteScreenViewIdResult.Status.FALLBACK_ALLOWED)
         }
         return synchronized(this) {
             ensureManualLatchSynced()
-            if (configManager.optedOut || !isTrackingPermitted() || manualScreenLoggingDetected) {
-                return@synchronized null
+            if (configManager.optedOut) {
+                return@synchronized WrapperRouteScreenViewIdResult(WrapperRouteScreenViewIdResult.Status.OPTED_OUT)
             }
-            val entry = wrapperRouteScreenViewIds[routeKey] ?: return@synchronized null
+            if (!isTrackingPermitted() || manualScreenLoggingDetected) {
+                return@synchronized WrapperRouteScreenViewIdResult(WrapperRouteScreenViewIdResult.Status.FALLBACK_ALLOWED)
+            }
+            val entry = wrapperRouteScreenViewIds[routeKey]
+                ?: return@synchronized WrapperRouteScreenViewIdResult(WrapperRouteScreenViewIdResult.Status.UNKNOWN_ROUTE_KEY)
             if (entry.sessionId != currentActiveSessionId()) {
-                return@synchronized null
+                return@synchronized WrapperRouteScreenViewIdResult(WrapperRouteScreenViewIdResult.Status.UNKNOWN_ROUTE_KEY)
             }
-            entry.screenViewId
+            WrapperRouteScreenViewIdResult(WrapperRouteScreenViewIdResult.Status.RESOLVED, entry.screenViewId)
         }
     }
+
+    fun resolveWrapperRouteScreenViewId(routeKey: String?): String? = resolveWrapperRouteScreenViewIdResult(routeKey).screenViewId
 
     private fun isWrapperHostActivityExcludedLocked(activity: Activity): Boolean =
         appStateManager.isOverlayOrNestedOverlayForAutoTracking(activity) ||
@@ -3342,10 +3386,12 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     wrapperRoute.suppressedByExcludedNavRoute = false
                     clearPendingConfigChangeForActivityLocked(candidate)
                     if (isWrapperActivityBlockedLocked(candidate)) {
+                        removeWrapperRouteScreenViewIdForHostLocked(wrapperRoute.routeKey, candidate)
                         return@synchronized null
                     }
                     if (AutoScreenSkipList.isRouteExcluded(wrapperRoute.screenName)) {
                         clearAutoBoundVisitLocked(candidate)
+                        removeWrapperRouteScreenViewIdForHostLocked(wrapperRoute.routeKey, candidate)
                         return@synchronized null
                     }
                     val liveBoundId = appStateManager.getBoundScreenViewIdForActivity(candidate)
@@ -3462,16 +3508,18 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
     }
 
     fun onWrapperRouteReported(screenName: String?, routeKey: String?, attributes: Map<String, String>?, hostActivity: Activity?) {
-        if (hostActivity == null) {
-            Logger.debug("Ignoring wrapper route report: host Activity is required.")
-            return
-        }
         val mainLooper = Looper.getMainLooper()
         if (mainLooper != null && Looper.myLooper() != mainLooper) {
             Logger.debug("Ignoring wrapper route report: must be called on the main thread.")
             return
         }
+        if (hostActivity == null) {
+            Logger.debug("Ignoring wrapper route report: host Activity is required.")
+            synchronized(this) { removeWrapperRouteScreenViewIdForHostLocked(routeKey, null) }
+            return
+        }
         if (screenName.isNullOrBlank() || screenName.length > Constants.LIMIT_ATTR_KEY || configManager.optedOut) {
+            synchronized(this) { removeWrapperRouteScreenViewIdForHostLocked(routeKey, hostActivity) }
             return
         }
         val attrsCopy = attributes?.takeIf { it.isNotEmpty() }?.let { HashMap(it) }
@@ -3483,10 +3531,12 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         val emission: WrapperRouteEmission? = synchronized(this) {
             ensureManualLatchSynced()
             if (configManager.optedOut) {
+                removeWrapperRouteScreenViewIdForHostLocked(routeKey, targetHost)
                 return@synchronized null
             }
             pruneWrapperHostRoutesLocked()
             if (!isLiveWrapperCandidateLocked(targetHost)) {
+                var preservedForConfigChange = false
                 if (
                     !targetHost.isFinishing &&
                     isActivityDestroyedNoPruneLocked(targetHost) &&
@@ -3500,17 +3550,23 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                         pendingWrapper.taskId == targetHost.taskId &&
                         (nowMs - pendingWrapper.capturedAtMs) in 0L..CONFIG_CHANGE_TTL_MS
                     ) {
-                        pendingWrapper.routeChangedDuringConfigChange =
+                        val routeChanged =
                             pendingWrapper.lastEmittedRouteKey != routeKey ||
-                            pendingWrapper.lastEmittedScreenName != screenName
+                                pendingWrapper.lastEmittedScreenName != screenName
+                        pendingWrapper.routeChangedDuringConfigChange = routeChanged
                         pendingWrapper.screenName = screenName
                         pendingWrapper.routeKey = routeKey
                         pendingWrapper.attributes = attributes
+                        preservedForConfigChange = !routeChanged
                     }
+                }
+                if (!preservedForConfigChange) {
+                    removeWrapperRouteScreenViewIdForHostLocked(routeKey, targetHost)
                 }
                 return@synchronized null
             }
             if (isWrapperActivityBlockedLocked(targetHost)) {
+                removeWrapperRouteScreenViewIdForHostLocked(routeKey, targetHost)
                 return@synchronized null
             }
             if (pendingWrapperMissingRouteHostRef?.get() === targetHost) {
@@ -3538,12 +3594,27 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             }
             val entry = putOrUpdateWrapperHostRouteLocked(targetHost, screenName, routeKey, attributes)
             if (awaitingLateBridgeCarryOver) {
+                removeWrapperRouteScreenViewIdForHostLocked(routeKey, targetHost)
                 return@synchronized null
             }
             if (activeActivity !== targetHost) {
+                val unchangedRoute =
+                    entry.lastEmittedRouteKey == routeKey &&
+                        entry.lastEmittedScreenName == screenName &&
+                        entry.lastEmittedScreenViewId != null
+                if (!unchangedRoute) {
+                    removeWrapperRouteScreenViewIdForHostLocked(routeKey, targetHost)
+                }
                 return@synchronized null
             }
             if (!isTrackingPermitted()) {
+                val unchangedRoute =
+                    entry.lastEmittedRouteKey == routeKey &&
+                        entry.lastEmittedScreenName == screenName &&
+                        entry.lastEmittedScreenViewId != null
+                if (!unchangedRoute) {
+                    removeWrapperRouteScreenViewIdForHostLocked(routeKey, targetHost)
+                }
                 return@synchronized null
             }
             if (manualScreenLoggingDetected) {
@@ -3551,10 +3622,12 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     wrapperManualLatchWarningLogged = true
                     shouldLogManualLatchWarning = true
                 }
+                removeWrapperRouteScreenViewIdForHostLocked(routeKey, targetHost)
                 return@synchronized null
             }
             if (AutoScreenSkipList.isRouteExcluded(screenName)) {
                 clearAutoBoundVisitLocked(targetHost)
+                removeWrapperRouteScreenViewIdForHostLocked(routeKey, targetHost)
                 return@synchronized null
             }
             val liveBoundId = appStateManager.getBoundScreenViewIdForActivity(targetHost)
@@ -3582,8 +3655,13 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
     }
 
     private fun emitWrapperRoute(emission: WrapperRouteEmission) {
-        val targetActivity = emission.entry.activityRef.get() ?: return
+        val targetActivity = emission.entry.activityRef.get()
+        if (targetActivity == null) {
+            synchronized(this) { removeWrapperRouteScreenViewIdForHostLocked(emission.routeKey, null) }
+            return
+        }
         if (targetActivity.isFinishing || synchronized(this) { isActivityDestroyedLocked(targetActivity) }) {
+            synchronized(this) { removeWrapperRouteScreenViewIdForHostLocked(emission.routeKey, targetActivity) }
             return
         }
         val screenViewId = logWrapperScreenEvent(
@@ -3591,7 +3669,11 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             adoptPending = emission.adoptPending,
             customAttributes = emission.attributes,
             targetActivity = targetActivity,
-        ) ?: return
+        )
+        if (screenViewId == null) {
+            synchronized(this) { removeWrapperRouteScreenViewIdForHostLocked(emission.routeKey, targetActivity) }
+            return
+        }
         synchronized(this) {
             if (
                 wrapperHostRoutes.any { it === emission.entry } &&
@@ -3601,7 +3683,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 emission.entry.lastEmittedRouteKey = emission.routeKey
                 emission.entry.lastEmittedScreenName = emission.screenName
                 emission.entry.lastEmittedScreenViewId = screenViewId
-                recordWrapperRouteScreenViewIdLocked(emission.routeKey, screenViewId)
+                recordWrapperRouteScreenViewIdLocked(emission.routeKey, screenViewId, targetActivity)
                 putAutoLoggedVisitLocked(
                     AutoActivityVisit(
                         WeakReference(targetActivity),
@@ -3611,6 +3693,15 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                         0,
                     ),
                 )
+            } else {
+                val supersededByNewerEmissionForSameKey =
+                    wrapperHostRoutes.any { it === emission.entry } &&
+                        emission.entry.lastEmittedRouteKey == emission.routeKey &&
+                        emission.entry.lastEmittedScreenViewId != null &&
+                        emission.entry.lastEmittedScreenViewId != screenViewId
+                if (!supersededByNewerEmissionForSameKey) {
+                    removeWrapperRouteScreenViewIdForHostLocked(emission.routeKey, targetActivity)
+                }
             }
         }
     }
