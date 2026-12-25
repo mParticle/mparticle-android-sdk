@@ -7566,6 +7566,498 @@ class AutoScreenTrackingTest {
     }
 
     @Test
+    fun testWrapperRouteRotationSuppressedDestinationDoesNotReplayWrapperRoute() {
+        val oldHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(oldHost.taskId).thenReturn(41)
+        Mockito.`when`(oldHost.isChangingConfigurations).thenReturn(true)
+
+        val oldController = Mockito.mock(NavController::class.java)
+        Mockito.`when`(oldController.context).thenReturn(oldHost)
+        val oldDest = Mockito.mock(NavDestination::class.java)
+        Mockito.`when`(oldDest.route).thenReturn("cart")
+        val oldLifecycle = Mockito.mock(Lifecycle::class.java)
+        Mockito.`when`(oldLifecycle.currentState).thenReturn(Lifecycle.State.RESUMED)
+        val oldEntry = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(oldEntry.id).thenReturn("entry-suppressed-rot-1")
+        val oldOwner: LifecycleOwner = oldEntry
+        Mockito.`when`(oldOwner.lifecycle).thenReturn(oldLifecycle)
+        Mockito.`when`(oldController.currentDestination).thenReturn(oldDest)
+        Mockito.`when`(oldController.currentBackStackEntry).thenReturn(oldEntry)
+
+        appStateManager.onActivityResumed(oldHost)
+        mp.Internal().reportWrapperRoute("/cached-wrapper", "/cached-wrapper", null, oldHost)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+
+        NavigationScreenBridge.track(oldController)
+        try {
+            mp.Internal().logScreenFromBridge(MPEvent.Builder("BridgeCartSuppressed").build())
+            flushFrames()
+            assertEquals(2, capturedScreenMessages().size)
+
+            appStateManager.onActivityPaused(oldHost)
+            appStateManager.onActivityDestroyed(oldHost)
+            NavigationScreenBridge.untrack(oldController)
+
+            AutoScreenSkipList.excludeRoutes("excluded_dest")
+            val newHost = Mockito.mock(SampleMainActivity::class.java)
+            Mockito.`when`(newHost.taskId).thenReturn(41)
+            Mockito.`when`(newHost.isChangingConfigurations).thenReturn(false)
+
+            val newController = Mockito.mock(NavController::class.java)
+            Mockito.`when`(newController.context).thenReturn(newHost)
+            val newDest = Mockito.mock(NavDestination::class.java)
+            Mockito.`when`(newDest.route).thenReturn("excluded_dest")
+            val newLifecycle = Mockito.mock(Lifecycle::class.java)
+            Mockito.`when`(newLifecycle.currentState).thenReturn(Lifecycle.State.RESUMED)
+            val newEntry = Mockito.mock(NavBackStackEntry::class.java)
+            Mockito.`when`(newEntry.id).thenReturn("entry-suppressed-dest")
+            val newOwner: LifecycleOwner = newEntry
+            Mockito.`when`(newOwner.lifecycle).thenReturn(newLifecycle)
+            Mockito.`when`(newController.currentDestination).thenReturn(newDest)
+            Mockito.`when`(newController.currentBackStackEntry).thenReturn(newEntry)
+
+            NavigationScreenBridge.track(newController)
+            try {
+                appStateManager.onActivityCreated(newHost, Mockito.mock(Bundle::class.java))
+                appStateManager.onActivityResumed(newHost)
+                flushFrames()
+
+                assertEquals(2, capturedScreenMessages().size)
+                assertNull(appStateManager.getBoundScreenViewIdForActivity(newHost))
+            } finally {
+                NavigationScreenBridge.untrack(newController)
+            }
+        } finally {
+            NavigationScreenBridge.untrack(oldController)
+        }
+    }
+
+    @Test
+    fun testWrapperRouteDoubleRotationDuringLateBridgeCarryOverPreservesBridgeVisit() {
+        val host1 = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(host1.taskId).thenReturn(42)
+        Mockito.`when`(host1.isChangingConfigurations).thenReturn(true)
+
+        val oldController = Mockito.mock(NavController::class.java)
+        Mockito.`when`(oldController.context).thenReturn(host1)
+        val oldDest = Mockito.mock(NavDestination::class.java)
+        Mockito.`when`(oldDest.route).thenReturn("cart")
+        val oldLifecycle = Mockito.mock(Lifecycle::class.java)
+        Mockito.`when`(oldLifecycle.currentState).thenReturn(Lifecycle.State.RESUMED)
+        val oldEntry = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(oldEntry.id).thenReturn("entry-double-1")
+        val oldOwner: LifecycleOwner = oldEntry
+        Mockito.`when`(oldOwner.lifecycle).thenReturn(oldLifecycle)
+        Mockito.`when`(oldController.currentDestination).thenReturn(oldDest)
+        Mockito.`when`(oldController.currentBackStackEntry).thenReturn(oldEntry)
+
+        appStateManager.onActivityResumed(host1)
+        mp.Internal().reportWrapperRoute("/cached-wrapper", "/cached-wrapper", null, host1)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+
+        NavigationScreenBridge.track(oldController)
+        try {
+            mp.Internal().logScreenFromBridge(MPEvent.Builder("BridgeDoubleRotate").build())
+            flushFrames()
+            val bridgeId = appStateManager.getBoundScreenViewIdForActivity(host1)
+            assertNotNull(bridgeId)
+            assertEquals(2, capturedScreenMessages().size)
+
+            appStateManager.onActivityPaused(host1)
+            appStateManager.onActivityDestroyed(host1)
+            NavigationScreenBridge.untrack(oldController)
+
+            val host2 = Mockito.mock(SampleMainActivity::class.java)
+            Mockito.`when`(host2.taskId).thenReturn(42)
+            Mockito.`when`(host2.isChangingConfigurations).thenReturn(true)
+            appStateManager.onActivityCreated(host2, Mockito.mock(Bundle::class.java))
+            appStateManager.onActivityResumed(host2)
+            appStateManager.onActivityPaused(host2)
+            appStateManager.onActivityDestroyed(host2)
+
+            val host3 = Mockito.mock(SampleMainActivity::class.java)
+            Mockito.`when`(host3.taskId).thenReturn(42)
+            Mockito.`when`(host3.isChangingConfigurations).thenReturn(false)
+
+            val newController = Mockito.mock(NavController::class.java)
+            Mockito.`when`(newController.context).thenReturn(host3)
+            val newDest = Mockito.mock(NavDestination::class.java)
+            Mockito.`when`(newDest.route).thenReturn("cart")
+            val newLifecycle = Mockito.mock(Lifecycle::class.java)
+            Mockito.`when`(newLifecycle.currentState).thenReturn(Lifecycle.State.RESUMED)
+            val newEntry = Mockito.mock(NavBackStackEntry::class.java)
+            Mockito.`when`(newEntry.id).thenReturn("entry-double-1")
+            val newOwner: LifecycleOwner = newEntry
+            Mockito.`when`(newOwner.lifecycle).thenReturn(newLifecycle)
+            Mockito.`when`(newController.currentDestination).thenReturn(newDest)
+            Mockito.`when`(newController.currentBackStackEntry).thenReturn(newEntry)
+
+            NavigationScreenBridge.track(newController)
+            try {
+                appStateManager.onActivityCreated(host3, Mockito.mock(Bundle::class.java))
+                appStateManager.onActivityResumed(host3)
+                flushFrames()
+
+                assertEquals(2, capturedScreenMessages().size)
+                assertEquals(bridgeId, appStateManager.getBoundScreenViewIdForActivity(host3))
+            } finally {
+                NavigationScreenBridge.untrack(newController)
+            }
+        } finally {
+            NavigationScreenBridge.untrack(oldController)
+        }
+    }
+
+    @Test
+    fun testWrapperRouteRotationChangedPreResumeReportOverridesDestinationlessBridgeVisit() {
+        val oldHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(oldHost.taskId).thenReturn(43)
+        Mockito.`when`(oldHost.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityResumed(oldHost)
+        mp.Internal().reportWrapperRoute("/before-rotate", "/before-rotate", mapOf("step" to "1"), oldHost)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+
+        mp.Internal().logScreenFromBridge(MPEvent.Builder("DestinationlessBridge").build())
+        flushFrames()
+        val bridgeId = appStateManager.getBoundScreenViewIdForActivity(oldHost)
+        assertNotNull(bridgeId)
+        assertEquals(2, capturedScreenMessages().size)
+
+        appStateManager.onActivityPaused(oldHost)
+        appStateManager.onActivityDestroyed(oldHost)
+
+        val newHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(newHost.taskId).thenReturn(43)
+        Mockito.`when`(newHost.isChangingConfigurations).thenReturn(false)
+        appStateManager.onActivityCreated(newHost, Mockito.mock(Bundle::class.java))
+        mp.Internal().reportWrapperRoute("/after-rotate", "/after-rotate", mapOf("step" to "2"), newHost)
+        appStateManager.onActivityResumed(newHost)
+        flushFrames()
+
+        val msgs = capturedScreenMessages()
+        assertEquals(3, msgs.size)
+        assertEquals("/after-rotate", msgs.last().optString(MessageKey.NAME))
+        assertEquals("2", msgs.last().optJSONObject(MessageKey.ATTRIBUTES)?.optString("step"))
+        assertNotEquals(bridgeId, appStateManager.getBoundScreenViewIdForActivity(newHost))
+    }
+
+    @Test
+    fun testWrapperRouteReportAgainstDestroyedRotatingHostUpdatesReplacement() {
+        val oldHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(oldHost.taskId).thenReturn(44)
+        Mockito.`when`(oldHost.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityResumed(oldHost)
+        mp.Internal().reportWrapperRoute("/before-rotate", "/before-rotate", mapOf("step" to "1"), oldHost)
+        flushFrames()
+        val oldId = appStateManager.getBoundScreenViewIdForActivity(oldHost)
+        assertNotNull(oldId)
+        assertEquals(1, capturedScreenMessages().size)
+
+        appStateManager.onActivityPaused(oldHost)
+        appStateManager.onActivityDestroyed(oldHost)
+
+        mp.Internal().reportWrapperRoute("/after-rotate", "/after-rotate", mapOf("step" to "2"), oldHost)
+
+        val newHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(newHost.taskId).thenReturn(44)
+        Mockito.`when`(newHost.isChangingConfigurations).thenReturn(false)
+        appStateManager.onActivityCreated(newHost, Mockito.mock(Bundle::class.java))
+        appStateManager.onActivityResumed(newHost)
+        flushFrames()
+
+        val msgs = capturedScreenMessages()
+        assertEquals(2, msgs.size)
+        assertEquals("/after-rotate", msgs[1].optString(MessageKey.NAME))
+        assertEquals("2", msgs[1].optJSONObject(MessageKey.ATTRIBUTES)?.optString("step"))
+        val newId = appStateManager.getBoundScreenViewIdForActivity(newHost)
+        assertNotNull(newId)
+        assertNotEquals(oldId, newId)
+
+        // Reports against a finishing destroyed host must still be dropped.
+        Mockito.`when`(newHost.isFinishing).thenReturn(true)
+        Mockito.`when`(newHost.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityPaused(newHost)
+        appStateManager.onActivityDestroyed(newHost)
+        mp.Internal().reportWrapperRoute("/finishing-drop", "/finishing-drop", null, newHost)
+        val afterFinish = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(afterFinish.taskId).thenReturn(44)
+        Mockito.`when`(afterFinish.isChangingConfigurations).thenReturn(false)
+        appStateManager.onActivityCreated(afterFinish, Mockito.mock(Bundle::class.java))
+        appStateManager.onActivityResumed(afterFinish)
+        flushFrames()
+        assertEquals(2, capturedScreenMessages().size)
+    }
+
+    @Test
+    fun testTwoResumedNavHostsHostBPlacementDuringSettleWindowAdoptsHostBId() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(45)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val controllerA = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controllerA.context).thenReturn(mainActivity)
+        val destA = Mockito.mock(NavDestination::class.java)
+        Mockito.`when`(destA.route).thenReturn("route/a")
+        val lifecycleA = Mockito.mock(Lifecycle::class.java)
+        Mockito.`when`(lifecycleA.currentState).thenReturn(Lifecycle.State.RESUMED)
+        val entryA = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(entryA.id).thenReturn("entry-a")
+        val ownerA: LifecycleOwner = entryA
+        Mockito.`when`(ownerA.lifecycle).thenReturn(lifecycleA)
+        Mockito.`when`(controllerA.currentDestination).thenReturn(destA)
+        Mockito.`when`(controllerA.currentBackStackEntry).thenReturn(entryA)
+
+        val controllerB = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controllerB.context).thenReturn(mainActivity)
+        val destB = Mockito.mock(NavDestination::class.java)
+        Mockito.`when`(destB.route).thenReturn("route/b")
+        val lifecycleB = Mockito.mock(Lifecycle::class.java)
+        Mockito.`when`(lifecycleB.currentState).thenReturn(Lifecycle.State.RESUMED)
+        val entryB = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(entryB.id).thenReturn("entry-b")
+        val ownerB: LifecycleOwner = entryB
+        Mockito.`when`(ownerB.lifecycle).thenReturn(lifecycleB)
+        Mockito.`when`(controllerB.currentDestination).thenReturn(destB)
+        Mockito.`when`(controllerB.currentBackStackEntry).thenReturn(entryB)
+
+        NavigationScreenBridge.track(controllerA)
+        try {
+            flushFrames()
+            assertEquals(1, capturedScreenMessages().size)
+            assertEquals("route/a", capturedScreenMessages()[0].optString(MessageKey.NAME))
+
+            NavigationScreenBridge.track(controllerB)
+            try {
+                // Capture listener behavior: mock NavController does not fire addOnDestinationChangedListener automatically.
+                val controllerBId = System.identityHashCode(controllerB)
+                autoScreenTracker.onNavigationDestinationChanged(
+                    activity = mainActivity,
+                    screenName = "route/b",
+                    destinationIdentity = "entry-b",
+                    controllerId = controllerBId,
+                    destinationOwner = entryB,
+                    requiresExactDestinationOwner = true,
+                )
+                // During host B's settle window, placement must belong to host B, not host A.
+                val placementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+                assertNotNull(placementId)
+                assertEquals(
+                    controllerBId,
+                    appStateManager.peekPendingScreenViewIdOwnerForActivity(mainActivity)?.controllerId,
+                )
+                flushFrames()
+
+                val msgs = capturedScreenMessages()
+                assertEquals(2, msgs.size)
+                assertEquals("route/b", msgs[1].optString(MessageKey.NAME))
+                val routeBId = msgs[1].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
+                assertEquals(placementId, routeBId)
+                assertEquals(placementId, appStateManager.getBoundScreenViewIdForActivity(mainActivity))
+            } finally {
+                NavigationScreenBridge.untrack(controllerB)
+            }
+        } finally {
+            NavigationScreenBridge.untrack(controllerA)
+        }
+    }
+
+    @Test
+    fun testFlagOnClosingDialogLogsMountedTrackScreenNameNotRouteName() {
+        autoLogPageViewEnabled = true
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(46)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+        val homeEntry = FakeBackStackEntry()
+        val dialogEntry = FakeBackStackEntry()
+
+        val homeClaimToken = Any()
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = homeClaimToken,
+                screenName = "Home",
+                owner = homeEntry,
+            ),
+        )
+        assertEquals(1, capturedScreenMessages().size)
+        assertEquals("Home", capturedScreenMessages()[0].optString(MessageKey.NAME))
+
+        // 1. Non-excluded dialog opens and closes back to mounted TrackScreen.
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "confirm_dialog",
+            destinationIdentity = "entry-confirm-dialog",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = dialogEntry,
+            requiresExactDestinationOwner = true,
+            isDialogDestination = true,
+        )
+        flushFrames()
+        assertEquals(2, capturedScreenMessages().size)
+        assertEquals("confirm_dialog", capturedScreenMessages()[1].optString(MessageKey.NAME))
+
+        var onLoggedCalled = false
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "home",
+            destinationIdentity = "entry-home",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = homeEntry,
+            requiresExactDestinationOwner = true,
+            onLogged = { onLoggedCalled = true },
+        )
+        flushFrames()
+
+        val msgs = capturedScreenMessages()
+        assertEquals(3, msgs.size)
+        assertEquals("Home", msgs[2].optString(MessageKey.NAME))
+        assertNull(msgs[2].optJSONObject(MessageKey.ATTRIBUTES)?.optString(AutoScreenTracker.IS_AUTO_PAGE_VIEW_KEY)?.takeIf { it.isNotEmpty() })
+        assertTrue(onLoggedCalled)
+
+        // 2. Excluded dialog opens and closes back to mounted TrackScreen.
+        AutoScreenSkipList.excludeRoutes("checkout_dialog")
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "checkout_dialog",
+            destinationIdentity = "entry-checkout-dialog",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = dialogEntry,
+            requiresExactDestinationOwner = true,
+            isDialogDestination = true,
+        )
+        flushFrames()
+        assertEquals(3, capturedScreenMessages().size)
+
+        var onLoggedAfterExcluded = false
+        autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "home",
+            destinationIdentity = "entry-home",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = homeEntry,
+            requiresExactDestinationOwner = true,
+            onLogged = { onLoggedAfterExcluded = true },
+        )
+        flushFrames()
+
+        val msgsAfterExcluded = capturedScreenMessages()
+        assertEquals(4, msgsAfterExcluded.size)
+        assertEquals("Home", msgsAfterExcluded[3].optString(MessageKey.NAME))
+        assertNull(
+            msgsAfterExcluded[3].optJSONObject(MessageKey.ATTRIBUTES)?.optString(AutoScreenTracker.IS_AUTO_PAGE_VIEW_KEY)?.takeIf { it.isNotEmpty() },
+        )
+        assertTrue(onLoggedAfterExcluded)
+    }
+
+    @Test
+    fun testFlagOnExcludedRouteMarksOwnedClaimAndDoesNotLogAfterPop() {
+        autoLogPageViewEnabled = true
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(47)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+        val checkoutDest = Mockito.mock(NavDestination::class.java)
+        Mockito.`when`(checkoutDest.route).thenReturn("checkout")
+        val homeDest = Mockito.mock(NavDestination::class.java)
+        Mockito.`when`(homeDest.route).thenReturn("home")
+        val lifecycle = Mockito.mock(Lifecycle::class.java)
+        Mockito.`when`(lifecycle.currentState).thenReturn(Lifecycle.State.RESUMED)
+        val checkoutEntry = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(checkoutEntry.id).thenReturn("entry-checkout-excl")
+        val checkoutOwner: LifecycleOwner = checkoutEntry
+        Mockito.`when`(checkoutOwner.lifecycle).thenReturn(lifecycle)
+        val homeEntry = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(homeEntry.id).thenReturn("entry-home-excl")
+        val homeOwner: LifecycleOwner = homeEntry
+        Mockito.`when`(homeOwner.lifecycle).thenReturn(lifecycle)
+        Mockito.`when`(controller.currentDestination).thenReturn(checkoutDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(checkoutEntry)
+
+        NavigationScreenBridge.track(controller)
+        try {
+            val checkoutToken = Any()
+            assertTrue(
+                autoScreenTracker.onComposeScreenClaimed(
+                    activity = mainActivity,
+                    claimToken = checkoutToken,
+                    screenName = "Checkout",
+                    owner = checkoutEntry,
+                ),
+            )
+            flushFrames()
+            assertEquals(1, capturedScreenMessages().size)
+            assertEquals("Checkout", capturedScreenMessages()[0].optString(MessageKey.NAME))
+
+            // Dynamically exclude checkout while its TrackScreen claim is mounted (refreshExcludedNavRouteMarksFromBridge path).
+            AutoScreenSkipList.excludeRoutes("checkout")
+            autoScreenTracker.onExclusionsUpdated()
+            flushMainThread()
+            assertNull(appStateManager.getBoundScreenViewIdForActivity(mainActivity))
+
+            // Pop away to home while checkout's claim is still mounted during exit transition; resume must not re-log Checkout.
+            Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+            autoScreenTracker.onNavigationDestinationChanged(
+                activity = mainActivity,
+                screenName = "home",
+                destinationIdentity = "entry-home-excl",
+                controllerId = System.identityHashCode(controller),
+                destinationOwner = homeEntry,
+                requiresExactDestinationOwner = true,
+            )
+            appStateManager.onActivityPaused(mainActivity)
+            appStateManager.onActivityResumed(mainActivity)
+            flushFrames()
+
+            val afterPopNames = capturedScreenMessages().map { it.optString(MessageKey.NAME) }
+            assertEquals(1, afterPopNames.count { it == "Checkout" })
+
+            // Second sub-case: claim submitted while paused (unlogged) before entering an excluded route must not log after popping.
+            val unloggedEntry = FakeBackStackEntry()
+            val unloggedToken = Any()
+            appStateManager.onActivityPaused(mainActivity)
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = unloggedToken,
+                screenName = "SecretSheet",
+                owner = unloggedEntry,
+            )
+            val countBefore = capturedScreenMessages().size
+            AutoScreenSkipList.excludeRoutes("secret_sheet")
+            autoScreenTracker.onNavigationDestinationChanged(
+                activity = mainActivity,
+                screenName = "secret_sheet",
+                destinationIdentity = "entry-secret-sheet",
+                controllerId = System.identityHashCode(controller),
+                destinationOwner = unloggedEntry,
+                requiresExactDestinationOwner = true,
+                isDialogDestination = true,
+            )
+            autoScreenTracker.onNavigationDestinationChanged(
+                activity = mainActivity,
+                screenName = "home",
+                destinationIdentity = "entry-home-excl",
+                controllerId = System.identityHashCode(controller),
+                destinationOwner = homeEntry,
+                requiresExactDestinationOwner = true,
+            )
+            appStateManager.onActivityResumed(mainActivity)
+            flushFrames()
+            assertTrue(capturedScreenMessages().drop(countBefore).none { it.optString(MessageKey.NAME) == "SecretSheet" })
+        } finally {
+            NavigationScreenBridge.untrack(controller)
+        }
+    }
+
+    @Test
     fun testWrapperHostWithoutRouteLogsSingleDebugWarningAfterDelayAndResetsPerSession() {
         val hostActivity = Mockito.mock(crc64SampleWrapperActivity::class.java)
         Mockito.`when`(hostActivity.taskId).thenReturn(1)
@@ -7627,6 +8119,504 @@ class AutoScreenTrackingTest {
         } finally {
             Logger.setLogHandler(previousHandler)
             Logger.setMinLogLevel(previousMinLevel, previousExplicit)
+        }
+    }
+
+    @Test
+    fun testFlagOnRotationWhenTrackScreenRunsBeforeTrackPreservesComposeVisit() {
+        autoLogPageViewEnabled = true
+        val oldActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(oldActivity.taskId).thenReturn(48)
+        Mockito.`when`(oldActivity.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityResumed(oldActivity)
+
+        val oldController = Mockito.mock(NavController::class.java)
+        Mockito.`when`(oldController.context).thenReturn(oldActivity)
+        val oldDest = Mockito.mock(NavDestination::class.java)
+        Mockito.`when`(oldDest.route).thenReturn("home")
+        val oldLifecycle = Mockito.mock(Lifecycle::class.java)
+        Mockito.`when`(oldLifecycle.currentState).thenReturn(Lifecycle.State.RESUMED)
+        val oldEntry = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(oldEntry.id).thenReturn("entry-rot-home-1")
+        val oldOwner: LifecycleOwner = oldEntry
+        Mockito.`when`(oldOwner.lifecycle).thenReturn(oldLifecycle)
+        Mockito.`when`(oldController.currentDestination).thenReturn(oldDest)
+        Mockito.`when`(oldController.currentBackStackEntry).thenReturn(oldEntry)
+
+        NavigationScreenBridge.track(oldController)
+        val oldToken = Any()
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = oldActivity,
+                claimToken = oldToken,
+                screenName = "Home",
+                owner = oldEntry,
+            ),
+        )
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertEquals("Home", capturedScreenMessages()[0].optString(MessageKey.NAME))
+        val homeId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(homeId)
+
+        autoScreenTracker.onComposeScreenReleased(oldActivity, oldToken)
+        appStateManager.onActivityPaused(oldActivity)
+        appStateManager.onActivityDestroyed(oldActivity)
+        NavigationScreenBridge.untrack(oldController)
+
+        val newActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(newActivity.taskId).thenReturn(48)
+        Mockito.`when`(newActivity.isChangingConfigurations).thenReturn(false)
+        appStateManager.onActivityCreated(newActivity, Mockito.mock(Bundle::class.java))
+        appStateManager.onActivityResumed(newActivity)
+
+        val newEntry = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(newEntry.id).thenReturn("entry-rot-home-2")
+        val newLifecycle = Mockito.mock(Lifecycle::class.java)
+        Mockito.`when`(newLifecycle.currentState).thenReturn(Lifecycle.State.RESUMED)
+        val newOwner: LifecycleOwner = newEntry
+        Mockito.`when`(newOwner.lifecycle).thenReturn(newLifecycle)
+
+        // TrackScreen effect runs BEFORE NavigationScreenBridge.track(newController).
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = newActivity,
+                claimToken = Any(),
+                screenName = "Home",
+                owner = newEntry,
+            ),
+        )
+
+        val newController = Mockito.mock(NavController::class.java)
+        Mockito.`when`(newController.context).thenReturn(newActivity)
+        val newDest = Mockito.mock(NavDestination::class.java)
+        Mockito.`when`(newDest.route).thenReturn("home")
+        Mockito.`when`(newController.currentDestination).thenReturn(newDest)
+        Mockito.`when`(newController.currentBackStackEntry).thenReturn(newEntry)
+        val listenerCaptor = ArgumentCaptor.forClass(NavController.OnDestinationChangedListener::class.java)
+        NavigationScreenBridge.track(newController)
+        Mockito.verify(newController).addOnDestinationChangedListener(
+            captureArg(listenerCaptor, NavController.OnDestinationChangedListener { _, _, _ -> }),
+        )
+        try {
+            listenerCaptor.value.onDestinationChanged(newController, newDest, null)
+            flushFrames()
+            assertEquals(1, capturedScreenMessages().size)
+            assertEquals(homeId, appStateManager.getCurrentScreenViewId())
+        } finally {
+            NavigationScreenBridge.untrack(newController)
+        }
+    }
+
+    @Test
+    fun testWrapperRoutePreResumeWithNoPriorRouteAndMultipleControllersLogsNewRoute() {
+        autoLogPageViewEnabled = true
+        val oldHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(oldHost.taskId).thenReturn(51)
+        Mockito.`when`(oldHost.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityResumed(oldHost)
+
+        // Old Activity has a bridge screen view, never reported a wrapper route.
+        mp.Internal().logScreenFromBridge(MPEvent.Builder("BridgeOnly").build())
+        flushFrames()
+        val bridgeId = appStateManager.getBoundScreenViewIdForActivity(oldHost)
+        assertNotNull(bridgeId)
+        assertEquals(1, capturedScreenMessages().size)
+
+        appStateManager.onActivityPaused(oldHost)
+        appStateManager.onActivityDestroyed(oldHost)
+
+        val newHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(newHost.taskId).thenReturn(51)
+        Mockito.`when`(newHost.isChangingConfigurations).thenReturn(false)
+
+        val controllerA = Mockito.mock(NavController::class.java)
+        val controllerB = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controllerA.context).thenReturn(newHost)
+        Mockito.`when`(controllerB.context).thenReturn(newHost)
+        val destA = Mockito.mock(NavDestination::class.java)
+        val destB = Mockito.mock(NavDestination::class.java)
+        Mockito.`when`(destA.route).thenReturn("tabA")
+        Mockito.`when`(destB.route).thenReturn("tabB")
+        val lifecycleA = Mockito.mock(Lifecycle::class.java)
+        val lifecycleB = Mockito.mock(Lifecycle::class.java)
+        Mockito.`when`(lifecycleA.currentState).thenReturn(Lifecycle.State.RESUMED)
+        Mockito.`when`(lifecycleB.currentState).thenReturn(Lifecycle.State.RESUMED)
+        val entryA = Mockito.mock(NavBackStackEntry::class.java)
+        val entryB = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(entryA.id).thenReturn("entry-multi-a")
+        Mockito.`when`(entryB.id).thenReturn("entry-multi-b")
+        val ownerA: LifecycleOwner = entryA
+        val ownerB: LifecycleOwner = entryB
+        Mockito.`when`(ownerA.lifecycle).thenReturn(lifecycleA)
+        Mockito.`when`(ownerB.lifecycle).thenReturn(lifecycleB)
+        Mockito.`when`(controllerA.currentDestination).thenReturn(destA)
+        Mockito.`when`(controllerB.currentDestination).thenReturn(destB)
+        Mockito.`when`(controllerA.currentBackStackEntry).thenReturn(entryA)
+        Mockito.`when`(controllerB.currentBackStackEntry).thenReturn(entryB)
+
+        NavigationScreenBridge.track(controllerA)
+        NavigationScreenBridge.track(controllerB)
+        try {
+            appStateManager.onActivityCreated(newHost, Mockito.mock(Bundle::class.java))
+            mp.Internal().reportWrapperRoute("/new", "/new", null, newHost)
+            appStateManager.onActivityResumed(newHost)
+            flushFrames()
+
+            val msgs = capturedScreenMessages()
+            assertEquals(2, msgs.size)
+            assertEquals("/new", msgs.last().optString(MessageKey.NAME))
+            assertNotEquals(bridgeId, appStateManager.getBoundScreenViewIdForActivity(newHost))
+        } finally {
+            NavigationScreenBridge.untrack(controllerA)
+            NavigationScreenBridge.untrack(controllerB)
+        }
+    }
+
+    @Test
+    fun testWrapperRoutePriorRouteChangedPreResumeWithMultipleControllersLogsNewRoute() {
+        autoLogPageViewEnabled = true
+        val oldHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(oldHost.taskId).thenReturn(52)
+        Mockito.`when`(oldHost.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityResumed(oldHost)
+        mp.Internal().reportWrapperRoute("/old", "/old", null, oldHost)
+        flushFrames()
+        mp.Internal().logScreenFromBridge(MPEvent.Builder("BridgeWithPriorWrapper").build())
+        flushFrames()
+        val bridgeId = appStateManager.getBoundScreenViewIdForActivity(oldHost)
+        assertNotNull(bridgeId)
+        assertEquals(2, capturedScreenMessages().size)
+
+        appStateManager.onActivityPaused(oldHost)
+        appStateManager.onActivityDestroyed(oldHost)
+
+        val newHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(newHost.taskId).thenReturn(52)
+        Mockito.`when`(newHost.isChangingConfigurations).thenReturn(false)
+
+        val controllerA = Mockito.mock(NavController::class.java)
+        val controllerB = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controllerA.context).thenReturn(newHost)
+        Mockito.`when`(controllerB.context).thenReturn(newHost)
+        val destA = Mockito.mock(NavDestination::class.java)
+        val destB = Mockito.mock(NavDestination::class.java)
+        Mockito.`when`(destA.route).thenReturn("tabA")
+        Mockito.`when`(destB.route).thenReturn("tabB")
+        val lifecycle = Mockito.mock(Lifecycle::class.java)
+        Mockito.`when`(lifecycle.currentState).thenReturn(Lifecycle.State.RESUMED)
+        val entryA = Mockito.mock(NavBackStackEntry::class.java)
+        val entryB = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(entryA.id).thenReturn("entry-multi-prior-a")
+        Mockito.`when`(entryB.id).thenReturn("entry-multi-prior-b")
+        val ownerA: LifecycleOwner = entryA
+        val ownerB: LifecycleOwner = entryB
+        Mockito.`when`(ownerA.lifecycle).thenReturn(lifecycle)
+        Mockito.`when`(ownerB.lifecycle).thenReturn(lifecycle)
+        Mockito.`when`(controllerA.currentDestination).thenReturn(destA)
+        Mockito.`when`(controllerB.currentDestination).thenReturn(destB)
+        Mockito.`when`(controllerA.currentBackStackEntry).thenReturn(entryA)
+        Mockito.`when`(controllerB.currentBackStackEntry).thenReturn(entryB)
+
+        NavigationScreenBridge.track(controllerA)
+        NavigationScreenBridge.track(controllerB)
+        try {
+            appStateManager.onActivityCreated(newHost, Mockito.mock(Bundle::class.java))
+            mp.Internal().reportWrapperRoute("/new", "/new", null, newHost)
+            appStateManager.onActivityResumed(newHost)
+            flushFrames()
+
+            val msgs = capturedScreenMessages()
+            assertEquals(3, msgs.size)
+            assertEquals("/new", msgs.last().optString(MessageKey.NAME))
+            assertNotEquals(bridgeId, appStateManager.getBoundScreenViewIdForActivity(newHost))
+        } finally {
+            NavigationScreenBridge.untrack(controllerA)
+            NavigationScreenBridge.untrack(controllerB)
+        }
+    }
+
+    @Test
+    fun testFlagOffDoubleRotationBeforeTrackScreenLogsSecondVisit() {
+        autoLogPageViewEnabled = false
+        val host1 = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(host1.taskId).thenReturn(53)
+        Mockito.`when`(host1.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityResumed(host1)
+        val token1 = Any()
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = host1,
+                claimToken = token1,
+                screenName = "Checkout",
+                owner = host1,
+            ),
+        )
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        val firstId = appStateManager.getBoundScreenViewIdForActivity(host1)
+        assertNotNull(firstId)
+
+        autoScreenTracker.onComposeScreenReleased(host1, token1)
+        appStateManager.onActivityPaused(host1)
+        appStateManager.onActivityDestroyed(host1)
+
+        // Second rotation before TrackScreen mounts again.
+        val host2 = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(host2.taskId).thenReturn(53)
+        Mockito.`when`(host2.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityCreated(host2, Mockito.mock(Bundle::class.java))
+        appStateManager.onActivityResumed(host2)
+        appStateManager.onActivityPaused(host2)
+        appStateManager.onActivityDestroyed(host2)
+
+        val host3 = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(host3.taskId).thenReturn(53)
+        Mockito.`when`(host3.isChangingConfigurations).thenReturn(false)
+        appStateManager.onActivityCreated(host3, Mockito.mock(Bundle::class.java))
+        appStateManager.onActivityResumed(host3)
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = host3,
+                claimToken = Any(),
+                screenName = "Checkout",
+                owner = host3,
+            ),
+        )
+        flushFrames()
+        val msgs = capturedScreenMessages()
+        assertEquals(2, msgs.size)
+        assertEquals("Checkout", msgs.last().optString(MessageKey.NAME))
+        assertNotEquals(firstId, appStateManager.getBoundScreenViewIdForActivity(host3))
+    }
+
+    @Test
+    fun testFlagOnRefreshAfterPopBeforeCallbackDoesNotReviveOutgoingExcludedClaim() {
+        autoLogPageViewEnabled = true
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(56)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+        val checkoutDest = Mockito.mock(NavDestination::class.java)
+        Mockito.`when`(checkoutDest.route).thenReturn("checkout")
+        val homeDest = Mockito.mock(NavDestination::class.java)
+        Mockito.`when`(homeDest.route).thenReturn("home")
+        val lifecycle = Mockito.mock(Lifecycle::class.java)
+        Mockito.`when`(lifecycle.currentState).thenReturn(Lifecycle.State.RESUMED)
+        val checkoutEntry = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(checkoutEntry.id).thenReturn("entry-checkout-pop")
+        val checkoutOwner: LifecycleOwner = checkoutEntry
+        Mockito.`when`(checkoutOwner.lifecycle).thenReturn(lifecycle)
+        val homeEntry = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(homeEntry.id).thenReturn("entry-home-pop")
+        val homeOwner: LifecycleOwner = homeEntry
+        Mockito.`when`(homeOwner.lifecycle).thenReturn(lifecycle)
+        Mockito.`when`(controller.currentDestination).thenReturn(checkoutDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(checkoutEntry)
+
+        NavigationScreenBridge.track(controller)
+        try {
+            assertTrue(
+                autoScreenTracker.onComposeScreenClaimed(
+                    activity = mainActivity,
+                    claimToken = Any(),
+                    screenName = "Checkout",
+                    owner = checkoutEntry,
+                ),
+            )
+            flushFrames()
+            assertEquals(1, capturedScreenMessages().size)
+            assertEquals("Checkout", capturedScreenMessages()[0].optString(MessageKey.NAME))
+
+            AutoScreenSkipList.excludeRoutes("checkout")
+            autoScreenTracker.onExclusionsUpdated()
+            flushMainThread()
+            assertNull(appStateManager.getBoundScreenViewIdForActivity(mainActivity))
+
+            // Simulate a pop visible on the controller before onNavigationDestinationChanged(home) runs.
+            Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+            autoScreenTracker.onExclusionsUpdated()
+            flushMainThread()
+
+            appStateManager.onActivityPaused(mainActivity)
+            appStateManager.onActivityResumed(mainActivity)
+            flushFrames()
+
+            val msgs = capturedScreenMessages()
+            assertEquals(1, msgs.count { it.optString(MessageKey.NAME) == "Checkout" })
+            assertEquals("home", msgs.last().optString(MessageKey.NAME))
+        } finally {
+            NavigationScreenBridge.untrack(controller)
+        }
+    }
+
+    @Test
+    fun testWrapperRouteRotationMultipleControllersDoesNotSuppressReplay() {
+        val oldHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(oldHost.taskId).thenReturn(57)
+        Mockito.`when`(oldHost.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityResumed(oldHost)
+        mp.Internal().reportWrapperRoute("/cached-multi", "/cached-multi", null, oldHost)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+
+        mp.Internal().logScreenFromBridge(MPEvent.Builder("BridgeMulti").build())
+        flushFrames()
+        assertEquals(2, capturedScreenMessages().size)
+
+        appStateManager.onActivityPaused(oldHost)
+        appStateManager.onActivityDestroyed(oldHost)
+
+        val newHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(newHost.taskId).thenReturn(57)
+        Mockito.`when`(newHost.isChangingConfigurations).thenReturn(false)
+        AutoScreenTracker.registerNavigationCallbacks(
+            resetCallback = Runnable {},
+            clearEntriesCallback = Runnable {},
+            queryCallback = { AutoScreenTracker.SingleControllerState.Multiple },
+            hasMultipleControllersCallback = { true },
+        )
+        try {
+            appStateManager.onActivityCreated(newHost, Mockito.mock(Bundle::class.java))
+            appStateManager.onActivityResumed(newHost)
+            flushFrames()
+
+            val msgs = capturedScreenMessages()
+            assertEquals(3, msgs.size)
+            assertEquals("/cached-multi", msgs.last().optString(MessageKey.NAME))
+        } finally {
+            AutoScreenTracker.resetNavigationListeners()
+        }
+    }
+
+    @Test
+    fun testWrapperRouteRotationNonExcludedSuppressedDoesNotSuppressReplay() {
+        val oldHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(oldHost.taskId).thenReturn(58)
+        Mockito.`when`(oldHost.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityResumed(oldHost)
+        mp.Internal().reportWrapperRoute("/cached-unnamed", "/cached-unnamed", null, oldHost)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+
+        mp.Internal().logScreenFromBridge(MPEvent.Builder("BridgeUnnamed").build())
+        flushFrames()
+        assertEquals(2, capturedScreenMessages().size)
+
+        appStateManager.onActivityPaused(oldHost)
+        appStateManager.onActivityDestroyed(oldHost)
+
+        val newHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(newHost.taskId).thenReturn(58)
+        Mockito.`when`(newHost.isChangingConfigurations).thenReturn(false)
+        AutoScreenTracker.registerNavigationCallbacks(
+            resetCallback = Runnable {},
+            clearEntriesCallback = Runnable {},
+            queryCallback = { AutoScreenTracker.SingleControllerState.Suppressed(controllerId = 77, isExcludedRoute = false) },
+        )
+        try {
+            appStateManager.onActivityCreated(newHost, Mockito.mock(Bundle::class.java))
+            appStateManager.onActivityResumed(newHost)
+            flushFrames()
+
+            val msgs = capturedScreenMessages()
+            assertEquals(3, msgs.size)
+            assertEquals("/cached-unnamed", msgs.last().optString(MessageKey.NAME))
+        } finally {
+            AutoScreenTracker.resetNavigationListeners()
+        }
+    }
+
+    @Test
+    fun testWrapperRouteRotationPreDestroyUnemittedRouteChangeOverridesDestinationlessBridgeVisit() {
+        val oldHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(oldHost.taskId).thenReturn(59)
+        Mockito.`when`(oldHost.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityResumed(oldHost)
+        mp.Internal().reportWrapperRoute("/before-pause", "/before-pause", null, oldHost)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+
+        mp.Internal().logScreenFromBridge(MPEvent.Builder("BridgeBeforePause").build())
+        flushFrames()
+        val bridgeId = appStateManager.getBoundScreenViewIdForActivity(oldHost)
+        assertNotNull(bridgeId)
+        assertEquals(2, capturedScreenMessages().size)
+
+        appStateManager.onActivityPaused(oldHost)
+        appStateManager.onActivityDestroyed(oldHost)
+
+        // isWrapperActivityBlockedLocked drops reportWrapperRoute while oldHost holds the bridge claim;
+        // seed pendingConfigChangeWrapperRoute directly to exercise the routeChangedDuringConfigChange == false fallback.
+        val pendingWrapperField = AutoScreenTracker::class.java.getDeclaredField("pendingConfigChangeWrapperRoute").apply { isAccessible = true }
+        val pendingWrapper = checkNotNull(pendingWrapperField.get(autoScreenTracker))
+        val cls = pendingWrapper.javaClass
+        val routeChangedField = cls.getDeclaredField("routeChangedDuringConfigChange").apply { isAccessible = true }
+        assertFalse(routeChangedField.getBoolean(pendingWrapper))
+        cls.getDeclaredField("screenName").apply { isAccessible = true }.set(pendingWrapper, "/after-pause")
+        cls.getDeclaredField("routeKey").apply { isAccessible = true }.set(pendingWrapper, "/after-pause")
+
+        val newHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(newHost.taskId).thenReturn(59)
+        Mockito.`when`(newHost.isChangingConfigurations).thenReturn(false)
+        appStateManager.onActivityCreated(newHost, Mockito.mock(Bundle::class.java))
+        appStateManager.onActivityResumed(newHost)
+        flushFrames()
+
+        val msgs = capturedScreenMessages()
+        assertEquals(3, msgs.size)
+        assertEquals("/after-pause", msgs.last().optString(MessageKey.NAME))
+        assertNotEquals(bridgeId, appStateManager.getBoundScreenViewIdForActivity(newHost))
+    }
+
+    @Test
+    fun testPausedWhileChangingConfigurationsWithFlagOffClearsPendingConfigChange() {
+        autoLogPageViewEnabled = true
+        val host1 = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(host1.taskId).thenReturn(60)
+        Mockito.`when`(host1.isChangingConfigurations).thenReturn(true)
+
+        val oldController = Mockito.mock(NavController::class.java)
+        Mockito.`when`(oldController.context).thenReturn(host1)
+        val oldDest = Mockito.mock(NavDestination::class.java)
+        Mockito.`when`(oldDest.route).thenReturn("cart")
+        val oldLifecycle = Mockito.mock(Lifecycle::class.java)
+        Mockito.`when`(oldLifecycle.currentState).thenReturn(Lifecycle.State.RESUMED)
+        val oldEntry = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(oldEntry.id).thenReturn("entry-pause-flag-off-1")
+        val oldOwner: LifecycleOwner = oldEntry
+        Mockito.`when`(oldOwner.lifecycle).thenReturn(oldLifecycle)
+        Mockito.`when`(oldController.currentDestination).thenReturn(oldDest)
+        Mockito.`when`(oldController.currentBackStackEntry).thenReturn(oldEntry)
+
+        appStateManager.onActivityResumed(host1)
+        NavigationScreenBridge.track(oldController)
+        try {
+            mp.Internal().logScreenFromBridge(MPEvent.Builder("BridgePauseFlagOff").build())
+            flushFrames()
+            assertEquals(1, capturedScreenMessages().size)
+
+            appStateManager.onActivityPaused(host1)
+            appStateManager.onActivityDestroyed(host1)
+            NavigationScreenBridge.untrack(oldController)
+
+            val host2 = Mockito.mock(SampleMainActivity::class.java)
+            Mockito.`when`(host2.taskId).thenReturn(60)
+            Mockito.`when`(host2.isChangingConfigurations).thenReturn(true)
+            appStateManager.onActivityCreated(host2, Mockito.mock(Bundle::class.java))
+            appStateManager.onActivityResumed(host2)
+
+            val pendingField = AutoScreenTracker::class.java.getDeclaredField("pendingConfigChangeVisit").apply { isAccessible = true }
+            assertNotNull(pendingField.get(autoScreenTracker))
+
+            autoLogPageViewEnabled = false
+            appStateManager.onActivityPaused(host2)
+            assertNull(pendingField.get(autoScreenTracker))
+        } finally {
+            NavigationScreenBridge.untrack(oldController)
         }
     }
 
@@ -7712,6 +8702,300 @@ class AutoScreenTrackingTest {
         } finally {
             Logger.setLogHandler(previousHandler)
             Logger.setMinLogLevel(previousMinLevel, previousExplicit)
+        }
+    }
+
+    private fun findClaimForToken(claimToken: Any): Any {
+        val claimsField = AutoScreenTracker::class.java.getDeclaredField("composeScreenClaims").apply { isAccessible = true }
+        val claims = claimsField.get(autoScreenTracker) as List<*>
+        return checkNotNull(
+            claims.firstOrNull { candidate ->
+                candidate != null &&
+                    candidate.javaClass.getDeclaredField("claimToken").apply { isAccessible = true }.get(candidate) === claimToken
+            },
+        )
+    }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun testFlagOnDismissDialogDoesNotSkipHomeClaimWhenActiveVisitSharesControllerId() {
+        autoLogPageViewEnabled = true
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(66)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+        val homeEntry = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(homeEntry.id).thenReturn("entry-home-shared")
+        val dialogEntry = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(dialogEntry.id).thenReturn("entry-dialog-shared")
+
+        val homeToken = Any()
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = homeToken,
+                screenName = "Home",
+                owner = homeEntry,
+            ),
+        )
+        flushFrames()
+        val dialogToken = Any()
+        assertTrue(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = dialogToken,
+                screenName = "Dialog",
+                owner = dialogEntry,
+            ),
+        )
+        flushFrames()
+        val dialogId = appStateManager.getCurrentScreenViewId()
+        assertNotNull(dialogId)
+
+        // Force the active dialog visit to share the home claim's controllerId.
+        val homeClaim = findClaimForToken(homeToken)
+        val homeControllerId = homeClaim.javaClass.getDeclaredField("controllerId").apply { isAccessible = true }.getInt(homeClaim)
+        val visitsField = AutoScreenTracker::class.java.getDeclaredField("autoLoggedVisits").apply { isAccessible = true }
+        val visits = visitsField.get(autoScreenTracker) as MutableList<Any>
+        val activeVisit = visits.last()
+        val visitClass = activeVisit.javaClass
+        val replacedVisit = visitClass.getDeclaredConstructor(
+            java.lang.ref.WeakReference::class.java,
+            String::class.java,
+            String::class.java,
+            String::class.java,
+            Int::class.javaPrimitiveType,
+        ).newInstance(
+            visitClass.getDeclaredField("activityRef").apply { isAccessible = true }.get(activeVisit),
+            visitClass.getDeclaredField("screenViewId").apply { isAccessible = true }.get(activeVisit),
+            visitClass.getDeclaredField("destinationIdentity").apply { isAccessible = true }.get(activeVisit),
+            visitClass.getDeclaredField("screenName").apply { isAccessible = true }.get(activeVisit),
+            homeControllerId,
+        )
+        visits[visits.lastIndex] = replacedVisit
+
+        val queued = autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "home",
+            destinationIdentity = "entry-home-shared",
+            controllerId = System.identityHashCode(controller),
+            destinationOwner = homeEntry,
+            requiresExactDestinationOwner = true,
+            destinationEntryId = "entry-home-shared",
+            destinationController = controller,
+        )
+        assertFalse(queued)
+        assertNull(appStateManager.getBoundScreenViewIdForActivity(mainActivity))
+        flushFrames()
+
+        val msgs = capturedScreenMessages()
+        assertEquals(3, msgs.size)
+        assertEquals("Home", msgs.last().optString(MessageKey.NAME))
+        assertNotEquals(dialogId, appStateManager.getCurrentScreenViewId())
+    }
+
+    @Test
+    fun testFlushPendingNavLogsFallsBackToRawRouteWhenComposeAttributesProviderThrows() {
+        autoLogPageViewEnabled = true
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(70)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val entry = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(entry.id).thenReturn("entry-attrs-throw")
+        val claimToken = Any()
+        assertFalse(
+            autoScreenTracker.onComposeScreenClaimed(
+                activity = mainActivity,
+                claimToken = claimToken,
+                screenName = "ThrowingClaim",
+                attributesProvider = { throw RuntimeException("boom") },
+                owner = entry,
+            ),
+        )
+
+        var onLoggedCalled = false
+        val queued = autoScreenTracker.onNavigationDestinationChanged(
+            activity = mainActivity,
+            screenName = "raw_route_fallback",
+            destinationIdentity = "entry-attrs-throw",
+            controllerId = 91,
+            destinationOwner = entry,
+            requiresExactDestinationOwner = true,
+            destinationEntryId = "entry-attrs-throw",
+            onLogged = { onLoggedCalled = true },
+        )
+        assertFalse(queued)
+        flushFrames()
+
+        val msgs = capturedScreenMessages()
+        assertEquals(1, msgs.size)
+        assertEquals("raw_route_fallback", msgs.last().optString(MessageKey.NAME))
+        assertTrue(onLoggedCalled)
+    }
+
+    @Test
+    fun testWrapperRouteRotationOnExcludedDestinationSkipsCarryOverAndDoesNotReplayAfterSecondResume() {
+        val oldHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(oldHost.taskId).thenReturn(71)
+        Mockito.`when`(oldHost.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityResumed(oldHost)
+        mp.Internal().reportWrapperRoute("/before-excluded", "/before-excluded", null, oldHost)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertNotNull(appStateManager.getBoundScreenViewIdForActivity(oldHost))
+
+        appStateManager.onActivityPaused(oldHost)
+        appStateManager.onActivityDestroyed(oldHost)
+
+        val newHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(newHost.taskId).thenReturn(71)
+        Mockito.`when`(newHost.isChangingConfigurations).thenReturn(false)
+        AutoScreenTracker.registerNavigationCallbacks(
+            resetCallback = Runnable {},
+            clearEntriesCallback = Runnable {},
+            queryCallback = { AutoScreenTracker.SingleControllerState.Suppressed(controllerId = 88, isExcludedRoute = true) },
+        )
+        try {
+            appStateManager.onActivityCreated(newHost, Mockito.mock(Bundle::class.java))
+            appStateManager.onActivityResumed(newHost)
+            flushFrames()
+
+            assertNull(appStateManager.getBoundScreenViewIdForActivity(newHost))
+            assertEquals(1, capturedScreenMessages().size)
+
+            appStateManager.onActivityPaused(newHost)
+            appStateManager.onActivityResumed(newHost)
+            flushFrames()
+
+            assertNull(appStateManager.getBoundScreenViewIdForActivity(newHost))
+            assertEquals(1, capturedScreenMessages().size)
+        } finally {
+            AutoScreenTracker.resetNavigationListeners()
+        }
+    }
+
+    @Test
+    fun testWrapperRouteFreshReplacementReportOnExcludedDestinationSuppressesWhileExcludedAndReplaysAfterUntrack() {
+        val oldHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(oldHost.taskId).thenReturn(72)
+        Mockito.`when`(oldHost.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityResumed(oldHost)
+        mp.Internal().reportWrapperRoute("/before-excluded", "/before-excluded", mapOf("step" to "1"), oldHost)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertNotNull(appStateManager.getBoundScreenViewIdForActivity(oldHost))
+
+        appStateManager.onActivityPaused(oldHost)
+        appStateManager.onActivityDestroyed(oldHost)
+
+        val newHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(newHost.taskId).thenReturn(72)
+        Mockito.`when`(newHost.isChangingConfigurations).thenReturn(false)
+        var excluded = true
+        AutoScreenTracker.registerNavigationCallbacks(
+            resetCallback = Runnable {},
+            clearEntriesCallback = Runnable {},
+            queryCallback = {
+                if (excluded) {
+                    AutoScreenTracker.SingleControllerState.Suppressed(controllerId = 89, isExcludedRoute = true)
+                } else {
+                    AutoScreenTracker.SingleControllerState.None
+                }
+            },
+        )
+        try {
+            appStateManager.onActivityCreated(newHost, Mockito.mock(Bundle::class.java))
+            mp.Internal().reportWrapperRoute("/before-excluded", "/before-excluded", mapOf("step" to "2"), newHost)
+            appStateManager.onActivityResumed(newHost)
+            flushFrames()
+
+            assertNull(appStateManager.getBoundScreenViewIdForActivity(newHost))
+            assertEquals(1, capturedScreenMessages().size)
+
+            appStateManager.onActivityPaused(newHost)
+            appStateManager.onActivityResumed(newHost)
+            flushFrames()
+
+            assertNull(appStateManager.getBoundScreenViewIdForActivity(newHost))
+            assertEquals(1, capturedScreenMessages().size)
+
+            excluded = false
+            appStateManager.onActivityPaused(newHost)
+            appStateManager.onActivityResumed(newHost)
+            flushFrames()
+
+            val msgs = capturedScreenMessages()
+            assertEquals(2, msgs.size)
+            assertEquals("/before-excluded", msgs.last().optString(MessageKey.NAME))
+            assertEquals("2", msgs.last().optJSONObject(MessageKey.ATTRIBUTES)?.optString("step"))
+            assertNotNull(appStateManager.getBoundScreenViewIdForActivity(newHost))
+        } finally {
+            AutoScreenTracker.resetNavigationListeners()
+        }
+    }
+
+    @Test
+    fun testWrapperRouteWithPendingBridgeVisitOnExcludedDestinationSuppressesSecondResumeAndReplaysAfterUntrack() {
+        val oldHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(oldHost.taskId).thenReturn(73)
+        Mockito.`when`(oldHost.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityResumed(oldHost)
+        mp.Internal().reportWrapperRoute("/before-bridge-excl", "/before-bridge-excl", null, oldHost)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+
+        mp.Internal().logScreenFromBridge(MPEvent.Builder("BridgeBeforeExcluded").build())
+        flushFrames()
+        assertEquals(2, capturedScreenMessages().size)
+        assertNotNull(appStateManager.getBoundScreenViewIdForActivity(oldHost))
+
+        appStateManager.onActivityPaused(oldHost)
+        appStateManager.onActivityDestroyed(oldHost)
+
+        val newHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(newHost.taskId).thenReturn(73)
+        Mockito.`when`(newHost.isChangingConfigurations).thenReturn(false)
+        var excluded = true
+        AutoScreenTracker.registerNavigationCallbacks(
+            resetCallback = Runnable {},
+            clearEntriesCallback = Runnable {},
+            queryCallback = {
+                if (excluded) {
+                    AutoScreenTracker.SingleControllerState.Suppressed(controllerId = 90, isExcludedRoute = true)
+                } else {
+                    AutoScreenTracker.SingleControllerState.None
+                }
+            },
+        )
+        try {
+            appStateManager.onActivityCreated(newHost, Mockito.mock(Bundle::class.java))
+            appStateManager.onActivityResumed(newHost)
+            flushFrames()
+
+            assertNull(appStateManager.getBoundScreenViewIdForActivity(newHost))
+            assertEquals(2, capturedScreenMessages().size)
+
+            appStateManager.onActivityPaused(newHost)
+            appStateManager.onActivityResumed(newHost)
+            flushFrames()
+
+            assertNull(appStateManager.getBoundScreenViewIdForActivity(newHost))
+            assertEquals(2, capturedScreenMessages().size)
+
+            excluded = false
+            appStateManager.onActivityPaused(newHost)
+            appStateManager.onActivityResumed(newHost)
+            flushFrames()
+
+            val msgs = capturedScreenMessages()
+            assertEquals(3, msgs.size)
+            assertEquals("/before-bridge-excl", msgs.last().optString(MessageKey.NAME))
+            assertNotNull(appStateManager.getBoundScreenViewIdForActivity(newHost))
+        } finally {
+            AutoScreenTracker.resetNavigationListeners()
         }
     }
 }

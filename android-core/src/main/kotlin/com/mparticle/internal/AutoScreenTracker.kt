@@ -177,6 +177,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         var lastEmittedRouteKey: String? = null,
         var lastEmittedScreenName: String? = null,
         var lastEmittedScreenViewId: String? = null,
+        var suppressedByExcludedNavRoute: Boolean = false,
     )
 
     private class WrapperRouteScreenViewId(val screenViewId: String, val sessionId: String?)
@@ -191,6 +192,8 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         var lastEmittedScreenName: String?,
         var lastEmittedScreenViewId: String?,
         val capturedAtMs: Long,
+        val sourceActivityRef: WeakReference<Activity>? = null,
+        var routeChangedDuringConfigChange: Boolean = false,
     )
 
     private class WrapperRouteEmission(
@@ -221,6 +224,10 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         val onLogged: (() -> Unit)? = null,
         val destinationOwnerRef: WeakReference<Any>? = null,
         val requiresExactDestinationOwner: Boolean = true,
+        val destinationEntryId: String? = null,
+        val destinationControllerRef: WeakReference<Any>? = null,
+        val destinationClassName: String? = null,
+        val isDialogDestination: Boolean = false,
         val displacedVisit: AutoActivityVisit? = null,
         val displacedBridgeClaim: BridgeActivityClaim? = null,
         val initialFrames: Int = 1,
@@ -865,18 +872,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             destinationClassName,
             isDialogDestination,
         )
-        for (existingClaim in composeScreenClaims) {
-            if (
-                existingClaim.activityRef?.get() === resolved &&
-                isComposeClaimOwnedByExcludedNavRouteLocked(
-                    activity = resolved,
-                    claimOwner = existingClaim.ownerRef?.get(),
-                    allowUnmatchedFragmentTagFallback = false,
-                )
-            ) {
-                existingClaim.rejectedForExcludedNavRoute = true
-            }
-        }
+        markClaimsOwnedByExcludedNavRouteLocked(resolved)
         val newMark = findExcludedNavRouteMarkLocked(resolved, controllerId)
         val activeVisit = getActiveAutoLoggedVisitLocked(resolved)
         if (activeVisit != null) {
@@ -918,11 +914,12 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
     }
 
     private fun refreshExcludedNavRouteMarksFromBridge(activity: Activity, reevaluateOnRemoval: Boolean = false) {
-        val (trackedIds, excludedSnapshots) = queryExcludedNavigationDestinations(activity)
+        val (trackedIds, excludedSnapshots) = queryExcludedDestinations(activity)
         if (trackedIds.isEmpty() && excludedSnapshots.isEmpty()) {
             return
         }
-        val allowLooseFragmentOwner = allowsLooseFragmentOwner(activity)
+        val liveControllerState = querySingleNavigationController(activity)
+        val allowLooseFragmentOwner = allowsLooseFragmentOwner(activity, liveControllerState)
         val excludedByController = HashMap<Int, ExcludedNavigationSnapshot>(excludedSnapshots.size)
         for (snapshot in excludedSnapshots) {
             excludedByController[snapshot.controllerId] = snapshot
@@ -970,19 +967,20 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                             destinationClassName = snapshot.destinationClassName,
                             isDialogDestination = snapshot.isDialogDestination,
                         )
+                        markClaimsOwnedByExcludedNavRouteLocked(activity)
                         val activeVisit = getActiveAutoLoggedVisitLocked(activity)
-                        if (activeVisit != null && (allowLooseFragmentOwner || activeVisit.controllerId == snapshot.controllerId)) {
-                            clearAutoBoundVisitLocked(activity, activeVisit.controllerId)
+                        if (activeVisit != null) {
+                            val clearActive = allowLooseFragmentOwner ||
+                                activeVisit.controllerId == snapshot.controllerId ||
+                                isVisitOwnedByExcludedRouteLocked(activity, activeVisit, allowLooseFragmentOwner)
+                            if (clearActive) {
+                                clearAutoBoundVisitLocked(activity, activeVisit.controllerId)
+                            }
                         }
                     }
                 }
             }
-            if (
-                reevaluateOnRemoval &&
-                !autoTrackingActive &&
-                removedAny &&
-                shouldReevaluateMountedComposeClaimLocked(activity)
-            ) {
+            if (reevaluateOnRemoval && !autoTrackingActive && removedAny && shouldReevaluateMountedComposeClaimLocked(activity)) {
                 reevaluateTarget = activity
             }
         }
@@ -992,6 +990,22 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
     internal fun resolvePlacementReservationOwner(activity: Activity): AppStateManager.PendingReservationOwner {
         val controllerState = querySingleNavigationController(activity)
         return synchronized(this) {
+            if (controllerState is SingleControllerState.Suppressed && controllerState.isExcludedRoute) {
+                return@synchronized AppStateManager.PendingReservationOwner(
+                    controllerId = controllerState.controllerId,
+                    fromExcludedRoute = true,
+                )
+            }
+            val latestPending = pendingNavLogs.lastOrNull { it.activityRef.get() === activity }
+            if (latestPending != null) {
+                val fromExcluded = findExcludedNavRouteMarkLocked(activity, latestPending.controllerId) != null ||
+                    AutoScreenSkipList.isRouteExcluded(latestPending.screenName) ||
+                    (controllerState is SingleControllerState.Multiple && hasActiveExcludedNavRouteForActivityLocked(activity))
+                return@synchronized AppStateManager.PendingReservationOwner(
+                    controllerId = latestPending.controllerId,
+                    fromExcludedRoute = fromExcluded,
+                )
+            }
             when (controllerState) {
                 is SingleControllerState.Suppressed -> AppStateManager.PendingReservationOwner(
                     controllerId = controllerState.controllerId,
@@ -1228,14 +1242,14 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         return false
     }
 
-    private fun matchingExcludedNavControllerIdsLocked(
+    private fun matchingExcludedNavMarksLocked(
         activity: Activity,
         claimOwner: Any?,
         allowLooseFragmentOwner: Boolean = true,
         includeCovered: Boolean = true,
         allowUnmatchedFragmentTagFallback: Boolean = true,
-    ): Set<Int> {
-        val matchedIds = HashSet<Int>()
+    ): List<ExcludedNavRouteMark> {
+        val matched = ArrayList<ExcludedNavRouteMark>()
         val iterator = excludedNavRouteMarks.iterator()
         while (iterator.hasNext()) {
             val mark = iterator.next()
@@ -1265,12 +1279,26 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     else -> true
                 }
                 if (ownerMatches) {
-                    matchedIds.add(mark.controllerId)
+                    matched.add(mark)
                 }
             }
         }
-        return matchedIds
+        return matched
     }
+
+    private fun matchingExcludedNavControllerIdsLocked(
+        activity: Activity,
+        claimOwner: Any?,
+        allowLooseFragmentOwner: Boolean = true,
+        includeCovered: Boolean = true,
+        allowUnmatchedFragmentTagFallback: Boolean = true,
+    ): Set<Int> = matchingExcludedNavMarksLocked(
+        activity = activity,
+        claimOwner = claimOwner,
+        allowLooseFragmentOwner = allowLooseFragmentOwner,
+        includeCovered = includeCovered,
+        allowUnmatchedFragmentTagFallback = allowUnmatchedFragmentTagFallback,
+    ).mapTo(HashSet()) { it.controllerId }
 
     private fun isComposeClaimOnExcludedNavRouteLocked(activity: Activity, claimOwner: Any?, allowLooseFragmentOwner: Boolean = true): Boolean =
         matchingExcludedNavControllerIdsLocked(activity, claimOwner, allowLooseFragmentOwner).isNotEmpty()
@@ -1290,6 +1318,97 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             includeCovered = false,
             allowUnmatchedFragmentTagFallback = allowUnmatchedFragmentTagFallback,
         ).isNotEmpty()
+    }
+
+    private fun markClaimsOwnedByExcludedNavRouteLocked(activity: Activity) {
+        for (existingClaim in composeScreenClaims) {
+            if (existingClaim.activityRef?.get() !== activity) {
+                continue
+            }
+            val claimOwner = existingClaim.ownerRef?.get() ?: continue
+            if (isComposeClaimOwnedByExcludedNavRouteLocked(activity, claimOwner, allowUnmatchedFragmentTagFallback = false)) {
+                existingClaim.rejectedForExcludedNavRoute = true
+            }
+        }
+    }
+
+    private fun matchesComposeClaimDestinationOwnerLocked(
+        activity: Activity,
+        claimOwner: Any,
+        destinationOwner: Any,
+        requiresExactDestinationOwner: Boolean,
+        destinationEntryId: String?,
+        destinationController: Any?,
+        destinationClassName: String?,
+        isDialogDestination: Boolean,
+    ): Boolean {
+        if (claimOwner === destinationOwner) {
+            return true
+        }
+        if (requiresExactDestinationOwner || claimOwner === activity) {
+            return false
+        }
+        if (destinationOwner.javaClass != Any::class.java && destinationOwner.javaClass.isInstance(claimOwner)) {
+            return false
+        }
+        val tempMark = ExcludedNavRouteMark(
+            activityRef = WeakReference(activity),
+            controllerId = 0,
+            destinationOwnerRef = WeakReference(destinationOwner),
+            requiresExactDestinationOwner = false,
+            destinationEntryId = destinationEntryId,
+            destinationControllerRef = destinationController?.let { WeakReference(it) },
+            destinationClassName = destinationClassName,
+            isDialogDestination = isDialogDestination,
+        )
+        return matchesFragmentDestinationOwner(
+            activity = activity,
+            mark = tempMark,
+            claimOwner = claimOwner,
+            allowUnmatchedTagFallback = false,
+        )
+    }
+
+    private fun findMatchingMountedComposeClaimForDestinationLocked(
+        activity: Activity,
+        destinationOwner: Any?,
+        requiresExactDestinationOwner: Boolean,
+        destinationEntryId: String?,
+        destinationController: Any?,
+        destinationClassName: String?,
+        isDialogDestination: Boolean,
+        onlyClaimControllerId: Int = 0,
+    ): ComposeScreenClaim? {
+        pruneComposeClaimsLocked()
+        val entryOwner = destinationOwner ?: return null
+        var found: ComposeScreenClaim? = null
+        for (claim in composeScreenClaims) {
+            if (claim.activityRef?.get() !== activity || claim.rejectedForExcludedNavRoute) {
+                continue
+            }
+            if (onlyClaimControllerId != 0 && claim.controllerId != onlyClaimControllerId) {
+                continue
+            }
+            val claimOwner = claim.ownerRef?.get() ?: continue
+            if (isComposeClaimOnExcludedNavRouteLocked(activity, claimOwner, allowLooseFragmentOwner = false)) {
+                continue
+            }
+            if (
+                matchesComposeClaimDestinationOwnerLocked(
+                    activity = activity,
+                    claimOwner = claimOwner,
+                    destinationOwner = entryOwner,
+                    requiresExactDestinationOwner = requiresExactDestinationOwner,
+                    destinationEntryId = destinationEntryId,
+                    destinationController = destinationController,
+                    destinationClassName = destinationClassName,
+                    isDialogDestination = isDialogDestination,
+                )
+            ) {
+                found = claim
+            }
+        }
+        return found
     }
 
     private fun isVisitOwnedByExcludedRouteLocked(
@@ -1423,6 +1542,9 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
     ): WrapperHostRoute {
         val existing = findWrapperHostRouteLocked(activity)
         if (existing != null) {
+            if (existing.screenName != screenName || existing.routeKey != routeKey) {
+                existing.suppressedByExcludedNavRoute = false
+            }
             existing.screenName = screenName
             existing.routeKey = routeKey
             existing.attributes = attributes
@@ -2463,6 +2585,9 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             } else {
                 cancelPendingActivityLocked()
                 cancelPendingNavLogLocked(onlyForActivity = activity)
+                var wrapperRouteChangedBeforeResume =
+                    findWrapperHostRouteLocked(activity)?.let { it.lastEmittedScreenViewId == null } == true
+                var wrapperRouteWasRecreated = false
                 val pendingWrapper = pendingConfigChangeWrapperRoute
                 if (pendingWrapper != null) {
                     val elapsed = nowMs - pendingWrapper.capturedAtMs
@@ -2474,7 +2599,16 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                         appStateManager.wasLastResumedActivityRecreated(activity)
                     ) {
                         pendingConfigChangeWrapperRoute = null
+                        wrapperRouteWasRecreated = true
                         val existingForReplacement = findWrapperHostRouteLocked(activity)
+                        wrapperRouteChangedBeforeResume = if (existingForReplacement != null) {
+                            existingForReplacement.routeKey != pendingWrapper.lastEmittedRouteKey ||
+                                existingForReplacement.screenName != pendingWrapper.lastEmittedScreenName
+                        } else {
+                            pendingWrapper.routeChangedDuringConfigChange ||
+                                pendingWrapper.routeKey != pendingWrapper.lastEmittedRouteKey ||
+                                pendingWrapper.screenName != pendingWrapper.lastEmittedScreenName
+                        }
                         val transferred = if (existingForReplacement != null) {
                             if (existingForReplacement.lastEmittedScreenViewId == null) {
                                 existingForReplacement.lastEmittedRouteKey = pendingWrapper.lastEmittedRouteKey
@@ -2497,6 +2631,8 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                             merged
                         }
                         val configChange = pendingConfigChangeVisit
+                        val isExcludedNavDestination =
+                            controllerState is SingleControllerState.Suppressed && controllerState.isExcludedRoute
                         if (
                             configChange != null &&
                             !configChange.isBridgeClaim &&
@@ -2506,6 +2642,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                             autoTrackingActive &&
                             !isWrapperActivityBlockedLocked(activity) &&
                             !AutoScreenSkipList.isRouteExcluded(transferred.screenName) &&
+                            !isExcludedNavDestination &&
                             appStateManager.getBoundScreenViewIdForActivity(activity) == null &&
                             !appStateManager.isEarlyManualLogRecordedForActivity(activity) &&
                             transferred.lastEmittedScreenViewId != null &&
@@ -2530,7 +2667,8 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                             configChange.activityClassName == activity.javaClass.name &&
                             configChange.taskId == activity.taskId &&
                             (
-                                transferred.lastEmittedRouteKey != transferred.routeKey ||
+                                isExcludedNavDestination ||
+                                    transferred.lastEmittedRouteKey != transferred.routeKey ||
                                     transferred.lastEmittedScreenName != transferred.screenName
                                 )
                         ) {
@@ -2547,6 +2685,11 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     cancelPendingWrapperMissingRouteWarningLocked()
                     lastPausedActiveVisit = null
                     skippedInterstitialReturnVisit = null
+                    val isExcludedNavDestination =
+                        controllerState is SingleControllerState.Suppressed && controllerState.isExcludedRoute
+                    if (!isExcludedNavDestination || wrapperRouteChangedBeforeResume) {
+                        activeWrapperRoute.suppressedByExcludedNavRoute = false
+                    }
                     val pendingBridge = pendingConfigChangeVisit
                     if (pendingBridge != null && pendingBridge.isBridgeClaim) {
                         val elapsed = nowMs - pendingBridge.capturedAtMs
@@ -2574,8 +2717,13 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                                     controllerState !is SingleControllerState.Suppressed &&
                                     controllerState !is SingleControllerState.Multiple &&
                                     queuedList.size <= 1
+                            var suppressWrapperReplay = false
                             if (!eligibleForCarryOver) {
                                 pendingConfigChangeVisit = null
+                                suppressWrapperReplay =
+                                    (controllerState is SingleControllerState.Suppressed && controllerState.isExcludedRoute) ||
+                                    alreadyBound ||
+                                    hasEarlyManual
                             } else {
                                 val currentNavIdentity = queuedNav?.destinationIdentity
                                     ?: (controllerState as? SingleControllerState.Destination)?.destinationIdentity
@@ -2602,7 +2750,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                                             pendingBridge.destinationIdentity == queuedNav.destinationIdentity
                                     pendingBridge.destinationIdentity != null ->
                                         currentNavIdentity == pendingBridge.destinationIdentity
-                                    else -> currentNavIdentity == null && queuedList.isEmpty()
+                                    else -> !wrapperRouteChangedBeforeResume && currentNavIdentity == null && queuedList.isEmpty()
                                 }
                                 if (canCarryOver) {
                                     carriedOverNavCallback = queuedNav?.onLogged
@@ -2651,11 +2799,25 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                                 }
                                 return@synchronized null
                             }
+                            if (suppressWrapperReplay && !wrapperRouteChangedBeforeResume) {
+                                if (isExcludedNavDestination) {
+                                    activeWrapperRoute.suppressedByExcludedNavRoute = true
+                                }
+                                return@synchronized null
+                            }
                         } else if (pendingBridge.resumedActivityRef != null && pendingBridge.resumedActivityRef?.get() !== activity) {
                             pendingConfigChangeVisit = null
                         }
                     }
                     if (hasActiveBridgeClaimLocked(activity)) {
+                        return@synchronized null
+                    }
+                    if (
+                        isExcludedNavDestination &&
+                        !wrapperRouteChangedBeforeResume &&
+                        (wrapperRouteWasRecreated || activeWrapperRoute.suppressedByExcludedNavRoute)
+                    ) {
+                        activeWrapperRoute.suppressedByExcludedNavRoute = true
                         return@synchronized null
                     }
                     if (AutoScreenSkipList.isRouteExcluded(activeWrapperRoute.screenName)) {
@@ -3177,6 +3339,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 }
                 val wrapperFallback = synchronized(this) {
                     val wrapperRoute = findWrapperHostRouteLocked(candidate) ?: return@synchronized null
+                    wrapperRoute.suppressedByExcludedNavRoute = false
                     clearPendingConfigChangeForActivityLocked(candidate)
                     if (isWrapperActivityBlockedLocked(candidate)) {
                         return@synchronized null
@@ -3324,6 +3487,27 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             }
             pruneWrapperHostRoutesLocked()
             if (!isLiveWrapperCandidateLocked(targetHost)) {
+                if (
+                    !targetHost.isFinishing &&
+                    isActivityDestroyedNoPruneLocked(targetHost) &&
+                    !isWrapperHostActivityExcludedLocked(targetHost)
+                ) {
+                    val pendingWrapper = pendingConfigChangeWrapperRoute
+                    if (
+                        pendingWrapper != null &&
+                        pendingWrapper.sourceActivityRef?.get() === targetHost &&
+                        pendingWrapper.activityClassName == targetHost.javaClass.name &&
+                        pendingWrapper.taskId == targetHost.taskId &&
+                        (nowMs - pendingWrapper.capturedAtMs) in 0L..CONFIG_CHANGE_TTL_MS
+                    ) {
+                        pendingWrapper.routeChangedDuringConfigChange =
+                            pendingWrapper.lastEmittedRouteKey != routeKey ||
+                            pendingWrapper.lastEmittedScreenName != screenName
+                        pendingWrapper.screenName = screenName
+                        pendingWrapper.routeKey = routeKey
+                        pendingWrapper.attributes = attributes
+                    }
+                }
                 return@synchronized null
             }
             if (isWrapperActivityBlockedLocked(targetHost)) {
@@ -3335,8 +3519,17 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             val activeActivity = appStateManager.currentActivity?.get()
             val awaitingLateBridgeCarryOver = pendingConfigChangeVisit?.let { pending ->
                 pending.isBridgeClaim &&
-                    pending.resumedActivityRef?.get() === targetHost &&
-                    (nowMs - pending.capturedAtMs) in 0L..CONFIG_CHANGE_TTL_MS
+                    (nowMs - pending.capturedAtMs) in 0L..CONFIG_CHANGE_TTL_MS &&
+                    (
+                        pending.resumedActivityRef?.get() === targetHost ||
+                            (
+                                pending.resumedActivityRef == null &&
+                                    pending.destinationIdentity != null &&
+                                    pending.activityClassName == targetHost.javaClass.name &&
+                                    pending.taskId == targetHost.taskId &&
+                                    appStateManager.wasLastResumedActivityRecreated(targetHost)
+                                )
+                        )
             } == true
             if (!awaitingLateBridgeCarryOver) {
                 cancelPendingActivityLocked(onlyForActivity = targetHost)
@@ -3427,23 +3620,34 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         claim: ComposeScreenClaim,
         adoptPending: Boolean,
         preservePending: Boolean = false,
+        targetActivity: Activity? = null,
+        explicitScreenViewId: String? = null,
+        bindToActivity: Boolean = true,
     ): Boolean {
         val supersededVisit = activity?.let { target ->
             synchronized(this) {
                 getActiveAutoLoggedVisitLocked(target)?.takeIf { it.controllerId != claim.controllerId }
             }
         }
-        val attrs = claim.readAttributes()
+        val attrs = try {
+            claim.readAttributes()
+        } catch (e: Exception) {
+            Logger.warning(e, "Failed to read screen attributes provider")
+            return false
+        }
         val screenViewId = logAutoScreenEvent(
             screenName = claim.screenName,
             adoptPending = adoptPending,
             customAttributes = attrs,
             includeAutoPageViewAttribute = false,
+            targetActivity = targetActivity,
             preservePending = preservePending,
+            explicitScreenViewId = explicitScreenViewId,
+            bindToActivity = bindToActivity,
         )
         if (screenViewId != null) {
             synchronized(this) {
-                if (composeScreenClaims.any { it === claim }) {
+                if (bindToActivity && composeScreenClaims.any { it === claim }) {
                     if (supersededVisit != null) {
                         claim.supersededControllerId = supersededVisit.controllerId
                         claim.supersededNavVisit = supersededVisit.controllerId != 0 &&
@@ -3484,9 +3688,11 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             if (pendingWrapperMissingRouteHostRef?.get() === activity) {
                 cancelPendingWrapperMissingRouteWarningLocked()
             }
-            clearPendingConfigChangeForActivityLocked(activity)
+            val autoTrackingActive = isTrackingPermitted() && !manualScreenLoggingDetected
+            if (!activity.isChangingConfigurations || !autoTrackingActive) {
+                clearPendingConfigChangeForActivityLocked(activity)
+            }
             if (!isActivitySkipped(activity)) {
-                val autoTrackingActive = isTrackingPermitted() && !manualScreenLoggingDetected
                 val logged = getActiveAutoLoggedVisitLocked(activity)
                 val bridgeClaim = if (logged == null && autoTrackingActive) getActiveBridgeClaimLocked(activity) else null
                 val activeSessionId = currentActiveSessionId()
@@ -3528,6 +3734,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             if (pendingWrapperMissingRouteHostRef?.get() === activity) {
                 cancelPendingWrapperMissingRouteWarningLocked()
             }
+            val priorPendingConfigChange = pendingConfigChangeVisit?.takeIf { it.resumedActivityRef?.get() === activity }
             clearPendingConfigChangeForActivityLocked(activity)
             if (lastPausedActiveVisit?.activityRef?.get() === activity) {
                 lastPausedActiveVisit = null
@@ -3567,6 +3774,15 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                         capturedAtMs = nowMs,
                         isBridgeClaim = true,
                     )
+                } else if (
+                    priorPendingConfigChange != null &&
+                    priorPendingConfigChange.activityClassName == activity.javaClass.name &&
+                    priorPendingConfigChange.taskId == activity.taskId &&
+                    (nowMs - priorPendingConfigChange.capturedAtMs) in 0L..CONFIG_CHANGE_TTL_MS &&
+                    autoTrackingActive
+                ) {
+                    priorPendingConfigChange.resumedActivityRef = null
+                    pendingConfigChangeVisit = priorPendingConfigChange
                 }
             }
             if (activity.isChangingConfigurations && !configManager.optedOut) {
@@ -3582,6 +3798,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                         lastEmittedScreenName = existingWrapperRoute.lastEmittedScreenName,
                         lastEmittedScreenViewId = existingWrapperRoute.lastEmittedScreenViewId,
                         capturedAtMs = nowMs,
+                        sourceActivityRef = WeakReference(activity),
                     )
                 }
             }
@@ -4029,11 +4246,11 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                             isDialogDestination = isDialogDestination,
                             allowLooseFragmentOwner = allowLooseFragmentOwner,
                         )
-                    } else if (
-                        clearExcludedNavRouteAndRestoreSuspendedLocked(resolved, controllerId) &&
-                        shouldReevaluateMountedComposeClaimLocked(resolved)
-                    ) {
-                        reevaluateTarget = resolved
+                    } else {
+                        val removedMark = clearExcludedNavRouteAndRestoreSuspendedLocked(resolved, controllerId)
+                        if (removedMark && shouldReevaluateMountedComposeClaimLocked(resolved)) {
+                            reevaluateTarget = resolved
+                        }
                     }
                 }
                 return@synchronized null
@@ -4052,6 +4269,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                         destinationClassName,
                         isDialogDestination,
                     )
+                    markClaimsOwnedByExcludedNavRouteLocked(resolved)
                 } else {
                     clearActivityExcludedNavRouteLocked(resolved, controllerId)
                 }
@@ -4088,6 +4306,33 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 return false
             }
             if (tryCarryOverNavigationConfigChangeLocked(resolved, destinationIdentity, screenName, controllerId)) {
+                return true
+            }
+            val activeVisit = getActiveAutoLoggedVisitLocked(resolved)
+            val activeClaim = if (
+                activeVisit != null &&
+                isComposeVisit(activeVisit.destinationIdentity) &&
+                pendingNavLogs.none { it.activityRef.get() === resolved }
+            ) {
+                findMatchingMountedComposeClaimForDestinationLocked(
+                    activity = resolved,
+                    destinationOwner = destinationOwner,
+                    requiresExactDestinationOwner = requiresExactDestinationOwner,
+                    destinationEntryId = destinationEntryId,
+                    destinationController = destinationController,
+                    destinationClassName = destinationClassName,
+                    isDialogDestination = isDialogDestination,
+                    onlyClaimControllerId = activeVisit.controllerId,
+                )
+            } else {
+                null
+            }
+            if (
+                activeClaim != null &&
+                activeClaim.logged &&
+                activeClaim.screenViewId == activeVisit?.screenViewId &&
+                activeClaim.claimIdentity == activeVisit?.destinationIdentity
+            ) {
                 return true
             }
             val lastQueuedForController = pendingNavLogs.lastOrNull {
@@ -4129,6 +4374,10 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     onLogged = onLogged,
                     destinationOwnerRef = destinationOwner?.let { WeakReference(it) },
                     requiresExactDestinationOwner = requiresExactDestinationOwner,
+                    destinationEntryId = destinationEntryId,
+                    destinationControllerRef = destinationController?.let { WeakReference(it) },
+                    destinationClassName = destinationClassName,
+                    isDialogDestination = isDialogDestination,
                     displacedVisit = displacedVisit,
                     displacedBridgeClaim = displacedBridgeClaim,
                     initialFrames = settleFrames,
@@ -4279,6 +4528,34 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             val effectiveAdopt = capturedId == null &&
                 isLastForActivity &&
                 synchronized(this) { canAdoptPendingReservationLocked(target, entry.controllerId) }
+            val matchingClaim = synchronized(this) {
+                findMatchingMountedComposeClaimForDestinationLocked(
+                    activity = target,
+                    destinationOwner = entry.destinationOwnerRef?.get(),
+                    requiresExactDestinationOwner = entry.requiresExactDestinationOwner,
+                    destinationEntryId = entry.destinationEntryId,
+                    destinationController = entry.destinationControllerRef?.get(),
+                    destinationClassName = entry.destinationClassName,
+                    isDialogDestination = entry.isDialogDestination,
+                )
+            }
+            if (matchingClaim != null) {
+                val logged = logComposeClaimNow(
+                    activity = target,
+                    claim = matchingClaim,
+                    adoptPending = effectiveAdopt,
+                    preservePending = preservePendingOnNonAdopt && !isLastForActivity,
+                    targetActivity = targetForBinding,
+                    explicitScreenViewId = capturedId,
+                    bindToActivity = isLastForActivity,
+                )
+                if (logged) {
+                    if (invokeOnLogged) {
+                        entry.onLogged?.invoke()
+                    }
+                    continue
+                }
+            }
             val screenViewId = logAutoScreenEvent(
                 screenName = entry.screenName,
                 adoptPending = effectiveAdopt,
@@ -4407,7 +4684,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     return@synchronized false
                 }
                 if (isComposeClaimOnExcludedNavRouteLocked(target, owner, allowLooseFragmentOwner)) {
-                    if (isComposeClaimOwnedByExcludedNavRouteLocked(target, owner)) {
+                    if (isComposeClaimOwnedByExcludedNavRouteLocked(target, owner, allowUnmatchedFragmentTagFallback = true)) {
                         claim.rejectedForExcludedNavRoute = true
                     }
                     clearExcludedOwnerVisitLocked(target, owner, allowLooseFragmentOwner, claim.controllerId)
@@ -5462,7 +5739,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             false
         }
 
-        internal fun queryExcludedNavigationDestinations(activity: Activity): Pair<Set<Int>, List<ExcludedNavigationSnapshot>> = try {
+        internal fun queryExcludedDestinations(activity: Activity): Pair<Set<Int>, List<ExcludedNavigationSnapshot>> = try {
             navigationQueryExcludedDestinationsCallback.get()?.invoke(activity) ?: (emptySet<Int>() to emptyList())
         } catch (_: LinkageError) {
             emptySet<Int>() to emptyList()
