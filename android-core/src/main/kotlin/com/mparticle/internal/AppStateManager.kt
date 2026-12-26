@@ -1248,15 +1248,23 @@ constructor(context: Context, unitTesting: Boolean = false) {
             )
     }
 
-    private fun checkSessionTimeout() {
-        mConfigManager?.sessionTimeout?.toLong()?.let {
-            delayedBackgroundCheckHandler.postDelayed({
-                if (shouldEndSession()) {
-                    Logger.debug("Session timed out")
-                    endSession()
-                }
-            }, it)
+    private val sessionTimeoutCheck =
+        Runnable {
+            if (shouldEndSession()) {
+                Logger.debug("Session timed out")
+                endSession()
+            } else if ((isBackgrounded() || currentActivity == null) && session.isActive) {
+                // Too early, for example because an event was logged in the background, or audio is playing.
+                checkSessionTimeout()
+            }
         }
+
+    private fun checkSessionTimeout() {
+        val timeout = mConfigManager?.sessionTimeout?.toLong() ?: return
+        val remaining = session.mLastEventTime + timeout - System.currentTimeMillis()
+        delayedBackgroundCheckHandler.removeCallbacks(sessionTimeoutCheck)
+        // A session ends only after more than the timeout, so check 1 ms later.
+        delayedBackgroundCheckHandler.postDelayed(sessionTimeoutCheck, (if (remaining in 0..timeout) remaining else timeout) + 1)
     }
 
     private fun initialize(

@@ -247,4 +247,47 @@ class AppStateManagerTest {
         // Make sure it doesn't crash.
         Assert.assertTrue(manager.shouldEndSession())
     }
+
+    @Test
+    fun testBackgroundTimeoutCheckRunsAgainUntilTheSessionTimedOut() {
+        val timeoutMs = 60_000
+        var elapsedMs = 10_000L
+        val posted = mutableListOf<Pair<Runnable, Long>>()
+        val configManager = Mockito.mock(ConfigManager::class.java)
+        Mockito.`when`(configManager.isEnabled).thenReturn(true)
+        Mockito.`when`(configManager.sessionTimeout).thenReturn(timeoutMs)
+        manager.setConfigManager(configManager)
+        manager.clockOverrideMs = { elapsedMs }
+        val media = MParticle.getInstance()!!.Media()
+        Mockito.`when`(media.audioPlaying).thenReturn(false)
+        Mockito.`when`(manager.delayedBackgroundCheckHandler.postDelayed(Mockito.any(), Mockito.anyLong())).thenAnswer {
+            posted.add(it.getArgument<Runnable>(0) to it.getArgument<Long>(1))
+        }
+
+        manager.onActivityResumed(activity)
+        manager.onActivityPaused(activity)
+        elapsedMs += AppStateManager.ACTIVITY_DELAY
+        posted.last().first.run()
+        val session = manager.session
+        val check = posted.last().first
+
+        // An event 40 seconds before the check moves the deadline.
+        session.mLastEventTime = System.currentTimeMillis() - 40_000
+        check.run()
+        Assert.assertSame(session, manager.session)
+        Assert.assertTrue(posted.last().second in 19_000L..20_001L)
+
+        // Audio keeps the session open, and the next check waits a full timeout.
+        session.mLastEventTime = System.currentTimeMillis() - timeoutMs - 1
+        Mockito.`when`(media.audioPlaying).thenReturn(true)
+        check.run()
+        Assert.assertSame(session, manager.session)
+        Assert.assertEquals(timeoutMs + 1L, posted.last().second)
+
+        val count = posted.size
+        Mockito.`when`(media.audioPlaying).thenReturn(false)
+        check.run()
+        Assert.assertNotSame(session, manager.session)
+        Assert.assertEquals(count, posted.size)
+    }
 }
