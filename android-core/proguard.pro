@@ -297,6 +297,13 @@
 -dontwarn com.google.firebase.messaging.**
 -keep class com.google.firebase.messaging.** { *; }
 
+# Optional compileOnly AndroidX Fragment
+-dontwarn androidx.fragment.app.DialogFragment
+-dontwarn androidx.fragment.app.Fragment
+-dontwarn androidx.fragment.app.FragmentActivity
+-dontwarn androidx.fragment.app.FragmentManager
+-dontwarn androidx.fragment.app.FragmentManager$FragmentLifecycleCallbacks
+
 # Optional compileOnly AndroidX Navigation runtime
 -dontwarn androidx.lifecycle.Lifecycle
 -dontwarn androidx.lifecycle.Lifecycle$Event

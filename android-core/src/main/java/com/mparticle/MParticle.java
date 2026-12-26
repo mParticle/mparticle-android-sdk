@@ -2277,13 +2277,18 @@ public class MParticle {
     /**
      * Automatic screen tracking helpers for AndroidX Navigation and Activity/route exclusions.
      *
-     * <p>Automatic screen tracking covers {@link Activity} transitions and destinations managed by
-     * an AndroidX {@link androidx.navigation.NavController} registered via {@link #track}.
+     * <p>Automatic screen tracking covers {@link Activity} transitions, destinations managed by
+     * an AndroidX {@link androidx.navigation.NavController} registered via {@link #track}, and
+     * full-screen resumed AndroidX {@code Fragment}s (skipping {@code DialogFragment}s, hidden
+     * Fragments, library Fragments under {@code android.}, {@code androidx.}, {@code com.android.},
+     * or {@code com.google.android.}, and Fragments that do not fill the screen; for nested
+     * Fragments, only the innermost full-screen one is logged).
+     * Closing a Fragment opened with {@code add()} over another re-checks the underlying Fragment.
      * AndroidX Navigation integration requires {@code androidx.navigation:navigation-runtime}
      * 2.4.0 or later at runtime; on older Navigation runtimes, {@link #track} logs a warning and
-     * falls back safely to Activity-only automatic screen tracking without throwing. Apps that
-     * manage raw {@code FragmentManager} transactions without AndroidX Navigation should continue
-     * logging screens manually with {@link MParticle#logScreen(String)}; a manual
+     * falls back safely to Activity-only automatic screen tracking without throwing. Tabs switched
+     * with {@code FragmentTransaction.show()} and {@code hide()} are not tracked automatically;
+     * log those transitions manually with {@link MParticle#logScreen(String)}. A manual
      * {@code logScreen} call trips the native manual-logging latch and disables automatic screen
      * tracking for the current app version.
      */
@@ -2300,9 +2305,10 @@ public class MParticle {
          * {@link MParticle#start}. In Jetpack Compose, call this inside a
          * {@code DisposableEffect} keyed to the {@code NavController} (with {@link #untrack} in
          * {@code onDispose}) rather than a {@code LaunchedEffect}, so the controller is registered
-         * before the first-frame Activity fallback runs. Calling {@link MParticle#logScreen(String)} manually for raw
-         * {@code FragmentManager} screens trips the native manual-logging latch and turns off
-         * automatic screen tracking for the current app version.
+         * before the first-frame Activity fallback runs. Tabs switched with
+         * {@code FragmentTransaction.show()} and {@code hide()} are not tracked automatically.
+         * Calling {@link MParticle#logScreen(String)} manually trips the native manual-logging
+         * latch and turns off automatic screen tracking for the current app version.
          *
          * @param navController the Navigation controller whose destinations should be tracked
          */
@@ -2354,9 +2360,10 @@ public class MParticle {
 
         /**
          * Excludes one or more AndroidX Navigation routes (or resolved destination names) from
-         * automatic screen tracking. A placement requested on an excluded route still receives a
-         * fresh {@code screen_view_id} that no automatic screen view carries, and the next
-         * automatic screen does not adopt that placement ID (explicit manual
+         * automatic screen tracking. Does not exclude plain AndroidX {@code Fragment}s outside a
+         * tracked {@link androidx.navigation.NavController}. A placement requested on an excluded
+         * route still receives a fresh {@code screen_view_id} that no automatic screen view carries,
+         * and the next automatic screen does not adopt that placement ID (explicit manual
          * {@link MParticle#logScreen} calls remain unaffected and still use ordinary
          * placement-first adoption).
          *

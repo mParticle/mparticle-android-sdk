@@ -124,6 +124,14 @@
 -dontwarn com.google.firebase.messaging.FirebaseMessaging
 -dontwarn com.google.firebase.messaging.FirebaseMessagingService
 
+# Optional compileOnly androidx.fragment:fragment (guarded by FragmentScreenBridge).
+-dontwarn androidx.fragment.app.DialogFragment
+-dontwarn androidx.fragment.app.Fragment
+-dontwarn androidx.fragment.app.FragmentActivity
+-dontwarn androidx.fragment.app.FragmentManager
+-dontwarn androidx.fragment.app.FragmentManager$FragmentLifecycleCallbacks
+-keepnames class * extends androidx.fragment.app.Fragment
+
 # Optional compileOnly androidx.navigation:navigation-runtime (guarded by MParticle.Navigation).
 -dontwarn androidx.lifecycle.Lifecycle
 -dontwarn androidx.lifecycle.Lifecycle$Event
