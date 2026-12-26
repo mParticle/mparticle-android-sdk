@@ -263,6 +263,28 @@ android {
 | NodeMissing       | The required `node` dependency is not present in the $PATH variable                       |
 | DataPlanMissing   | Unable to fetch you DataPlan, could be a problem with credentials or network connectivity |
 
+## Automatic Screen Tracking
+
+When `AutoLogPageView` is turned on for your workspace, the SDK logs screen views for you.
+
+| Screen                                            | What you add                                                                                                                         |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| Activity                                          | Nothing                                                                                                                              |
+| Full-screen Fragment                              | Nothing                                                                                                                              |
+| Fragment tabs switched with `show()` and `hide()` | Not tracked. Use `replace()` if you want each tab tracked                                                                            |
+| Compose Navigation                                | `MParticle.Navigation.track(navController)`, or `rememberTrackedNavController()` from [`android-compose`](android-compose/README.md) |
+| Other Compose screens                             | `TrackScreen(name = "...")` from [`android-compose`](android-compose/README.md)                                                      |
+| React Native, Flutter, Cordova or MAUI            | Follow the README of that SDK                                                                                                        |
+
+Do not also call `MParticle.logScreen` in these apps. One call turns automatic tracking off until the next app version.
+
+To leave a screen out:
+
+- `MParticle.Navigation.excludeActivities(...)` for Activities
+- `MParticle.Navigation.excludeRoutes(...)` for tracked navigation routes. It does not apply to plain Fragments
+- `com.mparticle.NO_TRACK` set to `true` in the Activity's manifest metadata
+- `ExcludeFromScreenTracking { }` for Compose. It covers the whole Activity while it is on screen
+
 ## Downloading and configuring the mParticle Kits
 
 For information on regarding this topic please read our [Onboarding Document](ONBOARDING.md)

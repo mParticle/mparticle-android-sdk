@@ -3,6 +3,9 @@
 Optional Jetpack Compose screen-tracking helpers for the mParticle Android SDK. Core
 `android-core` never imports Jetpack Compose; add `android-compose` only when you want explicit
 Compose screen naming, Compose Navigation tracking, or per-screen automatic-tracking opt-out.
+Compose screens are not tracked automatically. Use one of the helpers below. See
+[Automatic Screen Tracking](../README.md#automatic-screen-tracking) for the full scope and opt-out
+rules.
 
 ## Usage
 
