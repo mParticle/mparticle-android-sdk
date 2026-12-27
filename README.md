@@ -278,6 +278,8 @@ When `AutoLogPageView` is turned on for your workspace, the SDK logs screen view
 
 Do not also call `MParticle.logScreen` in these apps. One call turns automatic tracking off until the next app version.
 
+With predictive back gestures in Compose Navigation, Android composes the previous destination as soon as the swipe starts and before navigation commits (and the user may cancel). Request offers once the destination reaches `RESUMED` so they are not sent with the previous screen's `screen_view_id`.
+
 To leave a screen out:
 
 - `MParticle.Navigation.excludeActivities(...)` for Activities

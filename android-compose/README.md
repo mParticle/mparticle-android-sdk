@@ -75,3 +75,9 @@ Use `rememberTrackedNavController` in place of `rememberNavController` to regist
 `NavHostController` with `MParticle.Navigation.track` and unregister it on disposal. This helper
 lives in its own source file so apps that use `TrackScreen` without
 `androidx.navigation:navigation-compose` never load Navigation classes.
+
+- **Offers and predictive back gestures:** during a back gesture, Android builds the previous
+  destination when the swipe starts, before the transition commits (and the gesture can still be
+  cancelled). Wait until the destination's lifecycle reaches `RESUMED` before requesting offers,
+  rather than requesting inside an immediate `LaunchedEffect`, so the offer is not sent with the
+  departing screen's `screen_view_id`.
