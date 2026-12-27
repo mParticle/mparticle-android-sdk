@@ -11129,6 +11129,596 @@ class AutoScreenTrackingTest {
         assertNotEquals(detailId, activityId)
         assertEquals(activityId, appStateManager.getBoundScreenViewIdForActivity(harness.activity))
     }
+
+    private fun stubFragmentLifecycle(
+        fragment: Fragment,
+        state: Lifecycle.State,
+        containerId: Int = 0,
+        activity: FragmentActivity? = null,
+        containerView: View? = null,
+        resumed: Boolean = state == Lifecycle.State.RESUMED,
+        hasView: Boolean = true,
+        view: View? = fragment.view,
+    ): Lifecycle {
+        val lifecycle = Mockito.mock(Lifecycle::class.java)
+        Mockito.`when`(lifecycle.currentState).thenAnswer { state }
+        Mockito.`when`(fragment.lifecycle).thenReturn(lifecycle)
+        Mockito.`when`(fragment.id).thenReturn(containerId)
+        Mockito.`when`(fragment.isResumed).thenReturn(resumed)
+        Mockito.`when`(fragment.view).thenAnswer { if (hasView) view else null }
+        if (activity != null && containerId != 0 && containerView != null) {
+            Mockito.`when`(activity.findViewById<View>(containerId)).thenReturn(containerView)
+        }
+        return lifecycle
+    }
+
+    private fun mockContainerView(width: Int = 1080, height: Int = 2000, visibility: Int = View.VISIBLE): View = Mockito.mock(View::class.java).also {
+        Mockito.`when`(it.width).thenReturn(width)
+        Mockito.`when`(it.height).thenReturn(height)
+        Mockito.`when`(it.visibility).thenReturn(visibility)
+    }
+
+    @Test
+    fun testEarlyOfferInViewCreatedAndOnResumeReservesTaggedIdAndAdoptsOnLog() {
+        val harness = createPlainFragmentHarness(taskId = 301)
+        val containerId = 0x5001
+        val containerView = mockContainerView()
+        val home = mockPlainFragment(SampleHomeFragment::class.java)
+        val homeLifecycle = stubFragmentLifecycle(home, Lifecycle.State.RESUMED, containerId, harness.activity, containerView)
+        harness.rootFragments.add(home)
+
+        appStateManager.onActivityResumed(harness.activity)
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, home)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        val homeId = capturedScreenMessages()[0].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
+        assertNotNull(homeId)
+
+        // Replace Home with Detail: Detail is CREATED (onViewCreated) while Home is paused or exiting.
+        Mockito.`when`(homeLifecycle.currentState).thenReturn(Lifecycle.State.STARTED)
+        Mockito.`when`(home.isResumed).thenReturn(false)
+        val detail = mockPlainFragment(SampleDetailFragment::class.java, resumed = false)
+        val detailLifecycle = stubFragmentLifecycle(detail, Lifecycle.State.CREATED, containerId, harness.activity, containerView, resumed = false)
+        harness.rootFragments.add(detail)
+
+        val viewCreatedOfferId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(viewCreatedOfferId)
+        assertNotEquals(homeId, viewCreatedOfferId)
+        // Rule 5: the active bound ID stays Home's until Detail logs.
+        assertEquals(homeId, appStateManager.getBoundScreenViewIdForActivity(harness.activity))
+
+        // Second offer in Detail.onResume before frame settle shares the same reserved ID.
+        Mockito.`when`(detailLifecycle.currentState).thenReturn(Lifecycle.State.RESUMED)
+        Mockito.`when`(detail.isResumed).thenReturn(true)
+        harness.rootFragments.remove(home)
+        val resumeOfferId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertEquals(viewCreatedOfferId, resumeOfferId)
+        assertEquals(homeId, appStateManager.getBoundScreenViewIdForActivity(harness.activity))
+
+        // Detail logs and adopts the reserved ID.
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, detail)
+        flushFrames()
+
+        val msgs = capturedScreenMessages()
+        assertEquals(2, msgs.size)
+        assertEquals("SampleDetailFragment", msgs[1].optString(MessageKey.NAME))
+        assertEquals(viewCreatedOfferId, msgs[1].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id"))
+        assertEquals(viewCreatedOfferId, appStateManager.getBoundScreenViewIdForActivity(harness.activity))
+    }
+
+    @Test
+    fun testEarlyOfferInOnCreateViewWithNoViewUsesContainerSizeAndSharesWithOnResume() {
+        val harness = createPlainFragmentHarness(taskId = 302)
+        val containerId = 0x5002
+        val containerView = mockContainerView()
+        val home = mockPlainFragment(SampleHomeFragment::class.java)
+        stubFragmentLifecycle(home, Lifecycle.State.RESUMED, containerId, harness.activity, containerView)
+        harness.rootFragments.add(home)
+
+        appStateManager.onActivityResumed(harness.activity)
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, home)
+        flushFrames()
+        val homeId = appStateManager.getBoundScreenViewIdForActivity(harness.activity)
+        assertNotNull(homeId)
+
+        val detail = mockPlainFragment(SampleDetailFragment::class.java, resumed = false)
+        val detailView = detail.view
+        val detailLifecycle = stubFragmentLifecycle(
+            detail,
+            Lifecycle.State.CREATED,
+            containerId,
+            harness.activity,
+            containerView,
+            resumed = false,
+            hasView = false,
+            view = detailView,
+        )
+        harness.rootFragments.clear()
+        harness.rootFragments.add(detail)
+
+        val onCreateViewOfferId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(onCreateViewOfferId)
+        assertNotEquals(homeId, onCreateViewOfferId)
+        assertEquals(homeId, appStateManager.getBoundScreenViewIdForActivity(harness.activity))
+
+        Mockito.`when`(detail.view).thenReturn(detailView)
+        Mockito.`when`(detailLifecycle.currentState).thenReturn(Lifecycle.State.RESUMED)
+        Mockito.`when`(detail.isResumed).thenReturn(true)
+        assertEquals(onCreateViewOfferId, appStateManager.getOrCreateScreenViewIdForPlacement())
+
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, detail)
+        flushFrames()
+        val detailMsg = capturedScreenMessages()[1]
+        assertEquals("SampleDetailFragment", detailMsg.optString(MessageKey.NAME))
+        assertEquals(onCreateViewOfferId, detailMsg.optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id"))
+    }
+
+    @Test
+    fun testEarlyOfferReturningToSameFragmentInstanceReservesFreshId() {
+        val harness = createPlainFragmentHarness(taskId = 303)
+        val containerId = 0x5003
+        val containerView = mockContainerView()
+        val home = mockPlainFragment(SampleHomeFragment::class.java)
+        val homeLifecycle = stubFragmentLifecycle(home, Lifecycle.State.RESUMED, containerId, harness.activity, containerView)
+        harness.rootFragments.add(home)
+
+        appStateManager.onActivityResumed(harness.activity)
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, home)
+        flushFrames()
+        val initialHomeId = appStateManager.getBoundScreenViewIdForActivity(harness.activity)
+
+        val detail = mockPlainFragment(SampleDetailFragment::class.java)
+        val detailLifecycle = stubFragmentLifecycle(detail, Lifecycle.State.RESUMED, containerId, harness.activity, containerView)
+        harness.rootFragments.clear()
+        harness.rootFragments.add(detail)
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, detail)
+        flushFrames()
+        val detailId = appStateManager.getBoundScreenViewIdForActivity(harness.activity)
+        assertNotEquals(initialHomeId, detailId)
+
+        // Pop back to the same Home instance: Home sits at index 0 with CREATED while Detail is still RESUMED.
+        Mockito.`when`(homeLifecycle.currentState).thenReturn(Lifecycle.State.CREATED)
+        Mockito.`when`(home.isResumed).thenReturn(false)
+        harness.rootFragments.clear()
+        harness.rootFragments.add(home)
+        harness.rootFragments.add(detail)
+
+        val backOfferId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(backOfferId)
+        assertNotEquals(detailId, backOfferId)
+        assertNotEquals(initialHomeId, backOfferId)
+        assertEquals(detailId, appStateManager.getBoundScreenViewIdForActivity(harness.activity))
+
+        // Transition finishes; returning Home adopts the reserved ID.
+        Mockito.`when`(detailLifecycle.currentState).thenReturn(Lifecycle.State.STARTED)
+        Mockito.`when`(detail.isResumed).thenReturn(false)
+        harness.rootFragments.remove(detail)
+        Mockito.`when`(homeLifecycle.currentState).thenReturn(Lifecycle.State.RESUMED)
+        Mockito.`when`(home.isResumed).thenReturn(true)
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, home)
+        flushFrames()
+
+        val msgs = capturedScreenMessages()
+        assertEquals(3, msgs.size)
+        assertEquals("SampleHomeFragment", msgs[2].optString(MessageKey.NAME))
+        assertEquals(backOfferId, msgs[2].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id"))
+        assertEquals(backOfferId, appStateManager.getBoundScreenViewIdForActivity(harness.activity))
+    }
+
+    @Test
+    fun testCancelledBackGestureDropsTaggedReservationAndKeepsVisibleFragmentVisit() {
+        val harness = createPlainFragmentHarness(taskId = 304)
+        val containerId = 0x5004
+        val containerView = mockContainerView()
+        val detail = mockPlainFragment(SampleDetailFragment::class.java)
+        stubFragmentLifecycle(detail, Lifecycle.State.RESUMED, containerId, harness.activity, containerView)
+        harness.rootFragments.add(detail)
+
+        appStateManager.onActivityResumed(harness.activity)
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, detail)
+        flushFrames()
+        val detailId = appStateManager.getBoundScreenViewIdForActivity(harness.activity)
+        assertNotNull(detailId)
+
+        // Back gesture creates Prev underneath Detail.
+        val prev = mockPlainFragment(SampleHomeFragment::class.java, resumed = false)
+        stubFragmentLifecycle(prev, Lifecycle.State.CREATED, containerId, harness.activity, containerView, resumed = false)
+        harness.rootFragments.add(0, prev)
+
+        val gestureOfferId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(gestureOfferId)
+        assertNotEquals(detailId, gestureOfferId)
+        assertEquals(detailId, appStateManager.getBoundScreenViewIdForActivity(harness.activity))
+
+        // Gesture cancelled: Prev's view is destroyed and removed; Detail stays visible and keeps detailId.
+        assertNotNull(appStateManager.peekActiveFragmentReservationIdentity(harness.activity))
+        harness.registeredCallback?.onFragmentViewDestroyed(harness.fragmentManager, prev)
+        harness.rootFragments.remove(prev)
+        assertNull(appStateManager.peekActiveFragmentReservationIdentity(harness.activity))
+        assertEquals(detailId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        assertEquals(detailId, appStateManager.getBoundScreenViewIdForActivity(harness.activity))
+
+        // Even if Detail re-fires resume or settle runs, it logs no second view.
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, detail)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertEquals(detailId, appStateManager.getBoundScreenViewIdForActivity(harness.activity))
+    }
+
+    @Test
+    fun testPreloadedViewPager2PageSuppressesIdAndParkedStartedPageKeepsVisibleId() {
+        val harness = createPlainFragmentHarness(taskId = 305)
+        val page1 = mockPlainFragment(SampleHomeFragment::class.java)
+        stubFragmentLifecycle(page1, Lifecycle.State.RESUMED, containerId = 0)
+        harness.rootFragments.add(page1)
+
+        appStateManager.onActivityResumed(harness.activity)
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, page1)
+        flushFrames()
+        val page1Id = appStateManager.getBoundScreenViewIdForActivity(harness.activity)
+        assertNotNull(page1Id)
+
+        // ViewPager2 preloads page2 off-screen: containerId = 0, lifecycle CREATED, not resumed, unmeasured.
+        // With a valid visible binding, an unrelated offscreen/unmeasured CREATED page keeps page1Id and reserves nothing.
+        val page2 = mockPlainFragment(SampleDetailFragment::class.java, width = 0, height = 0, resumed = false)
+        val page2Lifecycle = stubFragmentLifecycle(page2, Lifecycle.State.CREATED, containerId = 0, resumed = false)
+        harness.rootFragments.add(page2)
+        assertEquals(page1Id, appStateManager.getOrCreateScreenViewIdForPlacement())
+        assertNull(appStateManager.peekActiveFragmentReservationIdentity(harness.activity))
+        assertEquals(page1Id, appStateManager.getBoundScreenViewIdForActivity(harness.activity))
+
+        // Once ViewPager2 parks page2 at STARTED, page1 keeps its own ID.
+        Mockito.`when`(page2Lifecycle.currentState).thenReturn(Lifecycle.State.STARTED)
+        assertEquals(page1Id, appStateManager.getOrCreateScreenViewIdForPlacement())
+
+        // With no visible binding yet, an unmeasured containerless CREATED Fragment mints an untagged ID the first page adopts.
+        val unboundHarness = createPlainFragmentHarness(taskId = 315)
+        val unboundPage = mockPlainFragment(SampleDetailFragment::class.java, width = 0, height = 0, resumed = false)
+        stubFragmentLifecycle(unboundPage, Lifecycle.State.CREATED, containerId = 0, resumed = false)
+        unboundHarness.rootFragments.add(unboundPage)
+        appStateManager.onActivityResumed(unboundHarness.activity)
+        assertNotNull(appStateManager.getOrCreateScreenViewIdForPlacement())
+    }
+
+    @Test
+    fun testEarlyOfferGuardsDialogSmallChildFlagOffAndTaggedReservationIsolation() {
+        val harness = createPlainFragmentHarness(taskId = 306)
+        val fullContainerId = 0x5006
+        val smallContainerId = 0x5007
+        val fullContainer = mockContainerView(width = 1080, height = 2000)
+        val smallContainer = mockContainerView(width = 300, height = 200)
+        val home = mockPlainFragment(SampleHomeFragment::class.java)
+        stubFragmentLifecycle(home, Lifecycle.State.RESUMED, fullContainerId, harness.activity, fullContainer)
+        harness.rootFragments.add(home)
+
+        appStateManager.onActivityResumed(harness.activity)
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, home)
+        flushFrames()
+        val homeId = appStateManager.getBoundScreenViewIdForActivity(harness.activity)
+        assertNotNull(homeId)
+
+        // DialogFragment opening must leave Home's ID alone.
+        val dialog = mockPlainFragment(SampleDialogFragment::class.java, resumed = false)
+        stubFragmentLifecycle(dialog, Lifecycle.State.CREATED, fullContainerId, harness.activity, fullContainer, resumed = false)
+        harness.rootFragments.add(dialog)
+        assertEquals(homeId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        harness.rootFragments.remove(dialog)
+
+        // Small child container opening must leave Home's ID alone.
+        val child = mockPlainFragment(SampleBannerFragment::class.java, width = 300, height = 200, resumed = false)
+        stubFragmentLifecycle(child, Lifecycle.State.CREATED, smallContainerId, harness.activity, smallContainer, resumed = false)
+        harness.rootFragments.add(child)
+        assertEquals(homeId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        harness.rootFragments.remove(child)
+
+        // Hidden Fragment opening must leave Home's ID alone.
+        val hidden = mockPlainFragment(SampleDetailFragment::class.java, hidden = true, resumed = false)
+        stubFragmentLifecycle(hidden, Lifecycle.State.CREATED, fullContainerId, harness.activity, fullContainer, resumed = false)
+        harness.rootFragments.add(hidden)
+        assertEquals(homeId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        harness.rootFragments.remove(hidden)
+
+        // Tagged reservation for Detail must not survive suspension or be adopted by reservePendingScreenViewId.
+        val detail = mockPlainFragment(SampleDetailFragment::class.java, resumed = false)
+        stubFragmentLifecycle(detail, Lifecycle.State.CREATED, fullContainerId, harness.activity, fullContainer, resumed = false)
+        harness.rootFragments.add(detail)
+        val detailOfferId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(detailOfferId)
+        assertNotEquals(homeId, detailOfferId)
+        assertNull(appStateManager.suspendPendingScreenViewIdForActivity(harness.activity))
+
+        val detailOfferId2 = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(detailOfferId2)
+        assertNotEquals(homeId, detailOfferId2)
+        val navReservedId = appStateManager.reservePendingScreenViewId()
+        assertNotEquals(detailOfferId2, navReservedId)
+        // Clear the explicit untagged reservation so detailOfferId3 creates a Detail-tagged one.
+        assertNotNull(appStateManager.suspendPendingScreenViewIdForActivity(harness.activity))
+
+        // A different Fragment must not adopt Detail's tagged reservation.
+        val other = mockPlainFragment(SampleParentFragment::class.java, resumed = true)
+        stubFragmentLifecycle(other, Lifecycle.State.RESUMED, fullContainerId, harness.activity, fullContainer)
+        val detailOfferId3 = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(detailOfferId3)
+        assertEquals(
+            AutoScreenTracker.buildFragmentIdentity(detail),
+            appStateManager.peekActiveFragmentReservationIdentity(harness.activity),
+        )
+        harness.rootFragments.clear()
+        harness.rootFragments.add(other)
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, other)
+        flushFrames()
+        val otherMsg = capturedScreenMessages().last()
+        assertEquals("SampleParentFragment", otherMsg.optString(MessageKey.NAME))
+        assertNotEquals(detailOfferId3, otherMsg.optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id"))
+
+        // Untagged mintOrAdoptScreenViewId must not adopt a Fragment-tagged reservation.
+        val otherId = appStateManager.getBoundScreenViewIdForActivity(harness.activity)
+        val detail2 = mockPlainFragment(SampleDetailFragment::class.java, resumed = false)
+        stubFragmentLifecycle(detail2, Lifecycle.State.CREATED, fullContainerId, harness.activity, fullContainer, resumed = false)
+        harness.rootFragments.add(detail2)
+        val detailOfferId4 = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(detailOfferId4)
+        assertNotEquals(otherId, detailOfferId4)
+        assertEquals(
+            AutoScreenTracker.buildFragmentIdentity(detail2),
+            appStateManager.peekActiveFragmentReservationIdentity(harness.activity),
+        )
+        val manualMintedId = appStateManager.mintOrAdoptScreenViewId()
+        assertNotEquals(detailOfferId4, manualMintedId)
+        harness.rootFragments.remove(detail2)
+
+        // Flag off keeps existing behavior.
+        autoLogPageViewEnabled = false
+        val beforeFlagOffId = appStateManager.getBoundScreenViewIdForActivity(harness.activity)
+        val incomingFlagOff = mockPlainFragment(SampleDetailFragment::class.java, resumed = false)
+        stubFragmentLifecycle(incomingFlagOff, Lifecycle.State.CREATED, fullContainerId, harness.activity, fullContainer, resumed = false)
+        harness.rootFragments.add(incomingFlagOff)
+        assertEquals(beforeFlagOffId, appStateManager.getOrCreateScreenViewIdForPlacement())
+    }
+
+    @Test
+    fun testFirstFragmentTwoEarlyOffersShareInitialReservation() {
+        val harness = createPlainFragmentHarness(taskId = 307)
+        val containerId = 0x5008
+        val containerView = mockContainerView()
+        val home = mockPlainFragment(SampleHomeFragment::class.java, resumed = false)
+        val homeLifecycle = stubFragmentLifecycle(home, Lifecycle.State.CREATED, containerId, harness.activity, containerView, resumed = false)
+        harness.rootFragments.add(home)
+
+        appStateManager.onActivityResumed(harness.activity)
+        val viewCreatedOfferId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        val secondViewCreatedOfferId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(viewCreatedOfferId)
+        assertEquals(viewCreatedOfferId, secondViewCreatedOfferId)
+
+        Mockito.`when`(homeLifecycle.currentState).thenReturn(Lifecycle.State.RESUMED)
+        Mockito.`when`(home.isResumed).thenReturn(true)
+        assertEquals(viewCreatedOfferId, appStateManager.getOrCreateScreenViewIdForPlacement())
+
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, home)
+        flushFrames()
+        val msgs = capturedScreenMessages()
+        assertEquals(1, msgs.size)
+        assertEquals("SampleHomeFragment", msgs[0].optString(MessageKey.NAME))
+        assertEquals(viewCreatedOfferId, msgs[0].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id"))
+    }
+
+    @Test
+    fun testCoveredStillResumedFragmentAndInvisibleParentChildAreIgnored() {
+        val harness = createPlainFragmentHarness(taskId = 308)
+        val containerId = 0x5009
+        val containerView = mockContainerView()
+
+        val underlying = mockPlainFragment(SampleHomeFragment::class.java)
+        stubFragmentLifecycle(underlying, Lifecycle.State.RESUMED, containerId, harness.activity, containerView)
+        val top = mockPlainFragment(SampleDetailFragment::class.java)
+        stubFragmentLifecycle(top, Lifecycle.State.RESUMED, containerId, harness.activity, containerView)
+        harness.rootFragments.add(underlying)
+        harness.rootFragments.add(top)
+
+        appStateManager.onActivityResumed(harness.activity)
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, top)
+        flushFrames()
+        val topId = appStateManager.getBoundScreenViewIdForActivity(harness.activity)
+        assertNotNull(topId)
+
+        // Covered still-resumed Fragment beneath the logged top Fragment must not steal placement IDs.
+        assertEquals(topId, appStateManager.getOrCreateScreenViewIdForPlacement())
+
+        // Child with VISIBLE view inside an INVISIBLE parent view must not reserve an ID.
+        val invisibleParentView = mockContainerView(visibility = View.INVISIBLE)
+        val visibleChild = mockPlainFragment(SampleChildFragment::class.java, resumed = false)
+        stubFragmentLifecycle(visibleChild, Lifecycle.State.CREATED, containerId, harness.activity, containerView, resumed = false)
+        val parent = mockPlainFragment(SampleParentFragment::class.java, visibility = View.INVISIBLE, children = listOf(visibleChild))
+        stubFragmentLifecycle(parent, Lifecycle.State.RESUMED, containerId, harness.activity, containerView, view = invisibleParentView)
+        harness.rootFragments.add(parent)
+        assertEquals(topId, appStateManager.getOrCreateScreenViewIdForPlacement())
+    }
+
+    @Test
+    fun testSmallRootInFullScreenContainerDoesNotReserve() {
+        val harness = createPlainFragmentHarness(taskId = 309)
+        val containerId = 0x5010
+        val containerView = mockContainerView()
+        val home = mockPlainFragment(SampleHomeFragment::class.java)
+        stubFragmentLifecycle(home, Lifecycle.State.RESUMED, containerId, harness.activity, containerView)
+        harness.rootFragments.add(home)
+
+        appStateManager.onActivityResumed(harness.activity)
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, home)
+        flushFrames()
+        val homeId = appStateManager.getBoundScreenViewIdForActivity(harness.activity)
+        assertNotNull(homeId)
+
+        // Root view has width=0/height=0 but explicit small layoutParams inside a full-screen container.
+        val smallLpView = mockContainerView(width = 0, height = 0)
+        val smallLp = android.view.ViewGroup.LayoutParams(120, 80).apply {
+            width = 120
+            height = 80
+        }
+        Mockito.`when`(smallLpView.layoutParams).thenReturn(smallLp)
+        val smallFrag = mockPlainFragment(SampleBannerFragment::class.java, width = 0, height = 0, resumed = false)
+        stubFragmentLifecycle(
+            smallFrag,
+            Lifecycle.State.CREATED,
+            containerId,
+            harness.activity,
+            containerView,
+            resumed = false,
+            view = smallLpView,
+        )
+        harness.rootFragments.add(smallFrag)
+        assertEquals(homeId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        assertNull(appStateManager.peekActiveFragmentReservationIdentity(harness.activity))
+        harness.rootFragments.remove(smallFrag)
+    }
+
+    @Test
+    fun testActiveFragmentRecreatingViewKeepsVisitIdAndCoveredTaggedResumedDoesNotOverride() {
+        val harness = createPlainFragmentHarness(taskId = 310)
+        val containerId = 0x5011
+        val containerView = mockContainerView()
+        val home = mockPlainFragment(SampleHomeFragment::class.java)
+        val homeLifecycle = stubFragmentLifecycle(home, Lifecycle.State.RESUMED, containerId, harness.activity, containerView)
+        harness.rootFragments.add(home)
+
+        appStateManager.onActivityResumed(harness.activity)
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, home)
+        flushFrames()
+        val homeId = appStateManager.getBoundScreenViewIdForActivity(harness.activity)
+        assertNotNull(homeId)
+
+        // Active logged Home recreates its view at CREATED without a new visit: must not reserve a dead ID.
+        Mockito.`when`(homeLifecycle.currentState).thenReturn(Lifecycle.State.CREATED)
+        Mockito.`when`(home.isResumed).thenReturn(false)
+        assertEquals(homeId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        assertNull(appStateManager.peekActiveFragmentReservationIdentity(harness.activity))
+
+        // Restore Home as RESUMED underneath, reserve a tagged ID for Home, then cover with Detail.
+        val other = mockPlainFragment(SampleParentFragment::class.java)
+        stubFragmentLifecycle(other, Lifecycle.State.RESUMED, containerId, harness.activity, containerView)
+        harness.rootFragments.clear()
+        harness.rootFragments.add(other)
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, other)
+        flushFrames()
+        val otherId = appStateManager.getBoundScreenViewIdForActivity(harness.activity)
+        assertNotEquals(homeId, otherId)
+
+        // Home is still RESUMED and gets a reservation before Top logs first.
+        Mockito.`when`(homeLifecycle.currentState).thenReturn(Lifecycle.State.RESUMED)
+        Mockito.`when`(home.isResumed).thenReturn(true)
+        harness.rootFragments.clear()
+        harness.rootFragments.add(home)
+        val homePendingId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotEquals(otherId, homePendingId)
+        assertEquals(
+            AutoScreenTracker.buildFragmentIdentity(home),
+            appStateManager.peekActiveFragmentReservationIdentity(harness.activity),
+        )
+
+        val top = mockPlainFragment(SampleDetailFragment::class.java)
+        stubFragmentLifecycle(top, Lifecycle.State.RESUMED, containerId, harness.activity, containerView)
+        harness.rootFragments.add(top)
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, top)
+        flushFrames()
+        val topId = appStateManager.getBoundScreenViewIdForActivity(harness.activity)
+        assertNotNull(topId)
+        assertNotEquals(homePendingId, topId)
+
+        // Even though Home still holds the pending tag, covered still-resumed Home must not override Top.
+        assertEquals(topId, appStateManager.getOrCreateScreenViewIdForPlacement())
+    }
+
+    @Test
+    fun testNestedLoggedChildAllowsReturningCreatedSiblingAndSuppressDoesNotMaskMeasured() {
+        val harness = createPlainFragmentHarness(taskId = 311)
+        val containerId = 0x5012
+        val containerView = mockContainerView()
+        val childHome = mockPlainFragment(SampleHomeFragment::class.java, resumed = false)
+        stubFragmentLifecycle(childHome, Lifecycle.State.CREATED, containerId, harness.activity, containerView, resumed = false)
+        val childDetail = mockPlainFragment(SampleDetailFragment::class.java)
+        stubFragmentLifecycle(childDetail, Lifecycle.State.RESUMED, containerId, harness.activity, containerView)
+        val parent = mockPlainFragment(SampleParentFragment::class.java, children = listOf(childHome, childDetail))
+        stubFragmentLifecycle(parent, Lifecycle.State.RESUMED, containerId, harness.activity, containerView)
+        harness.rootFragments.add(parent)
+
+        appStateManager.onActivityResumed(harness.activity)
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, childDetail)
+        flushFrames()
+        val childDetailId = appStateManager.getBoundScreenViewIdForActivity(harness.activity)
+        assertNotNull(childDetailId)
+
+        // Offscreen unmeasured CREATED page sits above parent; returning CREATED child underneath must still reserve.
+        val offscreen = mockPlainFragment(SampleBannerFragment::class.java, width = 0, height = 0, resumed = false)
+        stubFragmentLifecycle(offscreen, Lifecycle.State.CREATED, containerId = 0, resumed = false)
+        harness.rootFragments.add(offscreen)
+
+        val returningChildId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(returningChildId)
+        assertNotEquals(childDetailId, returningChildId)
+        assertEquals(
+            AutoScreenTracker.buildFragmentIdentity(childHome),
+            appStateManager.peekActiveFragmentReservationIdentity(harness.activity),
+        )
+    }
+
+    @Test
+    fun testUnreadPreservesFirstReservationExplicitUntaggedLifecycleThrowAndFlagOffClear() {
+        // Explicit untagged reservation from reservePendingScreenViewId is preserved for a CREATED Fragment.
+        val explicitHarness = createPlainFragmentHarness(taskId = 312)
+        val containerId = 0x5013
+        val containerView = mockContainerView()
+        val first = mockPlainFragment(SampleHomeFragment::class.java, resumed = false)
+        stubFragmentLifecycle(first, Lifecycle.State.CREATED, containerId, explicitHarness.activity, containerView, resumed = false)
+        explicitHarness.rootFragments.add(first)
+        appStateManager.onActivityResumed(explicitHarness.activity)
+        val explicitId = appStateManager.reservePendingScreenViewId()
+        assertNotNull(explicitId)
+        assertEquals(explicitId, appStateManager.getOrCreateScreenViewIdForPlacement())
+
+        // Worker-thread Unread lookup during the first Fragment's pending visit returns the tagged ID without overwriting.
+        val workerHarness = createPlainFragmentHarness(taskId = 313)
+        val workerFirst = mockPlainFragment(SampleHomeFragment::class.java, resumed = false)
+        val workerLifecycle = stubFragmentLifecycle(
+            workerFirst,
+            Lifecycle.State.CREATED,
+            containerId,
+            workerHarness.activity,
+            containerView,
+            resumed = false,
+        )
+        workerHarness.rootFragments.add(workerFirst)
+        appStateManager.onActivityResumed(workerHarness.activity)
+        val taggedFirstId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(taggedFirstId)
+        // Mockito.mockStatic is thread-local, so simulate a non-main Looper on the test thread.
+        val workerLooper = Mockito.mock(Looper::class.java)
+        val workerResult = try {
+            Mockito.`when`(Looper.myLooper()).thenReturn(workerLooper)
+            appStateManager.getOrCreateScreenViewIdForPlacement()
+        } finally {
+            Mockito.`when`(Looper.myLooper()).thenReturn(mainLooper)
+        }
+        assertEquals(taggedFirstId, workerResult)
+        assertEquals(
+            AutoScreenTracker.buildFragmentIdentity(workerFirst),
+            appStateManager.peekActiveFragmentReservationIdentity(workerHarness.activity),
+        )
+
+        // Throwing lifecycle read returns Unread instead of None, keeping the live tagged reservation intact.
+        Mockito.`when`(workerLifecycle.currentState).thenThrow(IllegalStateException("lifecycle busy"))
+        assertEquals(taggedFirstId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        assertEquals(
+            AutoScreenTracker.buildFragmentIdentity(workerFirst),
+            appStateManager.peekActiveFragmentReservationIdentity(workerHarness.activity),
+        )
+
+        // Disabling AutoLogPageView before onFragmentViewDestroyed still clears the tagged reservation.
+        autoLogPageViewEnabled = false
+        workerHarness.registeredCallback?.onFragmentViewDestroyed(workerHarness.fragmentManager, workerFirst)
+        assertNull(appStateManager.peekActiveFragmentReservationIdentity(workerHarness.activity))
+    }
 }
 
 @Suppress("ClassName", "ktlint:standard:class-naming")

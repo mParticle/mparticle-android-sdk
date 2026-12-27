@@ -1,11 +1,13 @@
 package com.mparticle.internal
 
 import android.app.Activity
+import android.os.Build
 import android.view.View
 import androidx.fragment.app.DialogFragment
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import androidx.fragment.app.FragmentManager
+import androidx.lifecycle.Lifecycle
 import java.lang.ref.WeakReference
 import java.util.WeakHashMap
 import java.util.concurrent.locks.ReentrantLock
@@ -386,6 +388,307 @@ internal object FragmentScreenBridge {
             }
         }
         return AutoScreenTracker.FragmentScreenState.None
+    }
+
+    private enum class IncomingContainerMatch {
+        RESERVE,
+        SUPPRESS,
+        SKIP,
+    }
+
+    private sealed class IncomingWalkResult {
+        object None : IncomingWalkResult()
+
+        object Unread : IncomingWalkResult()
+
+        object StopByNavigation : IncomingWalkResult()
+
+        object StopByLoggedChild : IncomingWalkResult()
+
+        class Found(val state: AutoScreenTracker.IncomingFragmentPlacementState) : IncomingWalkResult()
+    }
+
+    internal fun findIncomingPlainFragment(
+        activity: Activity,
+        activeVisitIdentity: String?,
+        activePendingFragmentIdentity: String? = null,
+    ): AutoScreenTracker.IncomingFragmentPlacementState {
+        val fragmentActivity = activity as? FragmentActivity ?: return AutoScreenTracker.IncomingFragmentPlacementState.Unread
+        val fragmentManager = try {
+            fragmentActivity.supportFragmentManager
+        } catch (_: RuntimeException) {
+            return AutoScreenTracker.IncomingFragmentPlacementState.Unread
+        }
+        if (fragmentManager.isDestroyed) {
+            return AutoScreenTracker.IncomingFragmentPlacementState.None
+        }
+        val contentView = resolveContentView(fragmentActivity) ?: return AutoScreenTracker.IncomingFragmentPlacementState.Unread
+        val contentWidth = contentView.width
+        val contentHeight = contentView.height
+        if (contentWidth <= 0 || contentHeight <= 0) {
+            return AutoScreenTracker.IncomingFragmentPlacementState.Unread
+        }
+        val contentLoc = IntArray(2)
+        contentView.getLocationOnScreen(contentLoc)
+        return when (
+            val result = findIncomingFragment(
+                fragmentManager = fragmentManager,
+                activity = fragmentActivity,
+                contentWidth = contentWidth,
+                contentHeight = contentHeight,
+                contentLoc = contentLoc,
+                activeVisitIdentity = activeVisitIdentity,
+                activePendingFragmentIdentity = activePendingFragmentIdentity,
+                isInsideTrackedNavHost = false,
+                isChild = false,
+            )
+        ) {
+            is IncomingWalkResult.Found -> result.state
+            IncomingWalkResult.Unread -> AutoScreenTracker.IncomingFragmentPlacementState.Unread
+            IncomingWalkResult.None, IncomingWalkResult.StopByNavigation, IncomingWalkResult.StopByLoggedChild -> {
+                AutoScreenTracker.IncomingFragmentPlacementState.None
+            }
+        }
+    }
+
+    private fun findIncomingFragment(
+        fragmentManager: FragmentManager,
+        activity: FragmentActivity,
+        contentWidth: Int,
+        contentHeight: Int,
+        contentLoc: IntArray,
+        activeVisitIdentity: String?,
+        activePendingFragmentIdentity: String?,
+        isInsideTrackedNavHost: Boolean,
+        isChild: Boolean,
+    ): IncomingWalkResult {
+        val fragments: List<Fragment?> = fragmentManager.fragments
+        var coveredByVisibleFullScreen = false
+        var sawLoggedFullScreen = false
+        var sawSuppress = false
+        for (index in fragments.indices.reversed()) {
+            val fragment = fragments[index] ?: continue
+            if (fragment is DialogFragment) {
+                continue
+            }
+            if (fragment.isHidden || !fragment.isAdded || fragment.isRemoving || fragment.isDetached) {
+                continue
+            }
+            val parentView = fragment.view
+            val canDescend = parentView == null || parentView.visibility == View.VISIBLE
+            val trackedByNav = isInsideTrackedNavHost || isTrackedNavHost(fragment)
+            val childManager = if (canDescend && !(coveredByVisibleFullScreen && fragment.isResumed)) {
+                safeChildFragmentManager(fragment)
+            } else {
+                null
+            }
+            var childLoggedFullScreen = false
+            if (childManager != null && (parentView != null || !fragment.isResumed)) {
+                when (
+                    val childResult = findIncomingFragment(
+                        fragmentManager = childManager,
+                        activity = activity,
+                        contentWidth = contentWidth,
+                        contentHeight = contentHeight,
+                        contentLoc = contentLoc,
+                        activeVisitIdentity = activeVisitIdentity,
+                        activePendingFragmentIdentity = activePendingFragmentIdentity,
+                        isInsideTrackedNavHost = trackedByNav,
+                        isChild = true,
+                    )
+                ) {
+                    is IncomingWalkResult.Found -> {
+                        if (childResult.state === AutoScreenTracker.IncomingFragmentPlacementState.Unread) {
+                            sawSuppress = true
+                        } else {
+                            return childResult
+                        }
+                    }
+                    IncomingWalkResult.StopByNavigation, IncomingWalkResult.Unread -> return childResult
+                    IncomingWalkResult.StopByLoggedChild -> {
+                        childLoggedFullScreen = true
+                        coveredByVisibleFullScreen = true
+                        sawLoggedFullScreen = true
+                    }
+                    IncomingWalkResult.None -> Unit
+                }
+            }
+            val containerMatch = classifyIncomingFragmentContainer(fragment, activity, contentWidth, contentHeight, contentLoc)
+            val isVisibleFullScreen = containerMatch == IncomingContainerMatch.RESERVE &&
+                (parentView == null || parentView.visibility == View.VISIBLE)
+            if (trackedByNav) {
+                if (isVisibleFullScreen) {
+                    return IncomingWalkResult.StopByNavigation
+                }
+                continue
+            }
+            if (isLibraryFragment(fragment)) {
+                if (isVisibleFullScreen && fragment.isResumed) {
+                    coveredByVisibleFullScreen = true
+                }
+                continue
+            }
+            val lifecycleState = try {
+                fragment.lifecycle?.currentState
+            } catch (_: RuntimeException) {
+                return IncomingWalkResult.Unread
+            } ?: continue
+            val identity = AutoScreenTracker.buildFragmentIdentity(fragment)
+            val isResumed = fragment.isResumed
+            val screenName = fragment.javaClass.simpleName
+            val hasValidName = screenName.isNotBlank() && screenName.length <= Constants.LIMIT_ATTR_KEY
+            if (!hasValidName) {
+                if (isVisibleFullScreen && isResumed) {
+                    coveredByVisibleFullScreen = true
+                }
+                continue
+            }
+            if (identity == activeVisitIdentity && isVisibleFullScreen && (isResumed || lifecycleState < Lifecycle.State.STARTED)) {
+                if (isResumed) {
+                    if (isChild) {
+                        sawLoggedFullScreen = true
+                    }
+                    coveredByVisibleFullScreen = true
+                } else if (parentView != null) {
+                    coveredByVisibleFullScreen = true
+                }
+                continue
+            }
+            val isAlreadyCovered = (childLoggedFullScreen || coveredByVisibleFullScreen) &&
+                (
+                    isResumed ||
+                        (lifecycleState >= Lifecycle.State.STARTED && identity != activePendingFragmentIdentity)
+                    )
+            val isIncoming = !isAlreadyCovered &&
+                identity != activeVisitIdentity &&
+                (
+                    lifecycleState < Lifecycle.State.STARTED ||
+                        isResumed ||
+                        (lifecycleState == Lifecycle.State.STARTED && identity == activePendingFragmentIdentity)
+                    )
+            if (!isIncoming) {
+                if (isVisibleFullScreen && isResumed) {
+                    coveredByVisibleFullScreen = true
+                }
+                continue
+            }
+            when (containerMatch) {
+                IncomingContainerMatch.RESERVE -> return IncomingWalkResult.Found(
+                    AutoScreenTracker.IncomingFragmentPlacementState.Reserve(
+                        fragmentIdentity = identity,
+                        isResumed = isResumed,
+                    ),
+                )
+                IncomingContainerMatch.SUPPRESS -> {
+                    sawSuppress = true
+                    continue
+                }
+                IncomingContainerMatch.SKIP -> continue
+            }
+        }
+        if (sawLoggedFullScreen) {
+            return IncomingWalkResult.StopByLoggedChild
+        }
+        if (sawSuppress) {
+            return IncomingWalkResult.Found(AutoScreenTracker.IncomingFragmentPlacementState.Unread)
+        }
+        return IncomingWalkResult.None
+    }
+
+    private fun classifyIncomingFragmentContainer(
+        fragment: Fragment,
+        activity: FragmentActivity,
+        contentWidth: Int,
+        contentHeight: Int,
+        contentLoc: IntArray,
+    ): IncomingContainerMatch {
+        val containerId = fragment.id
+        val view = fragment.view
+        if (view != null) {
+            if (view.visibility != View.VISIBLE) {
+                return IncomingContainerMatch.SKIP
+            }
+            if (view.width > 0 && view.height > 0) {
+                return if (fillsScreen(view, contentWidth, contentHeight, contentLoc)) {
+                    IncomingContainerMatch.RESERVE
+                } else {
+                    IncomingContainerMatch.SKIP
+                }
+            }
+            if (view.width > 0 || view.height > 0) {
+                return IncomingContainerMatch.SKIP
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT && view.isLaidOut && !view.isLayoutRequested) {
+                return IncomingContainerMatch.SKIP
+            }
+            val lp = view.layoutParams
+            if (lp != null) {
+                val smallWidth = lp.width > 0 && lp.width < contentWidth * MIN_FULL_SCREEN_WIDTH_RATIO
+                val smallHeight = lp.height > 0 && lp.height < contentHeight * MIN_FULL_SCREEN_HEIGHT_RATIO
+                if (smallWidth || smallHeight) {
+                    return IncomingContainerMatch.SKIP
+                }
+            }
+        }
+        if (fragment.isResumed && view == null) {
+            return IncomingContainerMatch.SKIP
+        }
+        if (containerId != 0 && containerId != View.NO_ID) {
+            val container = resolveContainerView(activity, fragment)
+            if (container != null) {
+                if (container.visibility != View.VISIBLE) {
+                    return IncomingContainerMatch.SKIP
+                }
+                if (container.width > 0 && container.height > 0) {
+                    return if (fillsScreen(container, contentWidth, contentHeight, contentLoc)) {
+                        IncomingContainerMatch.RESERVE
+                    } else {
+                        IncomingContainerMatch.SKIP
+                    }
+                }
+                return IncomingContainerMatch.SUPPRESS
+            }
+            if (view != null && !fragment.isResumed) {
+                return IncomingContainerMatch.SUPPRESS
+            }
+            return IncomingContainerMatch.SKIP
+        }
+        if (!fragment.isResumed) {
+            return IncomingContainerMatch.SUPPRESS
+        }
+        if (view == null) {
+            return IncomingContainerMatch.SKIP
+        }
+        return IncomingContainerMatch.SUPPRESS
+    }
+
+    private fun resolveContainerView(activity: FragmentActivity, fragment: Fragment): View? {
+        val containerId = fragment.id
+        if (containerId == 0 || containerId == View.NO_ID) {
+            return null
+        }
+        val parentFragment = try {
+            fragment.parentFragment
+        } catch (_: RuntimeException) {
+            null
+        }
+        if (parentFragment != null) {
+            val parentView = try {
+                parentFragment.view
+            } catch (_: RuntimeException) {
+                null
+            } ?: return null
+            return try {
+                parentView.findViewById<View>(containerId)
+            } catch (_: RuntimeException) {
+                null
+            }
+        }
+        return try {
+            activity.findViewById<View>(containerId)
+        } catch (_: RuntimeException) {
+            null
+        }
     }
 
     private fun fillsScreen(view: View, contentWidth: Int, contentHeight: Int, contentLoc: IntArray): Boolean {

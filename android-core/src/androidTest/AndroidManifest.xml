@@ -25,6 +25,9 @@
         <activity
             android:exported="true"
             android:name="com.mparticle.internal.NavHostTestActivity" />
+        <activity
+            android:exported="true"
+            android:name="com.mparticle.internal.FragmentEarlyOfferTestActivity" />
         <service
             android:exported="false"
             android:name="com.mparticle.MPService" />

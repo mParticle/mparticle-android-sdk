@@ -109,6 +109,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
         val controllerId: Int = 0,
         val fromExcludedRoute: Boolean = false,
         val destinationIdentity: String? = null,
+        val fragmentIdentity: String? = null,
     )
 
     internal class SuspendedPendingScreenViewId(
@@ -136,6 +137,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
         val ownerControllerId: Int = 0,
         val fromExcludedRoute: Boolean = false,
         val ownerDestinationIdentity: String? = null,
+        val fragmentIdentity: String? = null,
     )
 
     init {
@@ -243,7 +245,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
         }
         val nowMs = time
         pendingScreenViewId = null
-        if (!isPendingScreenViewIdValid(pending, activity, nowMs)) {
+        if (pending.fragmentIdentity != null || !isPendingScreenViewIdValid(pending, activity, nowMs)) {
             return@withLock null
         }
         val wasBound = getBoundScreenViewId(activity) == pending.id
@@ -318,12 +320,45 @@ constructor(context: Context, unitTesting: Boolean = false) {
             pending.ownerControllerId,
             pending.fromExcludedRoute,
             pending.ownerDestinationIdentity,
+            pending.fragmentIdentity,
         )
+    }
+
+    internal fun peekActiveFragmentReservationIdentity(activity: Activity): String? = lock.withLock {
+        val pending = pendingScreenViewId ?: return@withLock null
+        if (pending.activityRef.get() !== activity || pending.fragmentIdentity == null) {
+            return@withLock null
+        }
+        if (!isPendingScreenViewIdValid(pending, activity, time)) {
+            return@withLock null
+        }
+        pending.fragmentIdentity
+    }
+
+    internal fun peekPendingScreenViewIdForFragment(activity: Activity, fragmentIdentity: String): String? = lock.withLock {
+        val pending = pendingScreenViewId ?: return@withLock null
+        if (pending.activityRef.get() !== activity || pending.fragmentIdentity != fragmentIdentity) {
+            return@withLock null
+        }
+        if (!isPendingScreenViewIdValid(pending, activity, time)) {
+            pendingScreenViewId = null
+            return@withLock null
+        }
+        pending.id
+    }
+
+    internal fun clearPendingScreenViewIdForFragment(activity: Activity, fragmentIdentity: String) {
+        lock.withLock {
+            val pending = pendingScreenViewId ?: return
+            if (pending.activityRef.get() === activity && pending.fragmentIdentity == fragmentIdentity) {
+                pendingScreenViewId = null
+            }
+        }
     }
 
     internal fun peekPendingScreenViewIdForActivity(activity: Activity): String? = lock.withLock {
         val pending = pendingScreenViewId ?: return@withLock null
-        if (pending.activityRef.get() !== activity) {
+        if (pending.activityRef.get() !== activity || pending.fragmentIdentity != null) {
             return@withLock null
         }
         val nowMs = time
@@ -339,7 +374,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
 
     internal fun takePendingScreenViewIdForActivity(activity: Activity): String? = lock.withLock {
         val pending = pendingScreenViewId ?: return@withLock null
-        if (pending.activityRef.get() !== activity) {
+        if (pending.activityRef.get() !== activity || pending.fragmentIdentity != null) {
             return@withLock null
         }
         val nowMs = time
@@ -851,7 +886,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
             removeWeakActivity(suppressedPlacementActivities, activeActivity)
             removeWeakActivity(recreatedActivities, activeActivity)
             val existing = pendingScreenViewId
-            if (existing != null && isPendingScreenViewIdValid(existing, activeActivity, nowMs)) {
+            if (existing != null && existing.fragmentIdentity == null && isPendingScreenViewIdValid(existing, activeActivity, nowMs)) {
                 return existing.id
             }
             val owner = if (activeActivity === activeActivitySnapshot) reservationOwner else null
@@ -960,7 +995,12 @@ constructor(context: Context, unitTesting: Boolean = false) {
         val resolved =
             if (nonBlankCallerId != null) {
                 nonBlankCallerId
-            } else if (adoptPending && pending != null && isPendingScreenViewIdValid(pending, activeActivity, nowMs)) {
+            } else if (
+                adoptPending &&
+                pending != null &&
+                pending.fragmentIdentity == null &&
+                isPendingScreenViewIdValid(pending, activeActivity, nowMs)
+            ) {
                 pending.id
             } else {
                 UUID.randomUUID().toString()
@@ -973,15 +1013,25 @@ constructor(context: Context, unitTesting: Boolean = false) {
 
     /**
      * Returns the active Activity's `screen_view_id` for placement correlation, minting one if none
-     * is bound yet. In single-Activity apps (Fragment or Compose navigation), every destination
-     * shares the Activity's binding; call `MParticle.logScreen` on every destination entry,
-     * including back navigation, before requesting placements.
+     * is bound yet. When `AutoLogPageView` is enabled and a plain full-screen Fragment is opening
+     * or returning before its page view is logged, reserves and returns a Fragment-tagged ID
+     * without overwriting the Activity's active binding. In manual-tracking apps or single-Activity
+     * apps with `AutoLogPageView` off, every destination shares the Activity's binding; call
+     * `MParticle.logScreen` on every destination entry, including back navigation, before
+     * requesting placements.
      */
     @Nullable
     @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
     open fun getOrCreateScreenViewIdForPlacement(): String? {
         val activeActivitySnapshot = currentActivity?.get()
         val reservationOwner = activeActivitySnapshot?.let { mAutoScreenTracker?.resolvePlacementReservationOwner(it) }
+        val hasNavOwner = reservationOwner != null && (reservationOwner.controllerId != 0 || reservationOwner.fromExcludedRoute)
+        val incomingFragment = if (activeActivitySnapshot != null && !hasNavOwner) {
+            mAutoScreenTracker?.resolveIncomingPlainFragmentForPlacement(activeActivitySnapshot)
+                ?: AutoScreenTracker.IncomingFragmentPlacementState.Unread
+        } else {
+            AutoScreenTracker.IncomingFragmentPlacementState.Unread
+        }
         return lock.withLock {
             if (isScreenViewIdBlockedByConfig()) {
                 return null
@@ -1004,9 +1054,56 @@ constructor(context: Context, unitTesting: Boolean = false) {
                 removeWeakActivity(suppressedPlacementActivities, previousPartner)
             }
             val owner = if (activeActivity === activeActivitySnapshot) reservationOwner else null
+            val currentPending = pendingScreenViewId
+            val validPending = currentPending?.takeIf { isPendingScreenViewIdValid(it, activeActivity, nowMs) }
+            val currentBound = getBoundScreenViewId(activeActivity)
+            if (activeActivity === activeActivitySnapshot && !hasNavOwner) {
+                when (incomingFragment) {
+                    is AutoScreenTracker.IncomingFragmentPlacementState.Reserve -> {
+                        val existingTaggedId = validPending?.takeIf {
+                            it.fragmentIdentity == incomingFragment.fragmentIdentity
+                        }?.id
+                        if (existingTaggedId != null) {
+                            return existingTaggedId
+                        }
+                        val existingUntagged = validPending?.takeIf {
+                            it.fragmentIdentity == null &&
+                                it.ownerControllerId == 0 &&
+                                !it.fromExcludedRoute
+                        }
+                        if (existingUntagged != null && (incomingFragment.isResumed || currentBound == null || currentBound == existingUntagged.id)) {
+                            lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
+                            putBoundScreenViewId(
+                                activity = activeActivity,
+                                id = existingUntagged.id,
+                                placementMinted = true,
+                                fromExcludedRoute = existingUntagged.fromExcludedRoute,
+                            )
+                            return existingUntagged.id
+                        }
+                        val minted = UUID.randomUUID().toString()
+                        lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
+                        pendingScreenViewId = PendingScreenViewId(
+                            id = minted,
+                            activityRef = WeakReference(activeActivity),
+                            mintedAtElapsedRealtimeMs = nowMs,
+                            ownerControllerId = 0,
+                            fromExcludedRoute = false,
+                            fragmentIdentity = incomingFragment.fragmentIdentity,
+                        )
+                        return minted
+                    }
+                    AutoScreenTracker.IncomingFragmentPlacementState.None -> {
+                        if (currentPending != null && currentPending.fragmentIdentity != null) {
+                            pendingScreenViewId = null
+                        }
+                    }
+                    AutoScreenTracker.IncomingFragmentPlacementState.Unread -> Unit
+                }
+            }
             val pending = pendingScreenViewId
             if (pending != null) {
-                if (isPendingScreenViewIdValid(pending, activeActivity, nowMs)) {
+                if (pending.fragmentIdentity == null && isPendingScreenViewIdValid(pending, activeActivity, nowMs)) {
                     val ownerMatches = owner == null ||
                         (
                             pending.fromExcludedRoute == owner.fromExcludedRoute &&
@@ -1031,7 +1128,21 @@ constructor(context: Context, unitTesting: Boolean = false) {
                         removeBoundScreenViewId(activeActivity)
                     }
                 }
-                pendingScreenViewId = null
+                val preserveUnreadTagged = incomingFragment is AutoScreenTracker.IncomingFragmentPlacementState.Unread &&
+                    pending.fragmentIdentity != null &&
+                    isPendingScreenViewIdValid(pending, activeActivity, nowMs)
+                if (preserveUnreadTagged) {
+                    if (!hasNavOwner) {
+                        getBoundScreenViewId(activeActivity)?.let {
+                            lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
+                            return it
+                        }
+                        lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
+                        return pending.id
+                    }
+                } else {
+                    pendingScreenViewId = null
+                }
             }
             getBoundScreenViewId(activeActivity)?.let {
                 lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)

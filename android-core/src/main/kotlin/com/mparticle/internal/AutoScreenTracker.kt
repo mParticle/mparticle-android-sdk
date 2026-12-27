@@ -88,6 +88,14 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         class Found(val screenName: String, val identity: String, val slot: String? = null) : FragmentScreenState()
     }
 
+    internal sealed class IncomingFragmentPlacementState {
+        object None : IncomingFragmentPlacementState()
+
+        object Unread : IncomingFragmentPlacementState()
+
+        class Reserve(val fragmentIdentity: String, val isResumed: Boolean) : IncomingFragmentPlacementState()
+    }
+
     internal sealed class SingleControllerState {
         object None : SingleControllerState()
 
@@ -553,7 +561,11 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
     }
 
     internal fun onFragmentViewDestroyed(activity: Activity?, fragment: Any) {
-        if (activity == null || !configManager.isAutoLogPageViewEnabled) {
+        if (activity == null) {
+            return
+        }
+        if (!configManager.isAutoLogPageViewEnabled) {
+            appStateManager.clearPendingScreenViewIdForFragment(activity, buildFragmentIdentity(fragment))
             return
         }
         val shouldHandle = try {
@@ -564,6 +576,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         if (!shouldHandle) {
             return
         }
+        appStateManager.clearPendingScreenViewIdForFragment(activity, buildFragmentIdentity(fragment))
         val runnableToSchedule: Runnable? = synchronized(this) {
             ensureManualLatchSynced()
             if (
@@ -1276,6 +1289,44 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         reevaluateTarget?.let { scheduleMountedComposeClaimReevaluation(it) }
     }
 
+    internal fun resolveIncomingPlainFragmentForPlacement(activity: Activity): IncomingFragmentPlacementState {
+        val mainLooper = Looper.getMainLooper()
+        if (mainLooper != null && Looper.myLooper() != mainLooper) {
+            return IncomingFragmentPlacementState.Unread
+        }
+        val activeVisitIdentity: String?
+        val activePendingFragmentIdentity: String?
+        synchronized(this) {
+            ensureManualLatchSynced()
+            if (
+                !hasFragmentCallbacks ||
+                !isTrackingPermitted() ||
+                manualScreenLoggingDetected ||
+                activity.isFinishing ||
+                appStateManager.currentActivity?.get() !== activity ||
+                isActivitySkipped(activity) ||
+                hasWrapperHostRouteLocked(activity) ||
+                hasActiveBridgeClaimLocked(activity) ||
+                hasActiveComposeClaimForActivityLocked(activity) ||
+                hasActiveExcludedNavRouteForActivityLocked(activity) ||
+                hasMultipleNavigationControllers(activity)
+            ) {
+                return IncomingFragmentPlacementState.Unread
+            }
+            val activeVisit = getActiveAutoLoggedVisitLocked(activity)
+            if (activeVisit != null && (activeVisit.controllerId != 0 || isComposeVisit(activeVisit.destinationIdentity))) {
+                return IncomingFragmentPlacementState.Unread
+            }
+            activeVisitIdentity = activeVisit?.destinationIdentity
+            activePendingFragmentIdentity = appStateManager.peekActiveFragmentReservationIdentity(activity)
+        }
+        return try {
+            FragmentScreenBridge.findIncomingPlainFragment(activity, activeVisitIdentity, activePendingFragmentIdentity)
+        } catch (_: LinkageError) {
+            IncomingFragmentPlacementState.Unread
+        }
+    }
+
     internal fun resolvePlacementReservationOwner(activity: Activity): AppStateManager.PendingReservationOwner {
         val controllerState = querySingleNavigationController(activity)
         return synchronized(this) {
@@ -1327,11 +1378,15 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
     private fun canAdoptPendingReservationLocked(
         activity: Activity,
         claimNavControllerId: Int,
+        claimFragmentIdentity: String? = null,
         requireExactController: Boolean = false,
         claimDestinationIdentity: String? = null,
     ): Boolean {
         val owner = appStateManager.peekPendingScreenViewIdOwnerForActivity(activity) ?: return false
         if (owner.fromExcludedRoute) {
+            return false
+        }
+        if (owner.fragmentIdentity != null && owner.fragmentIdentity != claimFragmentIdentity) {
             return false
         }
         if (requireExactController) {
@@ -3933,6 +3988,8 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                             return
                         }
                         var carriedOver = false
+                        var matchedFragmentPendingId: String? = null
+                        var preserveOtherFragmentPending = false
                         val adoptPending = synchronized(this) {
                             val activeVisit = getActiveAutoLoggedVisitLocked(candidate)
                             if (activeVisit != null && activeVisit.destinationIdentity == fragmentState.identity) {
@@ -3951,12 +4008,37 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                                 carriedOver = true
                                 return@synchronized null
                             }
-                            canAdoptPendingReservationLocked(candidate, 0)
+                            if (!hasActiveExcludedNavRouteForActivityLocked(candidate)) {
+                                val canLogNow = MParticle.getInstance()?.Internal()?.autoScreenTracker === this &&
+                                    configManager.isEnabled &&
+                                    !configManager.optedOut
+                                val fragmentPendingId = if (canLogNow) {
+                                    appStateManager.peekPendingScreenViewIdForFragment(candidate, fragmentState.identity)
+                                } else {
+                                    null
+                                }
+                                if (fragmentPendingId != null) {
+                                    matchedFragmentPendingId = fragmentPendingId
+                                    return@synchronized false
+                                }
+                            }
+                            val pendingOwner = appStateManager.peekPendingScreenViewIdOwnerForActivity(candidate)
+                            if (pendingOwner?.fragmentIdentity != null && pendingOwner.fragmentIdentity != fragmentState.identity) {
+                                preserveOtherFragmentPending = true
+                                return@synchronized false
+                            }
+                            canAdoptPendingReservationLocked(candidate, 0, fragmentState.identity)
                         }
                         if (carriedOver || adoptPending == null) {
                             return
                         }
-                        val screenViewId = logAutoScreenEvent(fragmentState.screenName, adoptPending = adoptPending)
+                        val screenViewId = logAutoScreenEvent(
+                            fragmentState.screenName,
+                            adoptPending = adoptPending,
+                            targetActivity = if (matchedFragmentPendingId != null) candidate else null,
+                            preservePending = preserveOtherFragmentPending,
+                            explicitScreenViewId = matchedFragmentPendingId,
+                        )
                         synchronized(this) {
                             clearPendingConfigChangeForActivityLocked(candidate)
                             if (screenViewId != null) {
@@ -4037,8 +4119,15 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         if (screenName.isNullOrBlank()) {
             return
         }
-        val adoptPending = synchronized(this) { canAdoptPendingReservationLocked(candidate, 0) }
-        val screenViewId = logAutoScreenEvent(screenName, adoptPending = adoptPending)
+        val (adoptPending, preserveFragmentPending) = synchronized(this) {
+            val hasTaggedFragmentPending = appStateManager.peekActiveFragmentReservationIdentity(candidate) != null
+            if (hasTaggedFragmentPending) {
+                false to true
+            } else {
+                canAdoptPendingReservationLocked(candidate, 0) to false
+            }
+        }
+        val screenViewId = logAutoScreenEvent(screenName, adoptPending = adoptPending, preservePending = preserveFragmentPending)
         synchronized(this) {
             clearPendingConfigChangeForActivityLocked(candidate)
             if (screenViewId != null) {
