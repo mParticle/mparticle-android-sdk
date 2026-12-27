@@ -11596,6 +11596,7 @@ class AutoScreenTrackingTest {
         assertNull(appStateManager.peekActiveFragmentReservationIdentity(harness.activity))
 
         // Restore Home as RESUMED underneath, reserve a tagged ID for Home, then cover with Detail.
+        harness.registeredCallback?.onFragmentPaused(harness.fragmentManager, home)
         val other = mockPlainFragment(SampleParentFragment::class.java)
         stubFragmentLifecycle(other, Lifecycle.State.RESUMED, containerId, harness.activity, containerView)
         harness.rootFragments.clear()
@@ -11718,6 +11719,388 @@ class AutoScreenTrackingTest {
         autoLogPageViewEnabled = false
         workerHarness.registeredCallback?.onFragmentViewDestroyed(workerHarness.fragmentManager, workerFirst)
         assertNull(appStateManager.peekActiveFragmentReservationIdentity(workerHarness.activity))
+    }
+
+    @Test
+    fun testHideShowAlreadyResumedTabKeepsBoundIdWithoutMintingReservation() {
+        val harness = createPlainFragmentHarness(taskId = 314)
+        val containerId = 0x5014
+        val containerView = mockContainerView()
+        val tabA = mockPlainFragment(SampleHomeFragment::class.java)
+        val tabB = mockPlainFragment(SampleDetailFragment::class.java, hidden = true)
+        stubFragmentLifecycle(tabA, Lifecycle.State.RESUMED, containerId, harness.activity, containerView)
+        stubFragmentLifecycle(tabB, Lifecycle.State.RESUMED, containerId, harness.activity, containerView)
+        harness.rootFragments.add(tabA)
+        harness.rootFragments.add(tabB)
+
+        appStateManager.onActivityResumed(harness.activity)
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, tabA)
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, tabB)
+        flushFrames()
+
+        val tabAId = appStateManager.getBoundScreenViewIdForActivity(harness.activity)
+        assertNotNull(tabAId)
+        assertEquals(1, capturedScreenMessages().size)
+
+        // Switch tabs with hide(A).show(B): B stays RESUMED and will not receive another onFragmentResumed.
+        Mockito.`when`(tabA.isHidden).thenReturn(true)
+        Mockito.`when`(tabB.isHidden).thenReturn(false)
+        assertEquals(tabAId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        assertNull(appStateManager.peekActiveFragmentReservationIdentity(harness.activity))
+
+        // Repeat past the 2s reservation TTL: offers keep returning tabA's bound ID.
+        nowMs += 3_000L
+        assertEquals(tabAId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        assertNull(appStateManager.peekActiveFragmentReservationIdentity(harness.activity))
+        assertEquals(1, capturedScreenMessages().size)
+
+        // During the pending frame after onFragmentResumed, the incoming Fragment still reserves a tagged ID.
+        val tabC = mockPlainFragment(SampleParentFragment::class.java)
+        stubFragmentLifecycle(tabC, Lifecycle.State.RESUMED, containerId, harness.activity, containerView)
+        harness.rootFragments.add(tabC)
+        harness.registeredCallback?.onFragmentResumed(harness.fragmentManager, tabC)
+        val pendingTabCId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(pendingTabCId)
+        assertNotEquals(tabAId, pendingTabCId)
+        assertEquals(
+            AutoScreenTracker.buildFragmentIdentity(tabC),
+            appStateManager.peekActiveFragmentReservationIdentity(harness.activity),
+        )
+        flushFrames()
+        val tabCId = appStateManager.getBoundScreenViewIdForActivity(harness.activity)
+        assertEquals(pendingTabCId, tabCId)
+        assertEquals(2, capturedScreenMessages().size)
+
+        // Switching back via hide(C).show(A) keeps tabC's bound ID because A's resume was already handled.
+        Mockito.`when`(tabC.isHidden).thenReturn(true)
+        Mockito.`when`(tabB.isHidden).thenReturn(true)
+        Mockito.`when`(tabA.isHidden).thenReturn(false)
+        assertEquals(tabCId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        assertNull(appStateManager.peekActiveFragmentReservationIdentity(harness.activity))
+
+        // Once paused, a Fragment returning to RESUMED reserves a fresh tagged ID before onFragmentResumed fires.
+        harness.registeredCallback?.onFragmentPaused(harness.fragmentManager, tabB)
+        Mockito.`when`(tabA.isHidden).thenReturn(true)
+        Mockito.`when`(tabB.isHidden).thenReturn(false)
+        val resumedAgainId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(resumedAgainId)
+        assertNotEquals(tabCId, resumedAgainId)
+        assertEquals(
+            AutoScreenTracker.buildFragmentIdentity(tabB),
+            appStateManager.peekActiveFragmentReservationIdentity(harness.activity),
+        )
+    }
+
+    @Test
+    fun testPendingResumeEdgeCasesDestroyRevealNestedParentAndInvisibleAtResume() {
+        val containerId = 0x5015
+        val containerView = mockContainerView()
+
+        // Removing a logged overlay Fragment reveals an already-resumed underlying Fragment during the destroy transition.
+        val destroyHarness = createPlainFragmentHarness(taskId = 315)
+        val underlying = mockPlainFragment(SampleHomeFragment::class.java)
+        val overlay = mockPlainFragment(SampleDetailFragment::class.java)
+        stubFragmentLifecycle(underlying, Lifecycle.State.RESUMED, containerId, destroyHarness.activity, containerView)
+        stubFragmentLifecycle(overlay, Lifecycle.State.RESUMED, containerId, destroyHarness.activity, containerView)
+        destroyHarness.rootFragments.add(underlying)
+        destroyHarness.rootFragments.add(overlay)
+        appStateManager.onActivityResumed(destroyHarness.activity)
+        destroyHarness.registeredCallback?.onFragmentResumed(destroyHarness.fragmentManager, underlying)
+        destroyHarness.registeredCallback?.onFragmentResumed(destroyHarness.fragmentManager, overlay)
+        flushFrames()
+        val overlayId = appStateManager.getBoundScreenViewIdForActivity(destroyHarness.activity)
+        assertNotNull(overlayId)
+
+        destroyHarness.rootFragments.remove(overlay)
+        destroyHarness.registeredCallback?.onFragmentViewDestroyed(destroyHarness.fragmentManager, overlay)
+        val revealOfferId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(revealOfferId)
+        assertNotEquals(overlayId, revealOfferId)
+        assertEquals(
+            AutoScreenTracker.buildFragmentIdentity(underlying),
+            appStateManager.peekActiveFragmentReservationIdentity(destroyHarness.activity),
+        )
+        flushFrames()
+        assertEquals(revealOfferId, appStateManager.getBoundScreenViewIdForActivity(destroyHarness.activity))
+
+        // Full-screen child resuming before its full-screen parent in the same frame keeps the child pending.
+        val nestedHarness = createPlainFragmentHarness(taskId = 316)
+        val existing = mockPlainFragment(SampleHomeFragment::class.java)
+        stubFragmentLifecycle(existing, Lifecycle.State.RESUMED, containerId, nestedHarness.activity, containerView)
+        nestedHarness.rootFragments.add(existing)
+        appStateManager.onActivityResumed(nestedHarness.activity)
+        nestedHarness.registeredCallback?.onFragmentResumed(nestedHarness.fragmentManager, existing)
+        flushFrames()
+        val existingId = appStateManager.getBoundScreenViewIdForActivity(nestedHarness.activity)
+
+        val child = mockPlainFragment(SampleChildFragment::class.java)
+        val parent = mockPlainFragment(SampleParentFragment::class.java, children = listOf(child))
+        stubFragmentLifecycle(child, Lifecycle.State.RESUMED, containerId, nestedHarness.activity, containerView)
+        stubFragmentLifecycle(parent, Lifecycle.State.RESUMED, containerId, nestedHarness.activity, containerView)
+        nestedHarness.rootFragments.add(parent)
+        nestedHarness.registeredCallback?.onFragmentResumed(parent.childFragmentManager, child)
+        nestedHarness.registeredCallback?.onFragmentResumed(nestedHarness.fragmentManager, parent)
+        val nestedOfferId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(nestedOfferId)
+        assertNotEquals(existingId, nestedOfferId)
+        assertEquals(
+            AutoScreenTracker.buildFragmentIdentity(child),
+            appStateManager.peekActiveFragmentReservationIdentity(nestedHarness.activity),
+        )
+        flushFrames()
+        assertEquals(nestedOfferId, appStateManager.getBoundScreenViewIdForActivity(nestedHarness.activity))
+
+        // A Fragment whose root is INVISIBLE at onFragmentResumed still reserves if it becomes VISIBLE before the frame runs.
+        val invisibleHarness = createPlainFragmentHarness(taskId = 317)
+        val base = mockPlainFragment(SampleHomeFragment::class.java)
+        stubFragmentLifecycle(base, Lifecycle.State.RESUMED, containerId, invisibleHarness.activity, containerView)
+        invisibleHarness.rootFragments.add(base)
+        appStateManager.onActivityResumed(invisibleHarness.activity)
+        invisibleHarness.registeredCallback?.onFragmentResumed(invisibleHarness.fragmentManager, base)
+        flushFrames()
+        val baseId = appStateManager.getBoundScreenViewIdForActivity(invisibleHarness.activity)
+
+        val fadingView = mockContainerView(visibility = View.INVISIBLE)
+        val fading = mockPlainFragment(SampleDetailFragment::class.java, visibility = View.INVISIBLE)
+        stubFragmentLifecycle(fading, Lifecycle.State.RESUMED, containerId, invisibleHarness.activity, containerView, view = fadingView)
+        invisibleHarness.rootFragments.add(fading)
+        invisibleHarness.registeredCallback?.onFragmentResumed(invisibleHarness.fragmentManager, fading)
+        Mockito.`when`(fadingView.visibility).thenReturn(View.VISIBLE)
+        val fadingOfferId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(fadingOfferId)
+        assertNotEquals(baseId, fadingOfferId)
+        assertEquals(
+            AutoScreenTracker.buildFragmentIdentity(fading),
+            appStateManager.peekActiveFragmentReservationIdentity(invisibleHarness.activity),
+        )
+        flushFrames()
+        assertEquals(fadingOfferId, appStateManager.getBoundScreenViewIdForActivity(invisibleHarness.activity))
+    }
+
+    @Test
+    fun testRemovingOverlayDuringExitAnimationAllowsRevealedFragmentToReserve() {
+        val containerId = 0x5016
+        val containerView = mockContainerView()
+
+        // Popped full-screen overlay leaves fragmentManager.fragments immediately while its exit animation keeps its view alive.
+        val exitHarness = createPlainFragmentHarness(taskId = 318)
+        val underlying = mockPlainFragment(SampleHomeFragment::class.java)
+        val overlay = mockPlainFragment(SampleDetailFragment::class.java)
+        stubFragmentLifecycle(underlying, Lifecycle.State.RESUMED, containerId, exitHarness.activity, containerView)
+        stubFragmentLifecycle(overlay, Lifecycle.State.RESUMED, containerId, exitHarness.activity, containerView)
+        exitHarness.rootFragments.add(underlying)
+        exitHarness.rootFragments.add(overlay)
+        appStateManager.onActivityResumed(exitHarness.activity)
+        exitHarness.registeredCallback?.onFragmentResumed(exitHarness.fragmentManager, underlying)
+        exitHarness.registeredCallback?.onFragmentResumed(exitHarness.fragmentManager, overlay)
+        flushFrames()
+        val overlayId = appStateManager.getBoundScreenViewIdForActivity(exitHarness.activity)
+        assertNotNull(overlayId)
+
+        Mockito.`when`(overlay.isRemoving).thenReturn(true)
+        exitHarness.rootFragments.remove(overlay)
+        exitHarness.registeredCallback?.onFragmentPaused(exitHarness.fragmentManager, overlay)
+        val exitOfferId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(exitOfferId)
+        assertNotEquals(overlayId, exitOfferId)
+        assertEquals(
+            AutoScreenTracker.buildFragmentIdentity(underlying),
+            appStateManager.peekActiveFragmentReservationIdentity(exitHarness.activity),
+        )
+
+        // Cancelled pop (predictive back rolled back) prunes the leaving entry and returns the overlay's bound ID.
+        Mockito.`when`(overlay.isRemoving).thenReturn(false)
+        exitHarness.rootFragments.add(overlay)
+        assertEquals(overlayId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        assertNull(appStateManager.peekActiveFragmentReservationIdentity(exitHarness.activity))
+        exitHarness.registeredCallback?.onFragmentResumed(exitHarness.fragmentManager, overlay)
+
+        // Completing the removal after a second exit-animation offer adopts the reserved ID.
+        Mockito.`when`(overlay.isRemoving).thenReturn(true)
+        exitHarness.rootFragments.remove(overlay)
+        exitHarness.registeredCallback?.onFragmentPaused(exitHarness.fragmentManager, overlay)
+        val secondExitOfferId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(secondExitOfferId)
+        assertNotEquals(overlayId, secondExitOfferId)
+        assertEquals(
+            AutoScreenTracker.buildFragmentIdentity(underlying),
+            appStateManager.peekActiveFragmentReservationIdentity(exitHarness.activity),
+        )
+        exitHarness.registeredCallback?.onFragmentViewDestroyed(exitHarness.fragmentManager, overlay)
+        flushFrames()
+        assertEquals(secondExitOfferId, appStateManager.getBoundScreenViewIdForActivity(exitHarness.activity))
+
+        // Popped overlay inside a parent's childFragmentManager reveals the already-resumed parent Fragment.
+        val childExitHarness = createPlainFragmentHarness(taskId = 319)
+        val parentChildren = mutableListOf<Fragment>()
+        val parentHost = mockPlainFragment(SampleParentFragment::class.java, children = parentChildren)
+        val overlayChild = mockPlainFragment(SampleChildFragment::class.java)
+        stubFragmentLifecycle(parentHost, Lifecycle.State.RESUMED, containerId, childExitHarness.activity, containerView)
+        stubFragmentLifecycle(overlayChild, Lifecycle.State.RESUMED, containerId, childExitHarness.activity, containerView)
+        childExitHarness.rootFragments.add(parentHost)
+        appStateManager.onActivityResumed(childExitHarness.activity)
+        childExitHarness.registeredCallback?.onFragmentResumed(childExitHarness.fragmentManager, parentHost)
+        flushFrames()
+        parentChildren.add(overlayChild)
+        childExitHarness.registeredCallback?.onFragmentResumed(parentHost.childFragmentManager, overlayChild)
+        flushFrames()
+        val overlayChildId = appStateManager.getBoundScreenViewIdForActivity(childExitHarness.activity)
+        assertNotNull(overlayChildId)
+
+        Mockito.`when`(overlayChild.isRemoving).thenReturn(true)
+        parentChildren.remove(overlayChild)
+        childExitHarness.registeredCallback?.onFragmentPaused(parentHost.childFragmentManager, overlayChild)
+        val revealedParentOfferId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(revealedParentOfferId)
+        assertNotEquals(overlayChildId, revealedParentOfferId)
+        assertEquals(
+            AutoScreenTracker.buildFragmentIdentity(parentHost),
+            appStateManager.peekActiveFragmentReservationIdentity(childExitHarness.activity),
+        )
+
+        // Top-level removing overlay reveals a nested already-resumed child Fragment underneath.
+        val revealChildHarness = createPlainFragmentHarness(taskId = 320)
+        val baseChild = mockPlainFragment(SampleChildFragment::class.java)
+        val baseParent = mockPlainFragment(SampleParentFragment::class.java, children = listOf(baseChild))
+        val topOverlay = mockPlainFragment(SampleDetailFragment::class.java)
+        stubFragmentLifecycle(baseChild, Lifecycle.State.RESUMED, containerId, revealChildHarness.activity, containerView)
+        stubFragmentLifecycle(baseParent, Lifecycle.State.RESUMED, containerId, revealChildHarness.activity, containerView)
+        stubFragmentLifecycle(topOverlay, Lifecycle.State.RESUMED, containerId, revealChildHarness.activity, containerView)
+        revealChildHarness.rootFragments.add(baseParent)
+        appStateManager.onActivityResumed(revealChildHarness.activity)
+        revealChildHarness.registeredCallback?.onFragmentResumed(revealChildHarness.fragmentManager, baseParent)
+        revealChildHarness.registeredCallback?.onFragmentResumed(baseParent.childFragmentManager, baseChild)
+        flushFrames()
+        revealChildHarness.rootFragments.add(topOverlay)
+        revealChildHarness.registeredCallback?.onFragmentResumed(revealChildHarness.fragmentManager, topOverlay)
+        flushFrames()
+        val topOverlayId = appStateManager.getBoundScreenViewIdForActivity(revealChildHarness.activity)
+        assertNotNull(topOverlayId)
+
+        Mockito.`when`(topOverlay.isRemoving).thenReturn(true)
+        revealChildHarness.rootFragments.remove(topOverlay)
+        revealChildHarness.registeredCallback?.onFragmentPaused(revealChildHarness.fragmentManager, topOverlay)
+        val revealedChildOfferId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(revealedChildOfferId)
+        assertNotEquals(topOverlayId, revealedChildOfferId)
+        assertEquals(
+            AutoScreenTracker.buildFragmentIdentity(baseChild),
+            appStateManager.peekActiveFragmentReservationIdentity(revealChildHarness.activity),
+        )
+
+        // Removing parent overlay whose child is the active visit reveals underlying even if the parent view faded to INVISIBLE.
+        val fadingParentHarness = createPlainFragmentHarness(taskId = 321)
+        val baseHome = mockPlainFragment(SampleHomeFragment::class.java)
+        val nestedActiveChild = mockPlainFragment(SampleChildFragment::class.java)
+        val overlayParentView = mockContainerView(visibility = View.VISIBLE)
+        val overlayParent = mockPlainFragment(SampleParentFragment::class.java, children = listOf(nestedActiveChild))
+        stubFragmentLifecycle(baseHome, Lifecycle.State.RESUMED, containerId, fadingParentHarness.activity, containerView)
+        stubFragmentLifecycle(nestedActiveChild, Lifecycle.State.RESUMED, containerId, fadingParentHarness.activity, containerView)
+        stubFragmentLifecycle(
+            overlayParent,
+            Lifecycle.State.RESUMED,
+            containerId,
+            fadingParentHarness.activity,
+            containerView,
+            view = overlayParentView,
+        )
+        fadingParentHarness.rootFragments.add(baseHome)
+        appStateManager.onActivityResumed(fadingParentHarness.activity)
+        fadingParentHarness.registeredCallback?.onFragmentResumed(fadingParentHarness.fragmentManager, baseHome)
+        flushFrames()
+        fadingParentHarness.rootFragments.add(overlayParent)
+        fadingParentHarness.registeredCallback?.onFragmentResumed(fadingParentHarness.fragmentManager, overlayParent)
+        fadingParentHarness.registeredCallback?.onFragmentResumed(overlayParent.childFragmentManager, nestedActiveChild)
+        flushFrames()
+        val nestedActiveChildId = appStateManager.getBoundScreenViewIdForActivity(fadingParentHarness.activity)
+        assertNotNull(nestedActiveChildId)
+
+        Mockito.`when`(overlayParentView.visibility).thenReturn(View.INVISIBLE)
+        Mockito.`when`(overlayParent.isRemoving).thenReturn(true)
+        fadingParentHarness.rootFragments.remove(overlayParent)
+        fadingParentHarness.registeredCallback?.onFragmentPaused(fadingParentHarness.fragmentManager, overlayParent)
+        val afterFadingParentId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(afterFadingParentId)
+        assertNotEquals(nestedActiveChildId, afterFadingParentId)
+        assertEquals(
+            AutoScreenTracker.buildFragmentIdentity(baseHome),
+            appStateManager.peekActiveFragmentReservationIdentity(fadingParentHarness.activity),
+        )
+
+        // Small, hidden, or non-active full-screen removing Fragments do not weaken hide()/show() suppression.
+        val tabHarness = createPlainFragmentHarness(taskId = 322)
+        val tabA = mockPlainFragment(SampleHomeFragment::class.java)
+        val tabB = mockPlainFragment(SampleDetailFragment::class.java, hidden = true)
+        stubFragmentLifecycle(tabA, Lifecycle.State.RESUMED, containerId, tabHarness.activity, containerView)
+        stubFragmentLifecycle(tabB, Lifecycle.State.RESUMED, containerId, tabHarness.activity, containerView)
+        tabHarness.rootFragments.add(tabA)
+        tabHarness.rootFragments.add(tabB)
+        appStateManager.onActivityResumed(tabHarness.activity)
+        tabHarness.registeredCallback?.onFragmentResumed(tabHarness.fragmentManager, tabA)
+        tabHarness.registeredCallback?.onFragmentResumed(tabHarness.fragmentManager, tabB)
+        flushFrames()
+        val tabAId = appStateManager.getBoundScreenViewIdForActivity(tabHarness.activity)
+        assertNotNull(tabAId)
+
+        Mockito.`when`(tabA.isHidden).thenReturn(true)
+        Mockito.`when`(tabB.isHidden).thenReturn(false)
+        val removingBadge = mockPlainFragment(SampleBannerFragment::class.java, width = 120, height = 120)
+        stubFragmentLifecycle(removingBadge, Lifecycle.State.RESUMED, containerId, tabHarness.activity, containerView)
+        Mockito.`when`(removingBadge.isRemoving).thenReturn(true)
+        tabHarness.registeredCallback?.onFragmentPaused(tabHarness.fragmentManager, removingBadge)
+        assertEquals(tabAId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        assertNull(appStateManager.peekActiveFragmentReservationIdentity(tabHarness.activity))
+
+        val hiddenRemovingOverlay = mockPlainFragment(SampleParentFragment::class.java, hidden = true)
+        stubFragmentLifecycle(hiddenRemovingOverlay, Lifecycle.State.RESUMED, containerId, tabHarness.activity, containerView)
+        Mockito.`when`(hiddenRemovingOverlay.isRemoving).thenReturn(true)
+        tabHarness.registeredCallback?.onFragmentPaused(tabHarness.fragmentManager, hiddenRemovingOverlay)
+        assertEquals(tabAId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        assertNull(appStateManager.peekActiveFragmentReservationIdentity(tabHarness.activity))
+
+        val fullScreenBehindTab = mockPlainFragment(SampleDetailFragment::class.java)
+        stubFragmentLifecycle(fullScreenBehindTab, Lifecycle.State.RESUMED, containerId, tabHarness.activity, containerView)
+        Mockito.`when`(fullScreenBehindTab.isRemoving).thenReturn(true)
+        tabHarness.registeredCallback?.onFragmentPaused(tabHarness.fragmentManager, fullScreenBehindTab)
+        assertEquals(tabAId, appStateManager.getOrCreateScreenViewIdForPlacement())
+        assertNull(appStateManager.peekActiveFragmentReservationIdentity(tabHarness.activity))
+
+        // onFragmentDestroyed and onFragmentDetached clear a leaving active overlay even if onFragmentViewDestroyed did not run.
+        val cleanupCases = listOf(
+            323 to { fm: FragmentManager, f: Fragment, cb: FragmentManager.FragmentLifecycleCallbacks ->
+                cb.onFragmentDestroyed(fm, f)
+            },
+            324 to { fm: FragmentManager, f: Fragment, cb: FragmentManager.FragmentLifecycleCallbacks ->
+                cb.onFragmentDetached(fm, f)
+            },
+        )
+        for ((taskId, clearCallback) in cleanupCases) {
+            val cleanupHarness = createPlainFragmentHarness(taskId = taskId)
+            val cleanupBase = mockPlainFragment(SampleHomeFragment::class.java)
+            val cleanupOverlay = mockPlainFragment(SampleDetailFragment::class.java)
+            stubFragmentLifecycle(cleanupBase, Lifecycle.State.RESUMED, containerId, cleanupHarness.activity, containerView)
+            stubFragmentLifecycle(cleanupOverlay, Lifecycle.State.RESUMED, containerId, cleanupHarness.activity, containerView)
+            cleanupHarness.rootFragments.add(cleanupBase)
+            cleanupHarness.rootFragments.add(cleanupOverlay)
+            appStateManager.onActivityResumed(cleanupHarness.activity)
+            cleanupHarness.registeredCallback?.onFragmentResumed(cleanupHarness.fragmentManager, cleanupBase)
+            cleanupHarness.registeredCallback?.onFragmentResumed(cleanupHarness.fragmentManager, cleanupOverlay)
+            flushFrames()
+            val cleanupOverlayId = appStateManager.getBoundScreenViewIdForActivity(cleanupHarness.activity)
+            assertNotNull(cleanupOverlayId)
+
+            Mockito.`when`(cleanupOverlay.isRemoving).thenReturn(true)
+            cleanupHarness.rootFragments.remove(cleanupOverlay)
+            cleanupHarness.registeredCallback?.onFragmentPaused(cleanupHarness.fragmentManager, cleanupOverlay)
+            assertNotEquals(cleanupOverlayId, appStateManager.getOrCreateScreenViewIdForPlacement())
+            assertEquals(
+                AutoScreenTracker.buildFragmentIdentity(cleanupBase),
+                appStateManager.peekActiveFragmentReservationIdentity(cleanupHarness.activity),
+            )
+            clearCallback(cleanupHarness.fragmentManager, cleanupOverlay, cleanupHarness.registeredCallback!!)
+            assertEquals(cleanupOverlayId, appStateManager.getOrCreateScreenViewIdForPlacement())
+            assertNull(appStateManager.peekActiveFragmentReservationIdentity(cleanupHarness.activity))
+        }
     }
 }
 

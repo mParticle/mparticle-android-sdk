@@ -102,6 +102,24 @@ class EarlyOfferDetailFragment : Fragment() {
     }
 }
 
+class EarlyOfferTabAFragment : Fragment() {
+    override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View = FrameLayout(inflater.context).apply {
+        layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+    }
+}
+
+class EarlyOfferTabBFragment : Fragment() {
+    override fun onCreateView(inflater: LayoutInflater, container: ViewGroup?, savedInstanceState: Bundle?): View = FrameLayout(inflater.context).apply {
+        layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+    }
+}
+
 @RunWith(AndroidJUnit4::class)
 class PlainFragmentEarlyOfferTest : BaseCleanStartedEachTest() {
     private data class LoggedScreen(val name: String, val screenViewId: String?)
@@ -292,6 +310,100 @@ class PlainFragmentEarlyOfferTest : BaseCleanStartedEachTest() {
             assertEquals(logged, detail.createViewOfferId.get())
             assertEquals(logged, detail.viewCreatedOfferId.get())
             assertEquals(logged, detail.resumedOfferId.get())
+        }
+    }
+
+    @Test
+    fun testHideShowTabSwitchDoesNotMintUnusedScreenViewIds() {
+        val tabARef = AtomicReference<EarlyOfferTabAFragment>()
+        val tabBRef = AtomicReference<EarlyOfferTabBFragment>()
+
+        ActivityScenario.launch(FragmentEarlyOfferTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val tabA = EarlyOfferTabAFragment()
+                val tabB = EarlyOfferTabBFragment()
+                tabARef.set(tabA)
+                tabBRef.set(tabB)
+                activity.supportFragmentManager
+                    .beginTransaction()
+                    .add(FragmentEarlyOfferTestActivity.CONTAINER_ID, tabA, "tabA")
+                    .add(FragmentEarlyOfferTestActivity.CONTAINER_ID, tabB, "tabB")
+                    .hide(tabB)
+                    .commitNow()
+                forceContentLayout(activity)
+            }
+
+            if (!awaitFragmentCount("EarlyOfferTabAFragment", 1)) {
+                assertTrue("Expected EarlyOfferTabAFragment to log; ${describeState(scenario, null, null)}", false)
+            }
+            val tabAId = loggedScreens.first { it.name == "EarlyOfferTabAFragment" }.screenViewId
+            assertNotNull(tabAId)
+
+            val immediateOfferId = AtomicReference<String?>(null)
+            scenario.onActivity { activity ->
+                val appStateManager = MParticle.getInstance()!!.Internal().appStateManager
+                activity.supportFragmentManager
+                    .beginTransaction()
+                    .hide(tabARef.get()!!)
+                    .show(tabBRef.get()!!)
+                    .commitNow()
+                forceContentLayout(activity)
+                immediateOfferId.set(appStateManager.getOrCreateScreenViewIdForPlacement())
+                assertNull(appStateManager.peekActiveFragmentReservationIdentity(activity))
+            }
+            assertEquals(tabAId, immediateOfferId.get())
+
+            InstrumentationRegistry.getInstrumentation().runOnMainSync { SystemClock.sleep(3_000L) }
+            InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+
+            val laterOfferId = AtomicReference<String?>(null)
+            scenario.onActivity { activity ->
+                val appStateManager = MParticle.getInstance()!!.Internal().appStateManager
+                laterOfferId.set(appStateManager.getOrCreateScreenViewIdForPlacement())
+                assertNull(appStateManager.peekActiveFragmentReservationIdentity(activity))
+            }
+            assertEquals(tabAId, laterOfferId.get())
+            assertEquals(
+                1,
+                loggedScreens.count { it.name == "EarlyOfferTabAFragment" || it.name == "EarlyOfferTabBFragment" },
+            )
+        }
+    }
+
+    @Test
+    fun testOfferDuringExitAnimationUsesRevealedFragment() {
+        val detail = EarlyOfferDetailFragment()
+        ActivityScenario.launch(FragmentEarlyOfferTestActivity::class.java).use { scenario ->
+            val container = FragmentEarlyOfferTestActivity.CONTAINER_ID
+            scenario.onActivity { activity ->
+                activity.supportFragmentManager.beginTransaction().add(container, EarlyOfferHomeFragment()).commitNow()
+                forceContentLayout(activity)
+            }
+            assertTrue("Expected EarlyOfferHomeFragment to log", awaitFragmentCount("EarlyOfferHomeFragment", 1, 3_000L))
+            val firstHomeId = loggedScreens.first { it.name == "EarlyOfferHomeFragment" }.screenViewId
+            assertNotNull(firstHomeId)
+            scenario.onActivity { activity ->
+                activity.supportFragmentManager.beginTransaction()
+                    .setCustomAnimations(android.R.anim.fade_in, android.R.anim.fade_out, android.R.anim.fade_in, android.R.anim.fade_out)
+                    .add(container, detail).addToBackStack(null).commit()
+                activity.supportFragmentManager.executePendingTransactions()
+                forceContentLayout(activity)
+            }
+            assertTrue("Expected EarlyOfferDetailFragment to log", awaitFragmentCount("EarlyOfferDetailFragment", 1, 3_000L))
+            val detailId = loggedScreens.first { it.name == "EarlyOfferDetailFragment" }.screenViewId
+            assertNotNull(detailId)
+            var offerId: String? = null
+            scenario.onActivity { activity ->
+                activity.supportFragmentManager.popBackStackImmediate()
+                assertFalse("Expected popped Fragment to leave fragments list", activity.supportFragmentManager.fragments.contains(detail))
+                assertNotNull("Expected exit animation to keep popped Fragment view alive", detail.view)
+                offerId = MParticle.getInstance()!!.Internal().appStateManager.getOrCreateScreenViewIdForPlacement()
+            }
+            assertNotNull(offerId)
+            assertNotEquals(firstHomeId, offerId)
+            assertNotEquals(detailId, offerId)
+            assertTrue("Expected returning EarlyOfferHomeFragment to log", awaitFragmentCount("EarlyOfferHomeFragment", 2, 4_000L))
+            assertEquals(loggedScreens.last { it.name == "EarlyOfferHomeFragment" }.screenViewId, offerId)
         }
     }
 

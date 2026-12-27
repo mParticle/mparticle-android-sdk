@@ -1296,6 +1296,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         }
         val activeVisitIdentity: String?
         val activePendingFragmentIdentity: String?
+        val allowAlreadyResumed: Boolean
         synchronized(this) {
             ensureManualLatchSynced()
             if (
@@ -1319,9 +1320,15 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             }
             activeVisitIdentity = activeVisit?.destinationIdentity
             activePendingFragmentIdentity = appStateManager.peekActiveFragmentReservationIdentity(activity)
+            allowAlreadyResumed = pendingActivityRunnable != null && pendingActivityRef?.get() === activity
         }
         return try {
-            FragmentScreenBridge.findIncomingPlainFragment(activity, activeVisitIdentity, activePendingFragmentIdentity)
+            FragmentScreenBridge.findIncomingPlainFragment(
+                activity = activity,
+                activeVisitIdentity = activeVisitIdentity,
+                activePendingFragmentIdentity = activePendingFragmentIdentity,
+                allowAlreadyResumed = allowAlreadyResumed,
+            )
         } catch (_: LinkageError) {
             IncomingFragmentPlacementState.Unread
         }

@@ -21,7 +21,13 @@ internal object FragmentScreenBridge {
     private val lock = ReentrantLock()
     private val registeredCallbacks: WeakHashMap<Activity, RegisteredCallback> = WeakHashMap()
 
-    private class RegisteredCallback(val trackerRef: WeakReference<AutoScreenTracker>, val callback: FragmentManager.FragmentLifecycleCallbacks)
+    private class RegisteredCallback(
+        val trackerRef: WeakReference<AutoScreenTracker>,
+        val callback: FragmentManager.FragmentLifecycleCallbacks,
+        val handledResumedFragments: WeakHashMap<Fragment, Boolean> = WeakHashMap(),
+        val leavingFragments: WeakHashMap<Fragment, Boolean> = WeakHashMap(),
+        var resumedFragmentsSeeded: Boolean = false,
+    )
 
     internal fun register(activity: Activity, tracker: AutoScreenTracker): Boolean {
         val fragmentActivity = activity as? FragmentActivity ?: return false
@@ -35,28 +41,95 @@ internal object FragmentScreenBridge {
         }
         val activityRef = WeakReference(fragmentActivity)
         val trackerRef = WeakReference(tracker)
+        val handledResumedFragments = WeakHashMap<Fragment, Boolean>()
+        val leavingFragments = WeakHashMap<Fragment, Boolean>()
         val callback = object : FragmentManager.FragmentLifecycleCallbacks() {
             override fun onFragmentResumed(fm: FragmentManager, f: Fragment) {
+                lock.withLock {
+                    handledResumedFragments[f] = true
+                    leavingFragments.remove(f)
+                }
                 trackerRef.get()?.onFragmentResumed(activityRef.get(), f)
             }
 
+            override fun onFragmentPaused(fm: FragmentManager, f: Fragment) {
+                // An exit animation keeps the view until it ends; the page below is logged only after that.
+                val isLeaving = f !is DialogFragment && !f.isHidden && f.isRemoving && f.view != null
+                lock.withLock {
+                    handledResumedFragments.remove(f)
+                    if (isLeaving) {
+                        leavingFragments[f] = true
+                    } else {
+                        leavingFragments.remove(f)
+                    }
+                }
+            }
+
             override fun onFragmentViewDestroyed(fm: FragmentManager, f: Fragment) {
+                lock.withLock {
+                    handledResumedFragments.remove(f)
+                    leavingFragments.remove(f)
+                }
                 trackerRef.get()?.onFragmentViewDestroyed(activityRef.get(), f)
             }
+
+            override fun onFragmentDestroyed(fm: FragmentManager, f: Fragment) {
+                lock.withLock {
+                    leavingFragments.remove(f)
+                }
+            }
+
+            override fun onFragmentDetached(fm: FragmentManager, f: Fragment) {
+                lock.withLock {
+                    leavingFragments.remove(f)
+                }
+            }
         }
+        var retrySeedTarget: RegisteredCallback? = null
+        val record = RegisteredCallback(trackerRef, callback, handledResumedFragments, leavingFragments)
         val existing: RegisteredCallback? = lock.withLock {
             val current = registeredCallbacks[fragmentActivity]
             if (current != null && current.trackerRef.get() === tracker) {
-                return true
+                if (!current.resumedFragmentsSeeded) {
+                    retrySeedTarget = current
+                } else {
+                    return true
+                }
+                current
+            } else {
+                registeredCallbacks[fragmentActivity] = record
+                current
             }
-            registeredCallbacks[fragmentActivity] = RegisteredCallback(trackerRef, callback)
-            current
+        }
+        val seedTarget = retrySeedTarget
+        if (seedTarget != null) {
+            val alreadyResumed = ArrayList<Fragment>()
+            val complete = collectResumedFragments(fragmentManager, alreadyResumed)
+            lock.withLock {
+                for (fragment in alreadyResumed) {
+                    seedTarget.handledResumedFragments[fragment] = true
+                }
+                if (complete) {
+                    seedTarget.resumedFragmentsSeeded = true
+                }
+            }
+            return true
         }
         if (existing != null) {
             unregisterSafely(fragmentManager, existing.callback)
         }
         return try {
             fragmentManager.registerFragmentLifecycleCallbacks(callback, true)
+            val alreadyResumed = ArrayList<Fragment>()
+            val complete = collectResumedFragments(fragmentManager, alreadyResumed)
+            lock.withLock {
+                for (fragment in alreadyResumed) {
+                    handledResumedFragments[fragment] = true
+                }
+                if (complete) {
+                    record.resumedFragmentsSeeded = true
+                }
+            }
             true
         } catch (_: RuntimeException) {
             lock.withLock {
@@ -66,6 +139,37 @@ internal object FragmentScreenBridge {
             }
             false
         }
+    }
+
+    private fun collectResumedFragments(fragmentManager: FragmentManager, out: MutableList<Fragment>): Boolean {
+        val fragments: List<Fragment?> = try {
+            fragmentManager.fragments
+        } catch (_: RuntimeException) {
+            return false
+        }
+        var complete = true
+        for (fragment in fragments) {
+            if (fragment == null) {
+                continue
+            }
+            try {
+                if (fragment.isResumed) {
+                    out.add(fragment)
+                }
+            } catch (_: RuntimeException) {
+                complete = false
+                continue
+            }
+            val childManager = safeChildFragmentManager(fragment)
+            if (childManager != null && !collectResumedFragments(childManager, out)) {
+                complete = false
+            }
+        }
+        return complete
+    }
+
+    private fun isFragmentResumeHandled(activity: FragmentActivity, fragment: Fragment): Boolean = lock.withLock {
+        registeredCallbacks[activity]?.handledResumedFragments?.containsKey(fragment) == true
     }
 
     internal fun unregister(activity: Activity, tracker: AutoScreenTracker): Int {
@@ -412,6 +516,7 @@ internal object FragmentScreenBridge {
         activity: Activity,
         activeVisitIdentity: String?,
         activePendingFragmentIdentity: String? = null,
+        allowAlreadyResumed: Boolean = false,
     ): AutoScreenTracker.IncomingFragmentPlacementState {
         val fragmentActivity = activity as? FragmentActivity ?: return AutoScreenTracker.IncomingFragmentPlacementState.Unread
         val fragmentManager = try {
@@ -430,6 +535,7 @@ internal object FragmentScreenBridge {
         }
         val contentLoc = IntArray(2)
         contentView.getLocationOnScreen(contentLoc)
+        val effectiveAllowAlreadyResumed = allowAlreadyResumed || hasLeavingCover(fragmentActivity, activeVisitIdentity)
         return when (
             val result = findIncomingFragment(
                 fragmentManager = fragmentManager,
@@ -439,6 +545,7 @@ internal object FragmentScreenBridge {
                 contentLoc = contentLoc,
                 activeVisitIdentity = activeVisitIdentity,
                 activePendingFragmentIdentity = activePendingFragmentIdentity,
+                allowAlreadyResumed = effectiveAllowAlreadyResumed,
                 isInsideTrackedNavHost = false,
                 isChild = false,
             )
@@ -459,6 +566,7 @@ internal object FragmentScreenBridge {
         contentLoc: IntArray,
         activeVisitIdentity: String?,
         activePendingFragmentIdentity: String?,
+        allowAlreadyResumed: Boolean,
         isInsideTrackedNavHost: Boolean,
         isChild: Boolean,
     ): IncomingWalkResult {
@@ -493,6 +601,7 @@ internal object FragmentScreenBridge {
                         contentLoc = contentLoc,
                         activeVisitIdentity = activeVisitIdentity,
                         activePendingFragmentIdentity = activePendingFragmentIdentity,
+                        allowAlreadyResumed = allowAlreadyResumed,
                         isInsideTrackedNavHost = trackedByNav,
                         isChild = true,
                     )
@@ -554,12 +663,16 @@ internal object FragmentScreenBridge {
                 }
                 continue
             }
+            val isAlreadyHandledResume = isResumed &&
+                !allowAlreadyResumed &&
+                isFragmentResumeHandled(activity, fragment)
             val isAlreadyCovered = (childLoggedFullScreen || coveredByVisibleFullScreen) &&
                 (
                     isResumed ||
                         (lifecycleState >= Lifecycle.State.STARTED && identity != activePendingFragmentIdentity)
                     )
             val isIncoming = !isAlreadyCovered &&
+                !isAlreadyHandledResume &&
                 identity != activeVisitIdentity &&
                 (
                     lifecycleState < Lifecycle.State.STARTED ||
@@ -568,6 +681,13 @@ internal object FragmentScreenBridge {
                     )
             if (!isIncoming) {
                 if (isVisibleFullScreen && isResumed) {
+                    if (
+                        isAlreadyHandledResume &&
+                        !coveredByVisibleFullScreen &&
+                        (activePendingFragmentIdentity == null || !containsFragmentIdentity(fragment, activePendingFragmentIdentity))
+                    ) {
+                        sawSuppress = true
+                    }
                     coveredByVisibleFullScreen = true
                 }
                 continue
@@ -593,6 +713,66 @@ internal object FragmentScreenBridge {
             return IncomingWalkResult.Found(AutoScreenTracker.IncomingFragmentPlacementState.Unread)
         }
         return IncomingWalkResult.None
+    }
+
+    private fun hasLeavingCover(activity: FragmentActivity, activeVisitIdentity: String?): Boolean {
+        if (activeVisitIdentity == null) {
+            return false
+        }
+        val candidates = lock.withLock {
+            val leaving = registeredCallbacks[activity]?.leavingFragments
+            if (leaving.isNullOrEmpty()) {
+                return false
+            }
+            ArrayList(leaving.keys)
+        }
+        var stale: MutableList<Fragment>? = null
+        var found = false
+        for (fragment in candidates) {
+            if (!fragment.isRemoving || fragment.view == null || fragment.isDetached) {
+                if (stale == null) {
+                    stale = ArrayList()
+                }
+                stale.add(fragment)
+                continue
+            }
+            if (fragment.isHidden || isInsideTrackedNavHost(fragment)) {
+                continue
+            }
+            if (containsFragmentIdentity(fragment, activeVisitIdentity)) {
+                found = true
+                break
+            }
+        }
+        if (stale != null) {
+            lock.withLock {
+                val leaving = registeredCallbacks[activity]?.leavingFragments ?: return@withLock
+                for (fragment in stale) {
+                    if (!fragment.isRemoving || fragment.view == null || fragment.isDetached) {
+                        leaving.remove(fragment)
+                    }
+                }
+            }
+        }
+        return found
+    }
+
+    private fun containsFragmentIdentity(fragment: Fragment, targetIdentity: String): Boolean {
+        if (AutoScreenTracker.buildFragmentIdentity(fragment) == targetIdentity) {
+            return true
+        }
+        val childManager = safeChildFragmentManager(fragment) ?: return false
+        val children: List<Fragment?> = try {
+            childManager.fragments
+        } catch (_: RuntimeException) {
+            return false
+        }
+        for (child in children) {
+            if (child != null && containsFragmentIdentity(child, targetIdentity)) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun classifyIncomingFragmentContainer(
