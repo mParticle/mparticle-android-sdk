@@ -1533,6 +1533,280 @@ class AutoScreenTrackingTest {
     }
 
     @Test
+    fun testNavigationTrackFragmentBackNavigationEarlyOfferWhileEntryCreatedReturnsFreshIdAndAdopts() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        fun mockDestination(route: String): NavDestination = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn(route)
+        }
+
+        fun mockLifecycleEntry(id: String, initialState: Lifecycle.State): Pair<NavBackStackEntry, LifecycleRegistry> {
+            val entry = Mockito.mock(NavBackStackEntry::class.java)
+            Mockito.`when`(entry.id).thenReturn(id)
+            val registry = LifecycleRegistry.createUnsafe(entry)
+            registry.currentState = initialState
+            val owner: LifecycleOwner = entry
+            Mockito.`when`(owner.lifecycle).thenReturn(registry)
+            return entry to registry
+        }
+
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+        val captor = ArgumentCaptor.forClass(NavController.OnDestinationChangedListener::class.java)
+        NavigationScreenBridge.track(controller)
+        try {
+            Mockito.verify(controller).addOnDestinationChangedListener(
+                captureArg(captor, NavController.OnDestinationChangedListener { _, _, _ -> }),
+            )
+            val homeDest = mockDestination("home")
+            val (homeEntry, homeRegistry) = mockLifecycleEntry("entry-home-back-1", Lifecycle.State.RESUMED)
+            Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+            captor.value.onDestinationChanged(controller, homeDest, null)
+            flushFrames()
+            val homeInitialId = capturedScreenMessages()[0].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
+            assertNotNull(homeInitialId)
+
+            val detailDest = mockDestination("detail")
+            val (detailEntry, _) = mockLifecycleEntry("entry-detail-back-1", Lifecycle.State.RESUMED)
+            homeRegistry.currentState = Lifecycle.State.CREATED
+            Mockito.`when`(controller.currentDestination).thenReturn(detailDest)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(detailEntry)
+            captor.value.onDestinationChanged(controller, detailDest, null)
+            flushFrames()
+            val detailId = capturedScreenMessages()[1].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
+            assertNotNull(detailId)
+            assertNotEquals(homeInitialId, detailId)
+
+            // Pop back to Home: NavController dispatches Home while its entry is still CREATED (view recreating).
+            Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+            captor.value.onDestinationChanged(controller, homeDest, null)
+
+            // Early offer requested in Home.onViewCreated while entry is CREATED.
+            val createdOfferId = appStateManager.getOrCreateScreenViewIdForPlacement()
+            assertNotNull(createdOfferId)
+            assertNotEquals("Expected CREATED returning destination offer not to carry Detail's ID", detailId, createdOfferId)
+
+            // Second early offer requested once entry reaches STARTED before ON_RESUME replay fires.
+            homeRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+            val startedOfferId = appStateManager.getOrCreateScreenViewIdForPlacement()
+            assertEquals(createdOfferId, startedOfferId)
+
+            homeRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+            flushFrames()
+
+            val msgs = capturedScreenMessages()
+            assertEquals(3, msgs.size)
+            assertEquals("home", msgs[2].optString(MessageKey.NAME))
+            val returnedHomeId = msgs[2].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
+            assertEquals(createdOfferId, returnedHomeId)
+            assertEquals(returnedHomeId, appStateManager.getBoundScreenViewIdForActivity(mainActivity))
+        } finally {
+            NavigationScreenBridge.untrack(controller)
+        }
+    }
+
+    @Test
+    fun testNavigationTrackFragmentBackNavigationEarlyOfferBeforeCallbackWhileEntryCreatedReturnsFreshIdAndAdopts() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        fun mockDestination(route: String): NavDestination = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn(route)
+        }
+
+        fun mockLifecycleEntry(id: String, initialState: Lifecycle.State): Pair<NavBackStackEntry, LifecycleRegistry> {
+            val entry = Mockito.mock(NavBackStackEntry::class.java)
+            Mockito.`when`(entry.id).thenReturn(id)
+            val registry = LifecycleRegistry.createUnsafe(entry)
+            registry.currentState = initialState
+            val owner: LifecycleOwner = entry
+            Mockito.`when`(owner.lifecycle).thenReturn(registry)
+            return entry to registry
+        }
+
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+        val captor = ArgumentCaptor.forClass(NavController.OnDestinationChangedListener::class.java)
+        NavigationScreenBridge.track(controller)
+        try {
+            Mockito.verify(controller).addOnDestinationChangedListener(
+                captureArg(captor, NavController.OnDestinationChangedListener { _, _, _ -> }),
+            )
+            val homeDest = mockDestination("home")
+            val (homeEntry, homeRegistry) = mockLifecycleEntry("entry-home-pre-cb", Lifecycle.State.RESUMED)
+            Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+            captor.value.onDestinationChanged(controller, homeDest, null)
+            flushFrames()
+
+            val detailDest = mockDestination("detail")
+            val (detailEntry, _) = mockLifecycleEntry("entry-detail-pre-cb", Lifecycle.State.RESUMED)
+            homeRegistry.currentState = Lifecycle.State.CREATED
+            Mockito.`when`(controller.currentDestination).thenReturn(detailDest)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(detailEntry)
+            captor.value.onDestinationChanged(controller, detailDest, null)
+            flushFrames()
+            val detailId = capturedScreenMessages()[1].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
+            assertNotNull(detailId)
+
+            // Current entry has switched back to Home (CREATED) before OnDestinationChangedListener fires.
+            Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+
+            val preCallbackOfferId = appStateManager.getOrCreateScreenViewIdForPlacement()
+            assertNotNull(preCallbackOfferId)
+            assertNotEquals("Expected pre-callback CREATED returning destination offer not to carry Detail's ID", detailId, preCallbackOfferId)
+
+            captor.value.onDestinationChanged(controller, homeDest, null)
+            homeRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+            homeRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+            flushFrames()
+
+            val msgs = capturedScreenMessages()
+            assertEquals(3, msgs.size)
+            assertEquals("home", msgs[2].optString(MessageKey.NAME))
+            val returnedHomeId = msgs[2].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
+            assertEquals(preCallbackOfferId, returnedHomeId)
+        } finally {
+            NavigationScreenBridge.untrack(controller)
+        }
+    }
+
+    @Test
+    fun testNavigationTrackCancelledBackNavigationDropsReservationAndKeepsDetailBound() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        fun mockDestination(route: String): NavDestination = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn(route)
+        }
+
+        fun mockLifecycleEntry(id: String, initialState: Lifecycle.State): Pair<NavBackStackEntry, LifecycleRegistry> {
+            val entry = Mockito.mock(NavBackStackEntry::class.java)
+            Mockito.`when`(entry.id).thenReturn(id)
+            val registry = LifecycleRegistry.createUnsafe(entry)
+            registry.currentState = initialState
+            val owner: LifecycleOwner = entry
+            Mockito.`when`(owner.lifecycle).thenReturn(registry)
+            return entry to registry
+        }
+
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+        val captor = ArgumentCaptor.forClass(NavController.OnDestinationChangedListener::class.java)
+        NavigationScreenBridge.track(controller)
+        try {
+            Mockito.verify(controller).addOnDestinationChangedListener(
+                captureArg(captor, NavController.OnDestinationChangedListener { _, _, _ -> }),
+            )
+            val homeDest = mockDestination("home")
+            val (homeEntry, homeRegistry) = mockLifecycleEntry("entry-home-cancel", Lifecycle.State.RESUMED)
+            Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+            captor.value.onDestinationChanged(controller, homeDest, null)
+            flushFrames()
+
+            val detailDest = mockDestination("detail")
+            val (detailEntry, _) = mockLifecycleEntry("entry-detail-cancel", Lifecycle.State.RESUMED)
+            homeRegistry.currentState = Lifecycle.State.CREATED
+            Mockito.`when`(controller.currentDestination).thenReturn(detailDest)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(detailEntry)
+            captor.value.onDestinationChanged(controller, detailDest, null)
+            flushFrames()
+            val detailId = capturedScreenMessages()[1].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
+            assertNotNull(detailId)
+
+            // Returning Home starts at CREATED and reserves a separate ID without replacing Detail's bound ID.
+            Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+            captor.value.onDestinationChanged(controller, homeDest, null)
+            val tentativeHomeId = appStateManager.getOrCreateScreenViewIdForPlacement()
+            assertNotNull(tentativeHomeId)
+            assertNotEquals(detailId, tentativeHomeId)
+            assertEquals(detailId, appStateManager.getBoundScreenViewIdForActivity(mainActivity))
+
+            // Back navigation cancelled: Detail stays current and resumes ownership cleanly.
+            Mockito.`when`(controller.currentDestination).thenReturn(detailDest)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(detailEntry)
+            assertEquals(detailId, appStateManager.getOrCreateScreenViewIdForPlacement())
+            assertNull(appStateManager.peekPendingScreenViewIdForActivity(mainActivity))
+            assertEquals(detailId, appStateManager.getBoundScreenViewIdForActivity(mainActivity))
+            assertEquals(2, capturedScreenMessages().size)
+        } finally {
+            NavigationScreenBridge.untrack(controller)
+        }
+    }
+
+    @Test
+    fun testNavigationTrackStoppedSingleControllerCreatedEntryWithoutTransitionIsIgnoredForPlacement() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        fun mockDestination(route: String): NavDestination = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn(route)
+        }
+
+        fun mockLifecycleEntry(id: String, initialState: Lifecycle.State): Pair<NavBackStackEntry, LifecycleRegistry> {
+            val entry = Mockito.mock(NavBackStackEntry::class.java)
+            Mockito.`when`(entry.id).thenReturn(id)
+            val registry = LifecycleRegistry.createUnsafe(entry)
+            registry.currentState = initialState
+            val owner: LifecycleOwner = entry
+            Mockito.`when`(owner.lifecycle).thenReturn(registry)
+            return entry to registry
+        }
+
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+        val captor = ArgumentCaptor.forClass(NavController.OnDestinationChangedListener::class.java)
+        NavigationScreenBridge.track(controller)
+        try {
+            Mockito.verify(controller).addOnDestinationChangedListener(
+                captureArg(captor, NavController.OnDestinationChangedListener { _, _, _ -> }),
+            )
+            val homeDest = mockDestination("home")
+            val (homeEntry, homeRegistry) = mockLifecycleEntry("entry-home-stopped", Lifecycle.State.RESUMED)
+            Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+            captor.value.onDestinationChanged(controller, homeDest, null)
+            flushFrames()
+
+            // Simulate the NavHostFragment being stopped/detached under a plain Fragment with no Nav transition in flight.
+            homeRegistry.currentState = Lifecycle.State.CREATED
+            assertTrue(NavigationScreenBridge.queryPlacementControllerState(mainActivity) is AutoScreenTracker.SingleControllerState.None)
+            assertEquals(0, autoScreenTracker.resolvePlacementReservationOwner(mainActivity).controllerId)
+
+            // Navigate to detail, defer a pop to home (CREATED), then revert to detail stopped at CREATED:
+            // the stale deferred observer belongs to homeEntry, not detailEntry.
+            val detailDest = mockDestination("detail")
+            val (detailEntry, detailRegistry) = mockLifecycleEntry("entry-detail-stopped", Lifecycle.State.RESUMED)
+            Mockito.`when`(controller.currentDestination).thenReturn(detailDest)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(detailEntry)
+            captor.value.onDestinationChanged(controller, detailDest, null)
+            flushFrames()
+
+            Mockito.`when`(controller.currentDestination).thenReturn(homeDest)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(homeEntry)
+            captor.value.onDestinationChanged(controller, homeDest, null)
+
+            detailRegistry.currentState = Lifecycle.State.CREATED
+            Mockito.`when`(controller.currentDestination).thenReturn(detailDest)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(detailEntry)
+            assertTrue(NavigationScreenBridge.queryPlacementControllerState(mainActivity) is AutoScreenTracker.SingleControllerState.None)
+            assertEquals(0, autoScreenTracker.resolvePlacementReservationOwner(mainActivity).controllerId)
+        } finally {
+            NavigationScreenBridge.untrack(controller)
+        }
+    }
+
+    @Test
     fun testDeferredCreatedAndStartedAdoptsPlacementIdReservedBetweenStartAndResume() {
         val mainActivity = Mockito.mock(SampleMainActivity::class.java)
         Mockito.`when`(mainActivity.taskId).thenReturn(1)

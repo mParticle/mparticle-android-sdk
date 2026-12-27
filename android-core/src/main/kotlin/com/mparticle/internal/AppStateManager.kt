@@ -110,6 +110,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
         val fromExcludedRoute: Boolean = false,
         val destinationIdentity: String? = null,
         val fragmentIdentity: String? = null,
+        val replacesBoundVisit: Boolean = false,
     )
 
     internal class SuspendedPendingScreenViewId(
@@ -388,7 +389,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
         pending.id
     }
 
-    internal fun clearBoundScreenViewIdForActivity(activity: Activity, removePartnerOverlayBindings: Boolean = true) {
+    internal fun clearBoundScreenViewIdForActivity(activity: Activity, removePartnerOverlayBindings: Boolean = true, clearPending: Boolean = true) {
         lock.withLock {
             removeBoundScreenViewId(activity)
             if (removePartnerOverlayBindings) {
@@ -396,10 +397,10 @@ constructor(context: Context, unitTesting: Boolean = false) {
             } else {
                 removeOverlayBindingForOverlay(activity)
             }
-            if (pendingScreenViewId?.activityRef?.get() === activity) {
+            if (clearPending && pendingScreenViewId?.activityRef?.get() === activity) {
                 pendingScreenViewId = null
             }
-            if (pendingPausedExplicitScreenViewId?.activityRef?.get() === activity) {
+            if (clearPending && pendingPausedExplicitScreenViewId?.activityRef?.get() === activity) {
                 pendingPausedExplicitScreenViewId = null
             }
         }
@@ -1116,12 +1117,14 @@ constructor(context: Context, unitTesting: Boolean = false) {
                             )
                     if (ownerMatches) {
                         lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
-                        putBoundScreenViewId(
-                            activity = activeActivity,
-                            id = pending.id,
-                            placementMinted = true,
-                            fromExcludedRoute = pending.fromExcludedRoute,
-                        )
+                        if (owner?.replacesBoundVisit != true) {
+                            putBoundScreenViewId(
+                                activity = activeActivity,
+                                id = pending.id,
+                                placementMinted = true,
+                                fromExcludedRoute = pending.fromExcludedRoute,
+                            )
+                        }
                         return pending.id
                     }
                     if (getBoundScreenViewId(activeActivity) == pending.id) {
@@ -1144,9 +1147,10 @@ constructor(context: Context, unitTesting: Boolean = false) {
                     pendingScreenViewId = null
                 }
             }
-            getBoundScreenViewId(activeActivity)?.let {
+            val activeBoundId = getBoundScreenViewId(activeActivity)
+            if (activeBoundId != null && owner?.replacesBoundVisit != true) {
                 lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
-                return it
+                return activeBoundId
             }
             val minted = UUID.randomUUID().toString()
             lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
@@ -1158,12 +1162,14 @@ constructor(context: Context, unitTesting: Boolean = false) {
                 fromExcludedRoute = owner?.fromExcludedRoute ?: false,
                 ownerDestinationIdentity = owner?.destinationIdentity,
             )
-            putBoundScreenViewId(
-                activity = activeActivity,
-                id = minted,
-                placementMinted = true,
-                fromExcludedRoute = owner?.fromExcludedRoute ?: false,
-            )
+            if (owner?.replacesBoundVisit != true) {
+                putBoundScreenViewId(
+                    activity = activeActivity,
+                    id = minted,
+                    placementMinted = true,
+                    fromExcludedRoute = owner?.fromExcludedRoute ?: false,
+                )
+            }
             minted
         }
     }

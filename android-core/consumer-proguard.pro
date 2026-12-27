@@ -160,6 +160,10 @@
     public java.lang.String getTag();
     public androidx.lifecycle.LifecycleOwner getViewLifecycleOwner();
     public androidx.fragment.app.FragmentManager getChildFragmentManager();
+    public boolean isAdded();
+    public boolean isRemoving();
+    public boolean isDetached();
+    public boolean isHidden();
 }
 -keepclassmembers,allowoptimization class androidx.navigation.NavHost {
     public androidx.navigation.NavController getNavController();

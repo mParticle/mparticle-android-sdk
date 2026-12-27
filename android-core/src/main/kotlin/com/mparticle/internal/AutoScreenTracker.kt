@@ -1335,8 +1335,38 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
     }
 
     internal fun resolvePlacementReservationOwner(activity: Activity): AppStateManager.PendingReservationOwner {
-        val controllerState = querySingleNavigationController(activity)
+        val settledState = querySingleNavigationController(activity)
+        val activeControllerId = synchronized(this) { getActiveAutoLoggedVisitLocked(activity)?.controllerId }
+        val returningState = if (settledState is SingleControllerState.Destination && activeControllerId == settledState.controllerId) {
+            queryReturningPreviousNavigationController(activity, settledState.controllerId) { controller ->
+                findPrimaryNavigationFragmentTag(activity, controller)
+            }
+        } else {
+            null
+        }
+        val placementState = when {
+            returningState != null -> returningState
+            settledState === SingleControllerState.None -> queryPlacementNavigationController(activity)
+            else -> settledState
+        }
         return synchronized(this) {
+            val activeVisit = getActiveAutoLoggedVisitLocked(activity)
+            // A CREATED entry is on its way back only while a page of the same controller is showing. Otherwise its
+            // host is in the background, for example a detached tab, and the page on screen owns the reservation.
+            val placementControllerId = when (placementState) {
+                is SingleControllerState.Destination -> placementState.controllerId
+                is SingleControllerState.Suppressed -> placementState.controllerId
+                else -> 0
+            }
+            val controllerState = if (
+                (settledState === SingleControllerState.None || returningState != null) &&
+                activeVisit != null &&
+                activeVisit.controllerId != placementControllerId
+            ) {
+                if (returningState != null) settledState else SingleControllerState.None
+            } else {
+                placementState
+            }
             if (controllerState is SingleControllerState.Suppressed && controllerState.isExcludedRoute) {
                 return@synchronized AppStateManager.PendingReservationOwner(
                     controllerId = controllerState.controllerId,
@@ -1348,10 +1378,15 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 val fromExcluded = findExcludedNavRouteMarkLocked(activity, latestPending.controllerId) != null ||
                     AutoScreenSkipList.isRouteExcluded(latestPending.screenName) ||
                     (controllerState is SingleControllerState.Multiple && hasActiveExcludedNavRouteForActivityLocked(activity))
+                val replacesBound = !fromExcluded &&
+                    activeVisit != null &&
+                    activeVisit.controllerId == latestPending.controllerId &&
+                    activeVisit.destinationIdentity != latestPending.destinationIdentity
                 return@synchronized AppStateManager.PendingReservationOwner(
                     controllerId = latestPending.controllerId,
                     fromExcludedRoute = fromExcluded,
                     destinationIdentity = latestPending.destinationIdentity,
+                    replacesBoundVisit = replacesBound,
                 )
             }
             when (controllerState) {
@@ -1359,12 +1394,20 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     controllerId = controllerState.controllerId,
                     fromExcludedRoute = controllerState.isExcludedRoute,
                 )
-                is SingleControllerState.Destination -> AppStateManager.PendingReservationOwner(
-                    controllerId = controllerState.controllerId,
-                    fromExcludedRoute = findExcludedNavRouteMarkLocked(activity, controllerState.controllerId) != null ||
-                        AutoScreenSkipList.isRouteExcluded(controllerState.screenName),
-                    destinationIdentity = controllerState.destinationIdentity,
-                )
+                is SingleControllerState.Destination -> {
+                    val fromExcluded = findExcludedNavRouteMarkLocked(activity, controllerState.controllerId) != null ||
+                        AutoScreenSkipList.isRouteExcluded(controllerState.screenName)
+                    val replacesBound = !fromExcluded &&
+                        activeVisit != null &&
+                        activeVisit.controllerId == controllerState.controllerId &&
+                        activeVisit.destinationIdentity != controllerState.destinationIdentity
+                    AppStateManager.PendingReservationOwner(
+                        controllerId = controllerState.controllerId,
+                        fromExcludedRoute = fromExcluded,
+                        destinationIdentity = controllerState.destinationIdentity,
+                        replacesBoundVisit = replacesBound,
+                    )
+                }
                 SingleControllerState.Multiple, SingleControllerState.None -> AppStateManager.PendingReservationOwner(
                     controllerId = 0,
                     fromExcludedRoute = hasActiveExcludedNavRouteForActivityLocked(activity),
@@ -1403,6 +1446,12 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             if (claimDestinationIdentity.isNullOrBlank() || owner.destinationIdentity != claimDestinationIdentity) {
                 return false
             }
+        } else if (
+            owner.destinationIdentity != null &&
+            claimDestinationIdentity != null &&
+            owner.destinationIdentity != claimDestinationIdentity
+        ) {
+            return false
         }
         if (owner.controllerId != 0) {
             if (claimNavControllerId == 0) {
@@ -1506,6 +1555,37 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             }
         }
         return null
+    }
+
+    private fun findPrimaryNavigationFragmentTag(activity: Activity, controller: Any): String? {
+        val mainLooper = Looper.getMainLooper()
+        if (mainLooper != null && Looper.myLooper() != mainLooper) {
+            return null
+        }
+        val rootManager = try {
+            activity.javaClass.getMethod("getSupportFragmentManager").invoke(activity)
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        val hostChildManager = findNavHostChildFragmentManager(rootManager, controller) ?: return null
+        val primary = try {
+            hostChildManager.javaClass.getMethod("getPrimaryNavigationFragment").invoke(hostChildManager)
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        return try {
+            val isAdded = primary.javaClass.getMethod("isAdded").invoke(primary) as? Boolean ?: return null
+            val isRemoving = primary.javaClass.getMethod("isRemoving").invoke(primary) as? Boolean ?: return null
+            val isDetached = primary.javaClass.getMethod("isDetached").invoke(primary) as? Boolean ?: return null
+            val isHidden = primary.javaClass.getMethod("isHidden").invoke(primary) as? Boolean ?: return null
+            if (!isAdded || isRemoving || isDetached || isHidden) {
+                null
+            } else {
+                primary.javaClass.getMethod("getTag").invoke(primary) as? String
+            }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun matchesDestinationClassName(fragment: Any, destinationClassName: String): Boolean {
@@ -5160,28 +5240,35 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             if (
                 previousQueuedForActivity != null &&
                 previousQueuedForActivity.capturedPendingScreenViewId == null &&
-                canAdoptPendingReservationLocked(resolved, previousQueuedForActivity.controllerId)
+                canAdoptPendingReservationLocked(
+                    resolved,
+                    previousQueuedForActivity.controllerId,
+                    claimDestinationIdentity = previousQueuedForActivity.destinationIdentity,
+                )
             ) {
                 previousQueuedForActivity.capturedPendingScreenViewId =
                     appStateManager.takePendingScreenViewIdForActivity(resolved)
             }
             // Clear the previous route's bound ID and any stale pending placement ID now so a
             // placement requested immediately after navigate() mints a fresh pending ID that the
-            // deferred destination (or its TrackScreen claim) adopts once settled. On a deferred
-            // replay, retain a pending reservation that belongs to this exact non-zero controller
-            // and destination entry and is not from an excluded route.
+            // deferred destination (or its TrackScreen claim) adopts once settled.
+            // Retain a pending reservation owned by this exact non-zero controller and destination
+            // entry (for both deferred replays and FragmentManager-first system Back commits) by
+            // checking it before clearAutoBoundVisitLocked clears pendingScreenViewId.
             // Save the displaced visit on the queued entry so an immediate same-frame popBackStack
             // back to the already-logged route can restore its binding without losing screen_view_id.
             val displacedVisit = getActiveAutoLoggedVisitLocked(resolved)
-            clearAutoBoundVisitLocked(resolved)
-            val preserveDeferredReservation = isDeferredReplay &&
-                canAdoptPendingReservationLocked(
-                    resolved,
-                    controllerId,
-                    requireExactController = true,
-                    claimDestinationIdentity = destinationIdentity,
-                )
-            if (!preserveDeferredReservation) {
+            val preserveExactReservation = canAdoptPendingReservationLocked(
+                resolved,
+                controllerId,
+                requireExactController = true,
+                claimDestinationIdentity = destinationIdentity,
+            )
+            if (preserveExactReservation) {
+                removeAutoLoggedVisitLocked(resolved)
+                appStateManager.clearBoundScreenViewIdForActivity(resolved, clearPending = false)
+            } else {
+                clearAutoBoundVisitLocked(resolved)
                 appStateManager.clearBoundScreenViewIdForActivity(resolved)
             }
             val settleFrames = if (requiresExactDestinationOwner) {
@@ -5351,7 +5438,13 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             val capturedId = entry.capturedPendingScreenViewId
             val effectiveAdopt = capturedId == null &&
                 isLastForActivity &&
-                synchronized(this) { canAdoptPendingReservationLocked(target, entry.controllerId) }
+                synchronized(this) {
+                    canAdoptPendingReservationLocked(
+                        target,
+                        entry.controllerId,
+                        claimDestinationIdentity = entry.destinationIdentity,
+                    )
+                }
             val matchingClaim = synchronized(this) {
                 findMatchingMountedComposeClaimForDestinationLocked(
                     activity = target,
@@ -6508,6 +6601,9 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             AtomicReference<((Activity) -> Pair<Set<Int>, List<ExcludedNavigationSnapshot>>)?> = AtomicReference(null)
         private val navigationIsEntryCoveredCallback: AtomicReference<((Any, Any?, Any) -> Boolean)?> = AtomicReference(null)
         private val navigationFindControllerIdForOwnerCallback: AtomicReference<((Activity, Any?) -> Int)?> = AtomicReference(null)
+        private val navigationPlacementQueryCallback: AtomicReference<((Activity) -> SingleControllerState)?> = AtomicReference(null)
+        private val navigationReturningPreviousQueryCallback:
+            AtomicReference<((Activity, Int, (Any) -> String?) -> SingleControllerState?)?> = AtomicReference(null)
 
         internal fun registerNavigationCallbacks(
             resetCallback: Runnable,
@@ -6518,6 +6614,8 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             queryExcludedDestinationsCallback: ((Activity) -> Pair<Set<Int>, List<ExcludedNavigationSnapshot>>)? = null,
             isEntryCoveredCallback: ((Any, Any?, Any) -> Boolean)? = null,
             findControllerIdForOwnerCallback: ((Activity, Any?) -> Int)? = null,
+            queryPlacementControllerCallback: ((Activity) -> SingleControllerState)? = null,
+            queryReturningPreviousControllerCallback: ((Activity, Int, (Any) -> String?) -> SingleControllerState?)? = null,
         ) {
             navigationResetCallback.set(resetCallback)
             navigationClearEntriesCallback.set(clearEntriesCallback)
@@ -6527,6 +6625,8 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             navigationQueryExcludedDestinationsCallback.set(queryExcludedDestinationsCallback)
             navigationIsEntryCoveredCallback.set(isEntryCoveredCallback)
             navigationFindControllerIdForOwnerCallback.set(findControllerIdForOwnerCallback)
+            navigationPlacementQueryCallback.set(queryPlacementControllerCallback)
+            navigationReturningPreviousQueryCallback.set(queryReturningPreviousControllerCallback)
         }
 
         @JvmStatic
@@ -6539,6 +6639,8 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             navigationQueryExcludedDestinationsCallback.set(null)
             navigationIsEntryCoveredCallback.set(null)
             navigationFindControllerIdForOwnerCallback.set(null)
+            navigationPlacementQueryCallback.set(null)
+            navigationReturningPreviousQueryCallback.set(null)
         }
 
         @JvmStatic
@@ -6567,6 +6669,23 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             navigationQueryCallback.get()?.invoke(activity) ?: SingleControllerState.None
         } catch (_: LinkageError) {
             SingleControllerState.None
+        }
+
+        internal fun queryPlacementNavigationController(activity: Activity): SingleControllerState = try {
+            val callback = navigationPlacementQueryCallback.get() ?: navigationQueryCallback.get()
+            callback?.invoke(activity) ?: SingleControllerState.None
+        } catch (_: LinkageError) {
+            SingleControllerState.None
+        }
+
+        internal fun queryReturningPreviousNavigationController(
+            activity: Activity,
+            expectedControllerId: Int,
+            findPrimaryNavFragmentTag: (Any) -> String?,
+        ): SingleControllerState? = try {
+            navigationReturningPreviousQueryCallback.get()?.invoke(activity, expectedControllerId, findPrimaryNavFragmentTag)
+        } catch (_: LinkageError) {
+            null
         }
 
         internal fun isNavigationControllerTracked(controller: Any): Boolean = try {

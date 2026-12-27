@@ -52,6 +52,10 @@ internal object NavigationScreenBridge {
                     isEntryCoveredByExcludedDestination(controller, excludedOwner, claimOwner)
                 },
                 findControllerIdForOwnerCallback = { candidate, owner -> findControllerIdForOwner(candidate, owner) },
+                queryPlacementControllerCallback = { candidate -> queryPlacementControllerState(candidate) },
+                queryReturningPreviousControllerCallback = { candidate, controllerId, findPrimaryTag ->
+                    queryReturningPreviousControllerState(candidate, controllerId, findPrimaryTag)
+                },
             )
 
             var addedListener: NavController.OnDestinationChangedListener? = null
@@ -387,6 +391,99 @@ internal object NavigationScreenBridge {
         AutoScreenTracker.SingleControllerState.None
     }
 
+    internal fun queryPlacementControllerState(activity: Activity): AutoScreenTracker.SingleControllerState = try {
+        querySingleControllerStateInternal(activity, includeCreatedSingleController = true)
+    } catch (e: LinkageError) {
+        logIncompatibleNavigationRuntime("queryPlacementControllerState", e)
+        AutoScreenTracker.SingleControllerState.None
+    } catch (e: RuntimeException) {
+        logNavigationRuntimeError("queryPlacementControllerState", e)
+        AutoScreenTracker.SingleControllerState.None
+    }
+
+    internal fun queryReturningPreviousControllerState(
+        activity: Activity,
+        expectedControllerId: Int,
+        findPrimaryNavFragmentTag: (Any) -> String?,
+    ): AutoScreenTracker.SingleControllerState? = try {
+        queryReturningPreviousControllerStateInternal(activity, expectedControllerId, findPrimaryNavFragmentTag)
+    } catch (e: LinkageError) {
+        logIncompatibleNavigationRuntime("queryReturningPreviousControllerState", e)
+        null
+    } catch (e: RuntimeException) {
+        logNavigationRuntimeError("queryReturningPreviousControllerState", e)
+        null
+    }
+
+    private fun queryReturningPreviousControllerStateInternal(
+        activity: Activity,
+        expectedControllerId: Int,
+        findPrimaryNavFragmentTag: (Any) -> String?,
+    ): AutoScreenTracker.SingleControllerState? {
+        val candidate = lock.withLock {
+            trackedControllers.entries.firstOrNull { (c, tracked) ->
+                System.identityHashCode(c) == expectedControllerId &&
+                    (findActivity(c.context) ?: tracked.hostActivityRef?.get()) === activity
+            }?.toPair()
+        } ?: return null
+        val (controller, tracked) = candidate
+        val currentDest = controller.currentDestination ?: return null
+        if (
+            isNavGraphContainer(currentDest) ||
+            !isFragmentBackedDestination(currentDest) ||
+            isDialogFragmentDestination(currentDest)
+        ) {
+            return null
+        }
+        val prevEntry = try {
+            controller.previousBackStackEntry
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        val prevEntryId: String? = prevEntry.id
+        val currentEntryId = controller.currentBackStackEntry?.id
+        if (prevEntryId.isNullOrBlank() || prevEntryId == currentEntryId) {
+            return null
+        }
+        val prevDest: NavDestination? = try {
+            prevEntry.destination
+        } catch (_: RuntimeException) {
+            null
+        }
+        if (
+            prevDest == null ||
+            isNavGraphContainer(prevDest) ||
+            !isFragmentBackedDestination(prevDest) ||
+            isDialogFragmentDestination(prevDest)
+        ) {
+            return null
+        }
+        // On system Back in Navigation 2.7+, FragmentManager pops before NavController updates currentBackStackEntry.
+        val primaryTag = findPrimaryNavFragmentTag(controller) ?: return null
+        if (primaryTag != prevEntryId) {
+            return null
+        }
+        val resolvedName = resolveDestinationName(controller.context, prevDest)
+            ?: return AutoScreenTracker.SingleControllerState.Suppressed(expectedControllerId)
+        val isExcludedRoute = AutoScreenSkipList.isRouteExcluded(resolvedName)
+        if (resolvedName.length > Constants.LIMIT_ATTR_KEY || isExcludedRoute) {
+            return AutoScreenTracker.SingleControllerState.Suppressed(
+                controllerId = expectedControllerId,
+                isExcludedRoute = isExcludedRoute,
+            )
+        }
+        return AutoScreenTracker.SingleControllerState.Destination(
+            controllerId = expectedControllerId,
+            screenName = resolvedName,
+            destinationIdentity = buildDestinationIdentity(prevEntryId, prevDest, resolvedName),
+            onLogged = {
+                lock.withLock {
+                    markControllerActiveLocked(activity, tracked, prevEntryId)
+                }
+            },
+        )
+    }
+
     private fun isControllerTracked(controller: Any): Boolean = try {
         if (controller !is NavController) {
             false
@@ -575,7 +672,10 @@ internal object NavigationScreenBridge {
         emptySet<Int>() to emptyList()
     }
 
-    private fun querySingleControllerStateInternal(activity: Activity): AutoScreenTracker.SingleControllerState {
+    private fun querySingleControllerStateInternal(
+        activity: Activity,
+        includeCreatedSingleController: Boolean = false,
+    ): AutoScreenTracker.SingleControllerState {
         val matching: List<Pair<NavController, TrackedController>> = lock.withLock {
             trackedControllers.entries
                 .filter { (controller, tracked) ->
@@ -584,15 +684,20 @@ internal object NavigationScreenBridge {
                 }
                 .map { it.key to it.value }
         }
-        val withDest = matching.filter { (c, _) ->
+        val withDest = matching.filter { (c, tracked) ->
             val d = c.currentDestination
             if (d == null || isNavGraphContainer(d)) {
                 false
             } else {
-                val state = readEntryLifecycleState(c.currentBackStackEntry)
-                state != Lifecycle.State.DESTROYED &&
-                    state != Lifecycle.State.CREATED &&
-                    state != Lifecycle.State.INITIALIZED
+                val entry = c.currentBackStackEntry
+                val state = readEntryLifecycleState(entry)
+                if (includeCreatedSingleController && matching.size == 1 && state == Lifecycle.State.CREATED) {
+                    isCreatedTransitionInFlight(tracked, entry)
+                } else {
+                    state != Lifecycle.State.DESTROYED &&
+                        state != Lifecycle.State.CREATED &&
+                        state != Lifecycle.State.INITIALIZED
+                }
             }
         }
         if (withDest.isEmpty()) {
@@ -637,6 +742,19 @@ internal object NavigationScreenBridge {
                 }
             },
         )
+    }
+
+    private fun isCreatedTransitionInFlight(tracked: TrackedController, entry: NavBackStackEntry?): Boolean {
+        val entryId = entry?.id
+        return lock.withLock {
+            val hasDeferredForCurrentEntry = entry != null &&
+                tracked.deferredObserver != null &&
+                tracked.deferredEntryRef?.get() === entry
+            val hasPendingEntryChange = entryId != null &&
+                tracked.lastBackStackEntryId != null &&
+                entryId != tracked.lastBackStackEntryId
+            hasDeferredForCurrentEntry || hasPendingEntryChange
+        }
     }
 
     private fun buildDestinationIdentity(entryId: String?, destination: NavDestination, resolvedName: String): String =

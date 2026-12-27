@@ -1,6 +1,7 @@
 package com.mparticle.internal
 
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -18,6 +19,7 @@ import androidx.navigation.fragment.FragmentNavigator
 import androidx.navigation.fragment.NavHostFragment
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import com.mparticle.MParticle
 import com.mparticle.internal.database.services.AccessUtils
 import com.mparticle.internal.database.services.MParticleDBManager
@@ -26,6 +28,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -67,24 +70,36 @@ class OuterHostScreenFragment : Fragment() {
 
 @RunWith(AndroidJUnit4::class)
 class NavigationScreenBridgeNavHostTest : BaseCleanStartedEachTest() {
+    private data class LoggedScreen(val name: String, val screenViewId: String?)
+
     private val loggedScreens = CopyOnWriteArrayList<String>()
+    private val loggedScreenDetails = CopyOnWriteArrayList<LoggedScreen>()
     private val screenLatchLock = Any()
     private var awaitedScreen: String? = null
+    private var awaitedScreenCount = 1
     private var awaitedLatch: CountDownLatch? = null
+    private var priorAttachScreenViewId = false
 
     @Before
     fun setUpNavigationTest() {
         loggedScreens.clear()
+        loggedScreenDetails.clear()
         AutoScreenSkipList.reset()
         NavigationScreenBridge.clearAll()
+        priorAttachScreenViewId = setAttachScreenViewId(true)
         AccessUtils.setMessageStoredListener(
             MParticleDBManager.MessageListener { message ->
                 if (message?.messageType == Constants.MessageType.SCREEN_VIEW) {
                     val name = message.optString(Constants.MessageKey.NAME)
+                    val screenViewId = message
+                        .optJSONObject(Constants.MessageKey.ATTRIBUTES)
+                        ?.optString("screen_view_id")
+                        ?.takeIf { it.isNotEmpty() }
                     if (name.isNotEmpty()) {
                         loggedScreens.add(name)
+                        loggedScreenDetails.add(LoggedScreen(name, screenViewId))
                         synchronized(screenLatchLock) {
-                            if (name == awaitedScreen) {
+                            if (name == awaitedScreen && loggedScreens.count { it == name } >= awaitedScreenCount) {
                                 awaitedLatch?.countDown()
                             }
                         }
@@ -101,8 +116,20 @@ class NavigationScreenBridgeNavHostTest : BaseCleanStartedEachTest() {
     @After
     fun tearDownNavigationTest() {
         AccessUtils.setMessageStoredListener(null)
+        setAttachScreenViewId(priorAttachScreenViewId)
         NavigationScreenBridge.clearAll()
         AutoScreenSkipList.reset()
+    }
+
+    private fun setAttachScreenViewId(enabled: Boolean): Boolean {
+        val mmField = MParticle::class.java.getDeclaredField("mMessageManager")
+        mmField.isAccessible = true
+        val messageManager = mmField.get(MParticle.getInstance()!!) as MessageManager
+        val flagField = MessageManager::class.java.getDeclaredField("attachScreenViewId")
+        flagField.isAccessible = true
+        val previous = flagField.getBoolean(messageManager)
+        flagField.setBoolean(messageManager, enabled)
+        return previous
     }
 
     @Test
@@ -300,6 +327,306 @@ class NavigationScreenBridgeNavHostTest : BaseCleanStartedEachTest() {
         }
     }
 
+    @Test
+    fun testBackNavigationEarlyOfferMatchesReturningFragmentViewId() {
+        val navHostRef = AtomicReference<NavHostFragment>()
+        val homeRef = AtomicReference<Fragment>()
+        val viewCreatedOfferId = AtomicReference<String?>(null)
+        val resumedOfferId = AtomicReference<String?>(null)
+        val captureOffers = AtomicBoolean(false)
+
+        ActivityScenario.launch(NavHostTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val navHost = NavHostFragment()
+                navHostRef.set(navHost)
+                activity.supportFragmentManager
+                    .beginTransaction()
+                    .add(NavHostTestActivity.OUTER_CONTAINER_ID, navHost, "back-offer-host")
+                    .commitNow()
+                navHost.navController.graph = buildFragmentGraph(
+                    navHost.navController,
+                    "home",
+                    "home" to LeafScreenFragment::class.java,
+                    "detail" to LeafScreenFragment::class.java,
+                )
+                navHost.childFragmentManager.executePendingTransactions()
+                homeRef.set(navHost.childFragmentManager.primaryNavigationFragment)
+                navHost.childFragmentManager.registerFragmentLifecycleCallbacks(
+                    object : FragmentManager.FragmentLifecycleCallbacks() {
+                        override fun onFragmentViewCreated(fm: FragmentManager, f: Fragment, v: View, savedInstanceState: Bundle?) {
+                            if (captureOffers.get() && f === homeRef.get()) {
+                                viewCreatedOfferId.set(
+                                    MParticle.getInstance()?.Internal()?.appStateManager?.getOrCreateScreenViewIdForPlacement(),
+                                )
+                            }
+                        }
+
+                        override fun onFragmentResumed(fm: FragmentManager, f: Fragment) {
+                            if (captureOffers.get() && f === homeRef.get()) {
+                                resumedOfferId.set(
+                                    MParticle.getInstance()?.Internal()?.appStateManager?.getOrCreateScreenViewIdForPlacement(),
+                                )
+                            }
+                        }
+                    },
+                    false,
+                )
+                MParticle.Navigation.track(navHost.navController)
+            }
+
+            assertTrue("Expected initial home screen to log; logged=$loggedScreenDetails", awaitScreenCount("home", 1))
+            val firstHomeId = loggedScreenDetails.first { it.name == "home" }.screenViewId
+            assertNotNull(firstHomeId)
+
+            scenario.onActivity {
+                val navHost = navHostRef.get()!!
+                navHost.navController.navigate("detail")
+                navHost.childFragmentManager.executePendingTransactions()
+            }
+
+            assertTrue("Expected detail screen to log; logged=$loggedScreenDetails", awaitScreenCount("detail", 1))
+            val detailId = loggedScreenDetails.first { it.name == "detail" }.screenViewId
+            assertNotNull(detailId)
+            assertNotEquals(firstHomeId, detailId)
+
+            scenario.onActivity {
+                captureOffers.set(true)
+                val navHost = navHostRef.get()!!
+                navHost.navController.popBackStack()
+                navHost.childFragmentManager.executePendingTransactions()
+            }
+
+            assertTrue("Expected returning home screen to log; logged=$loggedScreenDetails", awaitScreenCount("home", 2))
+            val returnedHomeId = loggedScreenDetails.filter { it.name == "home" }[1].screenViewId
+            assertNotNull(returnedHomeId)
+            assertNotEquals(detailId, returnedHomeId)
+
+            val offerOnViewCreated = viewCreatedOfferId.get()
+            val offerOnResume = resumedOfferId.get()
+            assertFalse("Returning home onViewCreated offer ID must not be empty", offerOnViewCreated.isNullOrEmpty())
+            assertFalse("Returning home onResume offer ID must not be empty", offerOnResume.isNullOrEmpty())
+            assertNotEquals("Returning home onViewCreated offer carried detail's ID", detailId, offerOnViewCreated)
+            assertEquals("Returning home onViewCreated offer must match logged screen_view_id", returnedHomeId, offerOnViewCreated)
+            assertNotEquals("Returning home onResume offer carried detail's ID", detailId, offerOnResume)
+            assertEquals("Returning home onResume offer must match logged screen_view_id", returnedHomeId, offerOnResume)
+        }
+    }
+
+    @Test
+    fun testSystemBackEarlyOfferMatchesReturningFragmentViewId() {
+        val navHostRef = AtomicReference<NavHostFragment>()
+        val homeRef = AtomicReference<Fragment>()
+        val viewCreatedOfferId = AtomicReference<String?>(null)
+        val resumedOfferId = AtomicReference<String?>(null)
+        val captureOffers = AtomicBoolean(false)
+
+        ActivityScenario.launch(NavHostTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val navHost = NavHostFragment()
+                navHostRef.set(navHost)
+                activity.supportFragmentManager
+                    .beginTransaction()
+                    .add(NavHostTestActivity.OUTER_CONTAINER_ID, navHost, "sys-back-offer-host")
+                    .setPrimaryNavigationFragment(navHost)
+                    .commitNow()
+                navHost.navController.graph = buildFragmentGraph(
+                    navHost.navController,
+                    "home",
+                    "home" to LeafScreenFragment::class.java,
+                    "detail" to LeafScreenFragment::class.java,
+                )
+                navHost.childFragmentManager.executePendingTransactions()
+                homeRef.set(navHost.childFragmentManager.primaryNavigationFragment)
+                navHost.childFragmentManager.registerFragmentLifecycleCallbacks(
+                    object : FragmentManager.FragmentLifecycleCallbacks() {
+                        override fun onFragmentViewCreated(fm: FragmentManager, f: Fragment, v: View, savedInstanceState: Bundle?) {
+                            if (captureOffers.get() && f === homeRef.get()) {
+                                viewCreatedOfferId.set(
+                                    MParticle.getInstance()?.Internal()?.appStateManager?.getOrCreateScreenViewIdForPlacement(),
+                                )
+                            }
+                        }
+
+                        override fun onFragmentResumed(fm: FragmentManager, f: Fragment) {
+                            if (captureOffers.get() && f === homeRef.get()) {
+                                resumedOfferId.set(
+                                    MParticle.getInstance()?.Internal()?.appStateManager?.getOrCreateScreenViewIdForPlacement(),
+                                )
+                            }
+                        }
+                    },
+                    false,
+                )
+                MParticle.Navigation.track(navHost.navController)
+            }
+
+            assertTrue("Expected initial home screen to log; logged=$loggedScreenDetails", awaitScreenCount("home", 1))
+            val firstHomeId = loggedScreenDetails.first { it.name == "home" }.screenViewId
+            assertNotNull(firstHomeId)
+
+            scenario.onActivity {
+                val navHost = navHostRef.get()!!
+                navHost.navController.navigate("detail")
+                navHost.childFragmentManager.executePendingTransactions()
+            }
+
+            assertTrue("Expected detail screen to log; logged=$loggedScreenDetails", awaitScreenCount("detail", 1))
+            val detailId = loggedScreenDetails.first { it.name == "detail" }.screenViewId
+            assertNotNull(detailId)
+            assertNotEquals(firstHomeId, detailId)
+
+            scenario.onActivity { activity ->
+                captureOffers.set(true)
+                activity.onBackPressedDispatcher.onBackPressed()
+                navHostRef.get()!!.childFragmentManager.executePendingTransactions()
+            }
+
+            assertTrue("Expected returning home screen to log; logged=$loggedScreenDetails", awaitScreenCount("home", 2))
+            val returnedHomeId = loggedScreenDetails.filter { it.name == "home" }[1].screenViewId
+            assertNotNull(returnedHomeId)
+            assertNotEquals(detailId, returnedHomeId)
+            assertNotEquals(firstHomeId, returnedHomeId)
+
+            val offerOnViewCreated = viewCreatedOfferId.get()
+            val offerOnResume = resumedOfferId.get()
+            assertFalse("Returning home onViewCreated offer ID must not be empty", offerOnViewCreated.isNullOrEmpty())
+            assertFalse("Returning home onResume offer ID must not be empty", offerOnResume.isNullOrEmpty())
+            assertEquals("Returning home onViewCreated offer must match logged screen_view_id", returnedHomeId, offerOnViewCreated)
+            assertEquals("Returning home onResume offer must match logged screen_view_id", returnedHomeId, offerOnResume)
+        }
+    }
+
+    @Test
+    fun testFragmentManagerFirstBackOfferMatchesPreviousBackStackEntry() {
+        val navHostRef = AtomicReference<NavHostFragment>()
+        val returningOfferId = AtomicReference<String?>(null)
+        val boundDuringOfferId = AtomicReference<String?>(null)
+        val detailOfferId = AtomicReference<String?>(null)
+
+        ActivityScenario.launch(NavHostTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val navHost = NavHostFragment()
+                navHostRef.set(navHost)
+                activity.supportFragmentManager
+                    .beginTransaction()
+                    .add(NavHostTestActivity.OUTER_CONTAINER_ID, navHost, "fm-first-back-host")
+                    .setPrimaryNavigationFragment(navHost)
+                    .commitNow()
+                navHost.navController.graph = buildFragmentGraph(
+                    navHost.navController,
+                    "home",
+                    "home" to LeafScreenFragment::class.java,
+                    "detail" to LeafScreenFragment::class.java,
+                )
+                navHost.childFragmentManager.executePendingTransactions()
+                MParticle.Navigation.track(navHost.navController)
+            }
+
+            assertTrue("Expected initial home screen to log; logged=$loggedScreenDetails", awaitScreenCount("home", 1))
+            val firstHomeId = loggedScreenDetails.first { it.name == "home" }.screenViewId
+            assertNotNull(firstHomeId)
+
+            scenario.onActivity {
+                val navHost = navHostRef.get()!!
+                navHost.navController.navigate("detail")
+                navHost.childFragmentManager.executePendingTransactions()
+            }
+
+            assertTrue("Expected detail screen to log; logged=$loggedScreenDetails", awaitScreenCount("detail", 1))
+            val detailId = loggedScreenDetails.first { it.name == "detail" }.screenViewId
+            assertNotNull(detailId)
+            assertNotEquals(firstHomeId, detailId)
+
+            scenario.onActivity { activity ->
+                val appStateManager = MParticle.getInstance()!!.Internal().appStateManager
+                detailOfferId.set(appStateManager.getOrCreateScreenViewIdForPlacement())
+
+                val navHost = navHostRef.get()!!
+                val homeEntry = navHost.navController.previousBackStackEntry!!
+                val returningHome = LeafScreenFragment()
+                val callback = object : FragmentManager.FragmentLifecycleCallbacks() {
+                    override fun onFragmentViewCreated(fm: FragmentManager, f: Fragment, v: View, savedInstanceState: Bundle?) {
+                        if (f === returningHome) {
+                            returningOfferId.set(appStateManager.getOrCreateScreenViewIdForPlacement())
+                            boundDuringOfferId.set(appStateManager.getBoundScreenViewIdForActivity(activity))
+                        }
+                    }
+                }
+                navHost.childFragmentManager.registerFragmentLifecycleCallbacks(callback, false)
+                try {
+                    // Simulate Navigation 2.7+ system Back where FragmentManager restores the previous entry's
+                    // tagged Fragment as primaryNavigationFragment before NavController updates currentBackStackEntry.
+                    navHost.childFragmentManager
+                        .beginTransaction()
+                        .add(navHost.view!!.id, returningHome, homeEntry.id)
+                        .setPrimaryNavigationFragment(returningHome)
+                        .commitNow()
+                } finally {
+                    navHost.childFragmentManager.unregisterFragmentLifecycleCallbacks(callback)
+                    navHost.childFragmentManager.beginTransaction().remove(returningHome).commitNow()
+                }
+                navHost.navController.popBackStack()
+                navHost.childFragmentManager.executePendingTransactions()
+            }
+
+            assertEquals("Offer while detail is primary must stay on detail", detailId, detailOfferId.get())
+            assertTrue("Expected returning home screen to log; logged=$loggedScreenDetails", awaitScreenCount("home", 2))
+            val returnedHomeId = loggedScreenDetails.filter { it.name == "home" }[1].screenViewId
+            assertNotNull(returnedHomeId)
+            assertNotEquals(detailId, returnedHomeId)
+            assertNotEquals(firstHomeId, returnedHomeId)
+
+            val offerId = returningOfferId.get()
+            assertFalse("Returning home offer ID must not be empty", offerId.isNullOrEmpty())
+            assertNotEquals("Returning home offer must not carry detail's ID", detailId, offerId)
+            assertEquals("Detail must remain bound while returning home offer is tentative", detailId, boundDuringOfferId.get())
+            assertEquals("Returning home must adopt its reserved offer ID", offerId, returnedHomeId)
+        }
+    }
+
+    private fun awaitScreenCount(screenName: String, expected: Int, timeoutMs: Long = 5_000L): Boolean {
+        val latch = CountDownLatch(1)
+        synchronized(screenLatchLock) {
+            if (loggedScreens.count { it == screenName } >= expected) {
+                return true
+            }
+            awaitedScreen = screenName
+            awaitedScreenCount = expected
+            awaitedLatch = latch
+        }
+        return try {
+            val stepMs = 50L
+            val maxAttempts = ((timeoutMs + stepMs - 1L) / stepMs).coerceAtLeast(1L)
+            val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+            val instrumentation = InstrumentationRegistry.getInstrumentation()
+            var attempts = 0L
+            while (attempts < maxAttempts) {
+                if (loggedScreens.count { it == screenName } >= expected) {
+                    return true
+                }
+                instrumentation.runOnMainSync { SystemClock.sleep(stepMs) }
+                instrumentation.waitForIdleSync()
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+                if (remainingMs <= 0L) {
+                    return loggedScreens.count { it == screenName } >= expected
+                }
+                if (latch.await(minOf(stepMs, remainingMs), TimeUnit.MILLISECONDS)) {
+                    return loggedScreens.count { it == screenName } >= expected
+                }
+                attempts++
+            }
+            loggedScreens.count { it == screenName } >= expected
+        } finally {
+            synchronized(screenLatchLock) {
+                if (awaitedLatch === latch) {
+                    awaitedScreen = null
+                    awaitedScreenCount = 1
+                    awaitedLatch = null
+                }
+            }
+        }
+    }
+
     private fun awaitScreen(screenName: String, timeoutMs: Long = 5_000L): Boolean {
         val latch = CountDownLatch(1)
         synchronized(screenLatchLock) {
@@ -307,6 +634,7 @@ class NavigationScreenBridgeNavHostTest : BaseCleanStartedEachTest() {
                 return true
             }
             awaitedScreen = screenName
+            awaitedScreenCount = 1
             awaitedLatch = latch
         }
         return try {
@@ -315,6 +643,7 @@ class NavigationScreenBridgeNavHostTest : BaseCleanStartedEachTest() {
             synchronized(screenLatchLock) {
                 if (awaitedLatch === latch) {
                     awaitedScreen = null
+                    awaitedScreenCount = 1
                     awaitedLatch = null
                 }
             }

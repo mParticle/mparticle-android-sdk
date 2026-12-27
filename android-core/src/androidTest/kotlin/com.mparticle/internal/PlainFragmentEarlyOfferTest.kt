@@ -314,6 +314,53 @@ class PlainFragmentEarlyOfferTest : BaseCleanStartedEachTest() {
     }
 
     @Test
+    fun testPlainFragmentKeepsItsEarlyIdWhileTrackedNavHostIsInBackground() {
+        var trackedController: androidx.navigation.NavController? = null
+        try {
+            ActivityScenario.launch(FragmentEarlyOfferTestActivity::class.java).use { scenario ->
+                val container = FragmentEarlyOfferTestActivity.CONTAINER_ID
+                val navHost = androidx.navigation.fragment.NavHostFragment()
+                val home = EarlyOfferHomeFragment()
+                val detail = EarlyOfferDetailFragment()
+                scenario.onActivity { activity ->
+                    activity.supportFragmentManager.beginTransaction().add(container, navHost)
+                        .setMaxLifecycle(navHost, androidx.lifecycle.Lifecycle.State.CREATED).commitNow()
+                    val controller = navHost.navController
+                    trackedController = controller
+                    val provider = controller.navigatorProvider
+                    val graph = androidx.navigation.NavGraph(provider.getNavigator(androidx.navigation.NavGraphNavigator::class.java))
+                    graph.id = View.generateViewId()
+                    val start = androidx.navigation.fragment.FragmentNavigator.Destination(
+                        provider.getNavigator(androidx.navigation.fragment.FragmentNavigator::class.java),
+                    )
+                    start.route = "nav_home"
+                    start.setClassName(LeafScreenFragment::class.java.name)
+                    graph.addDestination(start)
+                    graph.setStartDestination("nav_home")
+                    controller.graph = graph
+                    MParticle.Navigation.track(controller)
+                    activity.supportFragmentManager.beginTransaction().add(container, home).commit()
+                    activity.supportFragmentManager.executePendingTransactions()
+                    forceContentLayout(activity)
+                }
+                assertTrue("Expected EarlyOfferHomeFragment to log", awaitFragmentCount("EarlyOfferHomeFragment", 1, 3000L))
+                scenario.onActivity { activity ->
+                    activity.supportFragmentManager.beginTransaction().remove(home).add(container, detail).addToBackStack(null).commit()
+                    activity.supportFragmentManager.executePendingTransactions()
+                    forceContentLayout(activity)
+                }
+                assertTrue("Expected EarlyOfferDetailFragment to log", awaitFragmentCount("EarlyOfferDetailFragment", 1, 3000L))
+                val detailId = loggedScreens.last { it.name == "EarlyOfferDetailFragment" }.screenViewId
+                assertNotNull(detailId)
+                assertEquals(detailId, detail.createViewOfferId.get())
+                assertEquals(detailId, detail.viewCreatedOfferId.get())
+            }
+        } finally {
+            trackedController?.let { NavigationScreenBridge.untrack(it) }
+        }
+    }
+
+    @Test
     fun testHideShowTabSwitchDoesNotMintUnusedScreenViewIds() {
         val tabARef = AtomicReference<EarlyOfferTabAFragment>()
         val tabBRef = AtomicReference<EarlyOfferTabBFragment>()
