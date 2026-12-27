@@ -1533,6 +1533,513 @@ class AutoScreenTrackingTest {
     }
 
     @Test
+    fun testDeferredCreatedAndStartedAdoptsPlacementIdReservedBetweenStartAndResume() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        fun mockDestination(route: String): NavDestination = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn(route)
+        }
+
+        fun mockLifecycleEntry(id: String, initialState: Lifecycle.State): Pair<NavBackStackEntry, LifecycleRegistry> {
+            val entry = Mockito.mock(NavBackStackEntry::class.java)
+            Mockito.`when`(entry.id).thenReturn(id)
+            val registry = LifecycleRegistry.createUnsafe(entry)
+            registry.currentState = initialState
+            val owner: LifecycleOwner = entry
+            Mockito.`when`(owner.lifecycle).thenReturn(registry)
+            return entry to registry
+        }
+
+        val lateController = Mockito.mock(NavController::class.java)
+        Mockito.`when`(lateController.context).thenReturn(mainActivity)
+        val lateCaptor = ArgumentCaptor.forClass(NavController.OnDestinationChangedListener::class.java)
+        NavigationScreenBridge.track(lateController)
+        try {
+            Mockito.verify(lateController).addOnDestinationChangedListener(
+                captureArg(lateCaptor, NavController.OnDestinationChangedListener { _, _, _ -> }),
+            )
+            val lateDest = mockDestination("late_start")
+            val (lateEntry, lateRegistry) = mockLifecycleEntry("entry-late-1", Lifecycle.State.CREATED)
+            Mockito.`when`(lateController.currentDestination).thenReturn(lateDest)
+            Mockito.`when`(lateController.currentBackStackEntry).thenReturn(lateEntry)
+
+            lateCaptor.value.onDestinationChanged(lateController, lateDest, null)
+            assertEquals(0, capturedScreenMessages().size)
+
+            lateRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+            assertEquals(0, capturedScreenMessages().size)
+
+            val placementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+            assertNotNull(placementId)
+            val owner = appStateManager.peekPendingScreenViewIdOwnerForActivity(mainActivity)
+            assertNotNull(owner)
+            assertEquals(System.identityHashCode(lateController), owner?.controllerId)
+            assertEquals("entry-late-1", owner?.destinationIdentity)
+            assertFalse(owner?.fromExcludedRoute ?: true)
+
+            lateRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+            assertEquals(placementId, appStateManager.peekPendingScreenViewIdForActivity(mainActivity))
+            flushFrames()
+
+            val afterLateResume = capturedScreenMessages()
+            assertEquals(1, afterLateResume.size)
+            assertEquals("late_start", afterLateResume[0].optString(MessageKey.NAME))
+            assertEquals(placementId, afterLateResume[0].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id"))
+            assertEquals(placementId, appStateManager.getBoundScreenViewIdForActivity(mainActivity))
+        } finally {
+            NavigationScreenBridge.untrack(lateController)
+        }
+    }
+
+    @Test
+    fun testDeferredReplayClearsPlacementReservationFromDifferentController() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        fun mockDestination(route: String): NavDestination = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn(route)
+        }
+
+        fun mockLifecycleEntry(id: String, initialState: Lifecycle.State): Pair<NavBackStackEntry, LifecycleRegistry> {
+            val entry = Mockito.mock(NavBackStackEntry::class.java)
+            Mockito.`when`(entry.id).thenReturn(id)
+            val registry = LifecycleRegistry.createUnsafe(entry)
+            registry.currentState = initialState
+            val owner: LifecycleOwner = entry
+            Mockito.`when`(owner.lifecycle).thenReturn(registry)
+            return entry to registry
+        }
+
+        val controllerA = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controllerA.context).thenReturn(mainActivity)
+        val controllerB = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controllerB.context).thenReturn(mainActivity)
+        NavigationScreenBridge.track(controllerA)
+        NavigationScreenBridge.track(controllerB)
+        try {
+            val destA = mockDestination("route_a")
+            val (entryA, registryA) = mockLifecycleEntry("entry-a-1", Lifecycle.State.CREATED)
+            Mockito.`when`(controllerA.currentDestination).thenReturn(destA)
+            Mockito.`when`(controllerA.currentBackStackEntry).thenReturn(entryA)
+            registryA.handleLifecycleEvent(Lifecycle.Event.ON_START)
+
+            val placementIdA = appStateManager.getOrCreateScreenViewIdForPlacement()
+            assertNotNull(placementIdA)
+            assertEquals(
+                System.identityHashCode(controllerA),
+                appStateManager.peekPendingScreenViewIdOwnerForActivity(mainActivity)?.controllerId,
+            )
+
+            assertFalse(
+                autoScreenTracker.onNavigationDestinationChanged(
+                    activity = mainActivity,
+                    screenName = "route_b",
+                    destinationIdentity = "entry-b-1",
+                    controllerId = System.identityHashCode(controllerB),
+                    isDeferredReplay = true,
+                ),
+            )
+            assertNull(appStateManager.peekPendingScreenViewIdForActivity(mainActivity))
+            flushFrames()
+
+            val msgs = capturedScreenMessages()
+            assertEquals(1, msgs.size)
+            assertEquals("route_b", msgs[0].optString(MessageKey.NAME))
+            val routeBId = msgs[0].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
+            assertFalse(routeBId.isNullOrBlank())
+            assertNotEquals(placementIdA, routeBId)
+        } finally {
+            NavigationScreenBridge.untrack(controllerB)
+            NavigationScreenBridge.untrack(controllerA)
+        }
+    }
+
+    @Test
+    fun testDeferredReplayClearsPlacementReservationFromExcludedRoute() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        MParticle.Navigation.excludeRoutes("internal/excluded")
+        appStateManager.onActivityResumed(mainActivity)
+
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+        val excludedDest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("internal/excluded")
+        }
+        val entry = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(entry.id).thenReturn("entry-excluded-1")
+        val registry = LifecycleRegistry.createUnsafe(entry)
+        registry.currentState = Lifecycle.State.STARTED
+        val owner: LifecycleOwner = entry
+        Mockito.`when`(owner.lifecycle).thenReturn(registry)
+        Mockito.`when`(controller.currentDestination).thenReturn(excludedDest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(entry)
+
+        NavigationScreenBridge.track(controller)
+        try {
+            val excludedPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+            assertNotNull(excludedPlacementId)
+            val reservationOwner = appStateManager.peekPendingScreenViewIdOwnerForActivity(mainActivity)
+            assertTrue(reservationOwner?.fromExcludedRoute == true)
+
+            assertFalse(
+                autoScreenTracker.onNavigationDestinationChanged(
+                    activity = mainActivity,
+                    screenName = "home",
+                    destinationIdentity = "entry-home-1",
+                    controllerId = System.identityHashCode(controller),
+                    isDeferredReplay = true,
+                ),
+            )
+            assertNull(appStateManager.peekPendingScreenViewIdForActivity(mainActivity))
+            flushFrames()
+
+            val msgs = capturedScreenMessages()
+            assertEquals(1, msgs.size)
+            assertEquals("home", msgs[0].optString(MessageKey.NAME))
+            val homeId = msgs[0].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
+            assertFalse(homeId.isNullOrBlank())
+            assertNotEquals(excludedPlacementId, homeId)
+        } finally {
+            NavigationScreenBridge.untrack(controller)
+        }
+    }
+
+    @Test
+    fun testEvaluatePendingActivityAdoptsExactControllerReservation() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+        val dest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("late_start")
+        }
+        val entry = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(entry.id).thenReturn("entry-eval-1")
+        val registry = LifecycleRegistry.createUnsafe(entry)
+        registry.currentState = Lifecycle.State.CREATED
+        val owner: LifecycleOwner = entry
+        Mockito.`when`(owner.lifecycle).thenReturn(registry)
+        Mockito.`when`(controller.currentDestination).thenReturn(dest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(entry)
+
+        val captor = ArgumentCaptor.forClass(NavController.OnDestinationChangedListener::class.java)
+        NavigationScreenBridge.track(controller)
+        try {
+            Mockito.verify(controller).addOnDestinationChangedListener(
+                captureArg(captor, NavController.OnDestinationChangedListener { _, _, _ -> }),
+            )
+            // Drive AndroidX's initial callback while CREATED so deferral leaves evaluatePendingActivity armed.
+            captor.value.onDestinationChanged(controller, dest, null)
+            registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+
+            val placementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+            assertNotNull(placementId)
+            val reservationOwner = appStateManager.peekPendingScreenViewIdOwnerForActivity(mainActivity)
+            assertEquals(System.identityHashCode(controller), reservationOwner?.controllerId)
+            assertEquals("entry-eval-1", reservationOwner?.destinationIdentity)
+
+            flushFrames()
+            val msgs = capturedScreenMessages()
+            assertEquals(1, msgs.size)
+            assertEquals("late_start", msgs[0].optString(MessageKey.NAME))
+            assertEquals(placementId, msgs[0].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id"))
+            assertEquals(placementId, appStateManager.getBoundScreenViewIdForActivity(mainActivity))
+        } finally {
+            NavigationScreenBridge.untrack(controller)
+        }
+    }
+
+    @Test
+    fun testEvaluatePendingActivityRejectsUnownedPreGraphReservation() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val preGraphPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+        assertNotNull(preGraphPlacementId)
+        assertEquals(0, appStateManager.peekPendingScreenViewIdOwnerForActivity(mainActivity)?.controllerId)
+
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+        val dest = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("home")
+        }
+        val entry = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(entry.id).thenReturn("entry-eval-2")
+        val registry = LifecycleRegistry.createUnsafe(entry)
+        registry.currentState = Lifecycle.State.CREATED
+        val owner: LifecycleOwner = entry
+        Mockito.`when`(owner.lifecycle).thenReturn(registry)
+        Mockito.`when`(controller.currentDestination).thenReturn(dest)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(entry)
+
+        val captor = ArgumentCaptor.forClass(NavController.OnDestinationChangedListener::class.java)
+        NavigationScreenBridge.track(controller)
+        try {
+            Mockito.verify(controller).addOnDestinationChangedListener(
+                captureArg(captor, NavController.OnDestinationChangedListener { _, _, _ -> }),
+            )
+            captor.value.onDestinationChanged(controller, dest, null)
+            registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+
+            flushFrames()
+            val msgs = capturedScreenMessages()
+            assertEquals(1, msgs.size)
+            assertEquals("home", msgs[0].optString(MessageKey.NAME))
+            val homeId = msgs[0].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
+            assertFalse(homeId.isNullOrBlank())
+            assertNotEquals(preGraphPlacementId, homeId)
+        } finally {
+            NavigationScreenBridge.untrack(controller)
+        }
+    }
+
+    @Test
+    fun testEvaluatePendingActivityRejectsReservationFromDifferentController() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        fun mockDestination(route: String): NavDestination = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn(route)
+        }
+
+        fun mockLifecycleEntry(id: String, initialState: Lifecycle.State): Pair<NavBackStackEntry, LifecycleRegistry> {
+            val entry = Mockito.mock(NavBackStackEntry::class.java)
+            Mockito.`when`(entry.id).thenReturn(id)
+            val registry = LifecycleRegistry.createUnsafe(entry)
+            registry.currentState = initialState
+            val owner: LifecycleOwner = entry
+            Mockito.`when`(owner.lifecycle).thenReturn(registry)
+            return entry to registry
+        }
+
+        val controllerA = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controllerA.context).thenReturn(mainActivity)
+        val destA = mockDestination("tab_a")
+        val (entryA, registryA) = mockLifecycleEntry("entry-eval-a", Lifecycle.State.CREATED)
+        Mockito.`when`(controllerA.currentDestination).thenReturn(destA)
+        Mockito.`when`(controllerA.currentBackStackEntry).thenReturn(entryA)
+
+        val controllerB = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controllerB.context).thenReturn(mainActivity)
+        val destB = mockDestination("tab_b")
+        val (entryB, _) = mockLifecycleEntry("entry-eval-b", Lifecycle.State.RESUMED)
+        Mockito.`when`(controllerB.currentDestination).thenReturn(destB)
+        Mockito.`when`(controllerB.currentBackStackEntry).thenReturn(entryB)
+
+        val captorA = ArgumentCaptor.forClass(NavController.OnDestinationChangedListener::class.java)
+        NavigationScreenBridge.track(controllerA)
+        try {
+            Mockito.verify(controllerA).addOnDestinationChangedListener(
+                captureArg(captorA, NavController.OnDestinationChangedListener { _, _, _ -> }),
+            )
+            captorA.value.onDestinationChanged(controllerA, destA, null)
+            registryA.handleLifecycleEvent(Lifecycle.Event.ON_START)
+
+            val tabAPlacementId = appStateManager.getOrCreateScreenViewIdForPlacement()
+            assertNotNull(tabAPlacementId)
+            val ownerA = appStateManager.peekPendingScreenViewIdOwnerForActivity(mainActivity)
+            assertEquals(System.identityHashCode(controllerA), ownerA?.controllerId)
+            assertEquals("entry-eval-a", ownerA?.destinationIdentity)
+
+            // Intentionally omit controllerB's listener replay so evaluatePendingActivity runs directly
+            // and exercises its exact-controller guard against controllerA's pending reservation.
+            NavigationScreenBridge.track(controllerB)
+            try {
+                flushFrames()
+                val msgs = capturedScreenMessages()
+                assertEquals(1, msgs.size)
+                assertEquals("tab_b", msgs[0].optString(MessageKey.NAME))
+                val tabBId = msgs[0].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
+                assertFalse(tabBId.isNullOrBlank())
+                assertNotEquals(tabAPlacementId, tabBId)
+            } finally {
+                NavigationScreenBridge.untrack(controllerB)
+            }
+        } finally {
+            NavigationScreenBridge.untrack(controllerA)
+        }
+    }
+
+    @Test
+    fun testDeferredReplayClearsPlacementReservationFromDifferentEntryOnSameController() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+        val destA = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("route_a")
+        }
+        val entryA = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(entryA.id).thenReturn("entry-same-ctrl-a")
+        val registryA = LifecycleRegistry.createUnsafe(entryA)
+        registryA.currentState = Lifecycle.State.CREATED
+        val ownerA: LifecycleOwner = entryA
+        Mockito.`when`(ownerA.lifecycle).thenReturn(registryA)
+        Mockito.`when`(controller.currentDestination).thenReturn(destA)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(entryA)
+
+        val captor = ArgumentCaptor.forClass(NavController.OnDestinationChangedListener::class.java)
+        NavigationScreenBridge.track(controller)
+        try {
+            Mockito.verify(controller).addOnDestinationChangedListener(
+                captureArg(captor, NavController.OnDestinationChangedListener { _, _, _ -> }),
+            )
+            captor.value.onDestinationChanged(controller, destA, null)
+            registryA.handleLifecycleEvent(Lifecycle.Event.ON_START)
+
+            val placementIdA = appStateManager.getOrCreateScreenViewIdForPlacement()
+            assertNotNull(placementIdA)
+            val reservationOwner = appStateManager.peekPendingScreenViewIdOwnerForActivity(mainActivity)
+            assertEquals(System.identityHashCode(controller), reservationOwner?.controllerId)
+            assertEquals("entry-same-ctrl-a", reservationOwner?.destinationIdentity)
+
+            assertFalse(
+                autoScreenTracker.onNavigationDestinationChanged(
+                    activity = mainActivity,
+                    screenName = "route_b",
+                    destinationIdentity = "entry-same-ctrl-b",
+                    controllerId = System.identityHashCode(controller),
+                    isDeferredReplay = true,
+                ),
+            )
+            assertNull(appStateManager.peekPendingScreenViewIdForActivity(mainActivity))
+            flushFrames()
+
+            val msgs = capturedScreenMessages()
+            assertEquals(1, msgs.size)
+            assertEquals("route_b", msgs[0].optString(MessageKey.NAME))
+            val routeBId = msgs[0].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
+            assertFalse(routeBId.isNullOrBlank())
+            assertNotEquals(placementIdA, routeBId)
+        } finally {
+            NavigationScreenBridge.untrack(controller)
+        }
+    }
+
+    @Test
+    fun testEvaluatePendingActivityRejectsPlacementReservationFromDifferentEntryOnSameController() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+        val destA = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("route_a")
+        }
+        val entryA = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(entryA.id).thenReturn("entry-eval-same-ctrl-a")
+        val registryA = LifecycleRegistry.createUnsafe(entryA)
+        registryA.currentState = Lifecycle.State.CREATED
+        val ownerA: LifecycleOwner = entryA
+        Mockito.`when`(ownerA.lifecycle).thenReturn(registryA)
+        Mockito.`when`(controller.currentDestination).thenReturn(destA)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(entryA)
+
+        val captor = ArgumentCaptor.forClass(NavController.OnDestinationChangedListener::class.java)
+        NavigationScreenBridge.track(controller)
+        try {
+            Mockito.verify(controller).addOnDestinationChangedListener(
+                captureArg(captor, NavController.OnDestinationChangedListener { _, _, _ -> }),
+            )
+            captor.value.onDestinationChanged(controller, destA, null)
+            registryA.handleLifecycleEvent(Lifecycle.Event.ON_START)
+
+            val placementIdA = appStateManager.getOrCreateScreenViewIdForPlacement()
+            assertNotNull(placementIdA)
+
+            val destB = Mockito.mock(NavDestination::class.java).also {
+                Mockito.`when`(it.route).thenReturn("route_b")
+            }
+            val entryB = Mockito.mock(NavBackStackEntry::class.java)
+            Mockito.`when`(entryB.id).thenReturn("entry-eval-same-ctrl-b")
+            val registryB = LifecycleRegistry.createUnsafe(entryB)
+            registryB.currentState = Lifecycle.State.STARTED
+            val ownerB: LifecycleOwner = entryB
+            Mockito.`when`(ownerB.lifecycle).thenReturn(registryB)
+            Mockito.`when`(controller.currentDestination).thenReturn(destB)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(entryB)
+
+            flushFrames()
+            val msgs = capturedScreenMessages()
+            assertEquals(1, msgs.size)
+            assertEquals("route_b", msgs[0].optString(MessageKey.NAME))
+            val routeBId = msgs[0].optJSONObject(MessageKey.ATTRIBUTES)?.optString("screen_view_id")
+            assertFalse(routeBId.isNullOrBlank())
+            assertNotEquals(placementIdA, routeBId)
+        } finally {
+            NavigationScreenBridge.untrack(controller)
+        }
+    }
+
+    @Test
+    fun testPlacementReservationNotReusedAcrossEntriesOnSameController() {
+        val mainActivity = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(mainActivity.taskId).thenReturn(1)
+        appStateManager.onActivityResumed(mainActivity)
+
+        val controller = Mockito.mock(NavController::class.java)
+        Mockito.`when`(controller.context).thenReturn(mainActivity)
+        val destA = Mockito.mock(NavDestination::class.java).also {
+            Mockito.`when`(it.route).thenReturn("route_a")
+        }
+        val entryA = Mockito.mock(NavBackStackEntry::class.java)
+        Mockito.`when`(entryA.id).thenReturn("entry-reuse-a")
+        val registryA = LifecycleRegistry.createUnsafe(entryA)
+        registryA.currentState = Lifecycle.State.CREATED
+        val ownerA: LifecycleOwner = entryA
+        Mockito.`when`(ownerA.lifecycle).thenReturn(registryA)
+        Mockito.`when`(controller.currentDestination).thenReturn(destA)
+        Mockito.`when`(controller.currentBackStackEntry).thenReturn(entryA)
+
+        val captor = ArgumentCaptor.forClass(NavController.OnDestinationChangedListener::class.java)
+        NavigationScreenBridge.track(controller)
+        try {
+            Mockito.verify(controller).addOnDestinationChangedListener(
+                captureArg(captor, NavController.OnDestinationChangedListener { _, _, _ -> }),
+            )
+            captor.value.onDestinationChanged(controller, destA, null)
+            registryA.handleLifecycleEvent(Lifecycle.Event.ON_START)
+
+            val placementIdA = appStateManager.getOrCreateScreenViewIdForPlacement()
+            assertNotNull(placementIdA)
+            assertEquals(placementIdA, appStateManager.getOrCreateScreenViewIdForPlacement())
+
+            val destB = Mockito.mock(NavDestination::class.java).also {
+                Mockito.`when`(it.route).thenReturn("route_b")
+            }
+            val entryB = Mockito.mock(NavBackStackEntry::class.java)
+            Mockito.`when`(entryB.id).thenReturn("entry-reuse-b")
+            val registryB = LifecycleRegistry.createUnsafe(entryB)
+            registryB.currentState = Lifecycle.State.STARTED
+            val ownerB: LifecycleOwner = entryB
+            Mockito.`when`(ownerB.lifecycle).thenReturn(registryB)
+            Mockito.`when`(controller.currentDestination).thenReturn(destB)
+            Mockito.`when`(controller.currentBackStackEntry).thenReturn(entryB)
+
+            val placementIdB = appStateManager.getOrCreateScreenViewIdForPlacement()
+            assertFalse(placementIdB.isNullOrBlank())
+            assertNotEquals(placementIdA, placementIdB)
+            assertEquals(
+                "entry-reuse-b",
+                appStateManager.peekPendingScreenViewIdOwnerForActivity(mainActivity)?.destinationIdentity,
+            )
+        } finally {
+            NavigationScreenBridge.untrack(controller)
+        }
+    }
+
+    @Test
     fun testComposeNavigationRotationCarryOverAfterActivityResumed() {
         val oldActivity = Mockito.mock(SampleMainActivity::class.java)
         Mockito.`when`(oldActivity.taskId).thenReturn(1)

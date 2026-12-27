@@ -105,7 +105,11 @@ constructor(context: Context, unitTesting: Boolean = false) {
         val isRecognizedOverlay: Boolean,
     )
 
-    internal class PendingReservationOwner(val controllerId: Int = 0, val fromExcludedRoute: Boolean = false)
+    internal class PendingReservationOwner(
+        val controllerId: Int = 0,
+        val fromExcludedRoute: Boolean = false,
+        val destinationIdentity: String? = null,
+    )
 
     internal class SuspendedPendingScreenViewId(
         val id: String,
@@ -113,6 +117,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
         val wasBound: Boolean,
         val ownerControllerId: Int = 0,
         val fromExcludedRoute: Boolean = false,
+        val ownerDestinationIdentity: String? = null,
     )
 
     internal class SuspendedBoundScreenViewId(val id: String, val placementMinted: Boolean = false, val fromExcludedRoute: Boolean = false)
@@ -130,6 +135,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
         val mintedAtElapsedRealtimeMs: Long,
         val ownerControllerId: Int = 0,
         val fromExcludedRoute: Boolean = false,
+        val ownerDestinationIdentity: String? = null,
     )
 
     init {
@@ -250,6 +256,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
             wasBound = wasBound,
             ownerControllerId = pending.ownerControllerId,
             fromExcludedRoute = pending.fromExcludedRoute,
+            ownerDestinationIdentity = pending.ownerDestinationIdentity,
         )
     }
 
@@ -260,6 +267,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
         restoreBinding: Boolean,
         ownerControllerId: Int = 0,
         fromExcludedRoute: Boolean = false,
+        ownerDestinationIdentity: String? = null,
     ): Boolean = lock.withLock {
         if (
             isScreenViewIdBlockedByConfig() ||
@@ -275,6 +283,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
             mintedAtElapsedRealtimeMs = mintedAtElapsedRealtimeMs,
             ownerControllerId = ownerControllerId,
             fromExcludedRoute = fromExcludedRoute,
+            ownerDestinationIdentity = ownerDestinationIdentity,
         )
         val nowMs = time
         val stillPending = isPendingScreenViewIdValid(restored, activity, nowMs)
@@ -305,7 +314,11 @@ constructor(context: Context, unitTesting: Boolean = false) {
             }
             return@withLock null
         }
-        PendingReservationOwner(pending.ownerControllerId, pending.fromExcludedRoute)
+        PendingReservationOwner(
+            pending.ownerControllerId,
+            pending.fromExcludedRoute,
+            pending.ownerDestinationIdentity,
+        )
     }
 
     internal fun peekPendingScreenViewIdForActivity(activity: Activity): String? = lock.withLock {
@@ -849,6 +862,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
                 mintedAtElapsedRealtimeMs = nowMs,
                 ownerControllerId = owner?.controllerId ?: 0,
                 fromExcludedRoute = owner?.fromExcludedRoute ?: false,
+                ownerDestinationIdentity = owner?.destinationIdentity,
             )
             removeBoundScreenViewId(activeActivity)
             minted
@@ -996,7 +1010,12 @@ constructor(context: Context, unitTesting: Boolean = false) {
                     val ownerMatches = owner == null ||
                         (
                             pending.fromExcludedRoute == owner.fromExcludedRoute &&
-                                (pending.ownerControllerId == 0 || owner.controllerId == 0 || pending.ownerControllerId == owner.controllerId)
+                                (pending.ownerControllerId == 0 || owner.controllerId == 0 || pending.ownerControllerId == owner.controllerId) &&
+                                (
+                                    pending.ownerDestinationIdentity == null ||
+                                        owner.destinationIdentity == null ||
+                                        pending.ownerDestinationIdentity == owner.destinationIdentity
+                                    )
                             )
                     if (ownerMatches) {
                         lastPartnerActivityByTask[activeActivity.taskId] = WeakReference(activeActivity)
@@ -1026,6 +1045,7 @@ constructor(context: Context, unitTesting: Boolean = false) {
                 mintedAtElapsedRealtimeMs = nowMs,
                 ownerControllerId = owner?.controllerId ?: 0,
                 fromExcludedRoute = owner?.fromExcludedRoute ?: false,
+                ownerDestinationIdentity = owner?.destinationIdentity,
             )
             putBoundScreenViewId(
                 activity = activeActivity,

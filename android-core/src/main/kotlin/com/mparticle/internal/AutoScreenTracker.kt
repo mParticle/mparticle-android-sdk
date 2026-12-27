@@ -158,6 +158,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         var suspendedPendingWasBound: Boolean = false,
         var suspendedPendingSessionId: String? = null,
         var suspendedPendingOwnerControllerId: Int = 0,
+        var suspendedPendingOwnerDestinationIdentity: String? = null,
         var suspendedPendingFromExcludedRoute: Boolean = false,
         var hadManualOrBridgeScreenDuringExclusion: Boolean = false,
         var outgoingReservationClearedForIncomingClaim: Boolean = false,
@@ -180,6 +181,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         var suspendedPendingWasBound: Boolean = false,
         var suspendedPendingSessionId: String? = null,
         var suspendedPendingOwnerControllerId: Int = 0,
+        var suspendedPendingOwnerDestinationIdentity: String? = null,
         var suspendedPendingFromExcludedRoute: Boolean = false,
         var hadManualOrBridgeScreenDuringExclusion: Boolean = false,
     )
@@ -732,6 +734,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                                 suspendedPendingWasBound = validSuspendedPending?.wasBound ?: false,
                                 suspendedPendingSessionId = if (validSuspendedPending != null) currentActiveSessionId() else null,
                                 suspendedPendingOwnerControllerId = validSuspendedPending?.ownerControllerId ?: 0,
+                                suspendedPendingOwnerDestinationIdentity = validSuspendedPending?.ownerDestinationIdentity,
                                 suspendedPendingFromExcludedRoute = false,
                             ),
                         )
@@ -912,6 +915,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 suspendedPendingWasBound = if (existingMark != null) existingMark.suspendedPendingWasBound else suspendedPendingWasBound,
                 suspendedPendingSessionId = existingMark?.suspendedPendingSessionId ?: suspendedPendingSessionId,
                 suspendedPendingOwnerControllerId = existingMark?.suspendedPendingOwnerControllerId ?: 0,
+                suspendedPendingOwnerDestinationIdentity = existingMark?.suspendedPendingOwnerDestinationIdentity,
                 suspendedPendingFromExcludedRoute = existingMark?.suspendedPendingFromExcludedRoute ?: false,
                 hadManualOrBridgeScreenDuringExclusion = hadManualOrBridge,
             ),
@@ -1051,6 +1055,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 pendingTargetMark.suspendedPendingWasBound = suspendedPendingMark.suspendedPendingWasBound
                 pendingTargetMark.suspendedPendingSessionId = suspendedPendingMark.suspendedPendingSessionId
                 pendingTargetMark.suspendedPendingOwnerControllerId = suspendedPendingMark.suspendedPendingOwnerControllerId
+                pendingTargetMark.suspendedPendingOwnerDestinationIdentity = suspendedPendingMark.suspendedPendingOwnerDestinationIdentity
                 pendingTargetMark.suspendedPendingFromExcludedRoute = suspendedPendingMark.suspendedPendingFromExcludedRoute
             } else if (pendingTargetCompose != null) {
                 pendingTargetCompose.suspendedPendingScreenViewId = suspendedPendingId
@@ -1058,6 +1063,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 pendingTargetCompose.suspendedPendingWasBound = suspendedPendingMark.suspendedPendingWasBound
                 pendingTargetCompose.suspendedPendingSessionId = suspendedPendingMark.suspendedPendingSessionId
                 pendingTargetCompose.suspendedPendingOwnerControllerId = suspendedPendingMark.suspendedPendingOwnerControllerId
+                pendingTargetCompose.suspendedPendingOwnerDestinationIdentity = suspendedPendingMark.suspendedPendingOwnerDestinationIdentity
                 pendingTargetCompose.suspendedPendingFromExcludedRoute = suspendedPendingMark.suspendedPendingFromExcludedRoute
             } else if (
                 restorePendingDirectly &&
@@ -1072,6 +1078,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     restoreBinding = suspendedPendingMark.suspendedPendingWasBound,
                     ownerControllerId = suspendedPendingMark.suspendedPendingOwnerControllerId,
                     fromExcludedRoute = suspendedPendingMark.suspendedPendingFromExcludedRoute,
+                    ownerDestinationIdentity = suspendedPendingMark.suspendedPendingOwnerDestinationIdentity,
                 )
             }
         }
@@ -1286,6 +1293,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                 return@synchronized AppStateManager.PendingReservationOwner(
                     controllerId = latestPending.controllerId,
                     fromExcludedRoute = fromExcluded,
+                    destinationIdentity = latestPending.destinationIdentity,
                 )
             }
             when (controllerState) {
@@ -1297,6 +1305,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     controllerId = controllerState.controllerId,
                     fromExcludedRoute = findExcludedNavRouteMarkLocked(activity, controllerState.controllerId) != null ||
                         AutoScreenSkipList.isRouteExcluded(controllerState.screenName),
+                    destinationIdentity = controllerState.destinationIdentity,
                 )
                 SingleControllerState.Multiple, SingleControllerState.None -> AppStateManager.PendingReservationOwner(
                     controllerId = 0,
@@ -1315,10 +1324,23 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
         return if (state is SingleControllerState.Destination) state.controllerId else 0
     }
 
-    private fun canAdoptPendingReservationLocked(activity: Activity, claimNavControllerId: Int): Boolean {
+    private fun canAdoptPendingReservationLocked(
+        activity: Activity,
+        claimNavControllerId: Int,
+        requireExactController: Boolean = false,
+        claimDestinationIdentity: String? = null,
+    ): Boolean {
         val owner = appStateManager.peekPendingScreenViewIdOwnerForActivity(activity) ?: return false
         if (owner.fromExcludedRoute) {
             return false
+        }
+        if (requireExactController) {
+            if (claimNavControllerId == 0 || owner.controllerId != claimNavControllerId) {
+                return false
+            }
+            if (claimDestinationIdentity.isNullOrBlank() || owner.destinationIdentity != claimDestinationIdentity) {
+                return false
+            }
         }
         if (owner.controllerId != 0) {
             if (claimNavControllerId == 0) {
@@ -3817,7 +3839,15 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     postState.onLogged()
                     return
                 }
-                val navScreenViewId = logAutoScreenEvent(postState.screenName, adoptPending = false)
+                val adoptPending = synchronized(this) {
+                    canAdoptPendingReservationLocked(
+                        candidate,
+                        postState.controllerId,
+                        requireExactController = true,
+                        claimDestinationIdentity = postState.destinationIdentity,
+                    )
+                }
+                val navScreenViewId = logAutoScreenEvent(postState.screenName, adoptPending = adoptPending)
                 if (navScreenViewId != null) {
                     synchronized(this) {
                         putAutoLoggedVisitLocked(
@@ -5041,12 +5071,23 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             }
             // Clear the previous route's bound ID and any stale pending placement ID now so a
             // placement requested immediately after navigate() mints a fresh pending ID that the
-            // deferred destination (or its TrackScreen claim) adopts once settled.
+            // deferred destination (or its TrackScreen claim) adopts once settled. On a deferred
+            // replay, retain a pending reservation that belongs to this exact non-zero controller
+            // and destination entry and is not from an excluded route.
             // Save the displaced visit on the queued entry so an immediate same-frame popBackStack
             // back to the already-logged route can restore its binding without losing screen_view_id.
             val displacedVisit = getActiveAutoLoggedVisitLocked(resolved)
             clearAutoBoundVisitLocked(resolved)
-            appStateManager.clearBoundScreenViewIdForActivity(resolved)
+            val preserveDeferredReservation = isDeferredReplay &&
+                canAdoptPendingReservationLocked(
+                    resolved,
+                    controllerId,
+                    requireExactController = true,
+                    claimDestinationIdentity = destinationIdentity,
+                )
+            if (!preserveDeferredReservation) {
+                appStateManager.clearBoundScreenViewIdForActivity(resolved)
+            }
             val settleFrames = if (requiresExactDestinationOwner) {
                 NAV_SETTLE_FRAMES
             } else {
@@ -5644,6 +5685,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                         suspendedPendingWasBound = validSuspendedPending?.wasBound ?: false,
                         suspendedPendingSessionId = if (validSuspendedPending != null) currentActiveSessionId() else null,
                         suspendedPendingOwnerControllerId = validSuspendedPending?.ownerControllerId ?: 0,
+                        suspendedPendingOwnerDestinationIdentity = validSuspendedPending?.ownerDestinationIdentity,
                         suspendedPendingFromExcludedRoute = false,
                     ),
                 )
@@ -5828,6 +5870,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                                 pendingTargetMark.suspendedPendingWasBound = exclusionState.suspendedPendingWasBound
                                 pendingTargetMark.suspendedPendingSessionId = exclusionState.suspendedPendingSessionId
                                 pendingTargetMark.suspendedPendingOwnerControllerId = exclusionState.suspendedPendingOwnerControllerId
+                                pendingTargetMark.suspendedPendingOwnerDestinationIdentity = exclusionState.suspendedPendingOwnerDestinationIdentity
                                 pendingTargetMark.suspendedPendingFromExcludedRoute = exclusionState.suspendedPendingFromExcludedRoute
                             } else if (
                                 !configManager.optedOut &&
@@ -5841,6 +5884,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                                     restoreBinding = exclusionState.suspendedPendingWasBound,
                                     ownerControllerId = exclusionState.suspendedPendingOwnerControllerId,
                                     fromExcludedRoute = exclusionState.suspendedPendingFromExcludedRoute,
+                                    ownerDestinationIdentity = exclusionState.suspendedPendingOwnerDestinationIdentity,
                                 )
                             }
                         }
