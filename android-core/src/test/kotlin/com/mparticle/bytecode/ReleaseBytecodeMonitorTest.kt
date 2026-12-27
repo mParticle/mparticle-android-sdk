@@ -51,6 +51,40 @@ class ReleaseBytecodeMonitorTest {
     }
 
     @Test
+    fun releaseKitFrameworkWrapperKeepsKitsLoadedMembersForRoktKit() {
+        val classes = releaseClasses().toMap()
+        val wrapperBytes = checkNotNull(classes["com/mparticle/internal/KitFrameworkWrapper"]) {
+            "Missing com/mparticle/internal/KitFrameworkWrapper in release AAR"
+        }
+        val wrapperNode = ClassNode()
+        ClassReader(wrapperBytes).accept(wrapperNode, ClassReader.SKIP_CODE)
+        assertTrue("KitFrameworkWrapper must remain public in release AAR", (wrapperNode.access and Opcodes.ACC_PUBLIC) != 0)
+        val wrapperMethods = wrapperNode.methods
+            .filter { (it.access and Opcodes.ACC_PUBLIC) != 0 && (it.access and Opcodes.ACC_STATIC) == 0 }
+            .map { it.name + it.desc }
+            .toSet()
+        assertTrue("Missing public instance getKitsLoaded()Z in release AAR", wrapperMethods.contains("getKitsLoaded()Z"))
+        assertTrue(
+            "Missing public instance addKitsLoadedListener(Lcom/mparticle/internal/KitsLoadedListener;)V in release AAR",
+            wrapperMethods.contains("addKitsLoadedListener(Lcom/mparticle/internal/KitsLoadedListener;)V"),
+        )
+        val listenerBytes = checkNotNull(classes["com/mparticle/internal/KitsLoadedListener"]) {
+            "Missing com/mparticle/internal/KitsLoadedListener in release AAR"
+        }
+        val listenerNode = ClassNode()
+        ClassReader(listenerBytes).accept(listenerNode, ClassReader.SKIP_CODE)
+        assertTrue(
+            "KitsLoadedListener must remain a public interface in release AAR",
+            (listenerNode.access and (Opcodes.ACC_PUBLIC or Opcodes.ACC_INTERFACE)) == (Opcodes.ACC_PUBLIC or Opcodes.ACC_INTERFACE),
+        )
+        val listenerMethods = listenerNode.methods
+            .filter { (it.access and Opcodes.ACC_PUBLIC) != 0 && (it.access and Opcodes.ACC_STATIC) == 0 }
+            .map { it.name + it.desc }
+            .toSet()
+        assertTrue("Missing public onKitsLoaded()V in release AAR", listenerMethods.contains("onKitsLoaded()V"))
+    }
+
+    @Test
     fun jacocoProbeBreaksCatchAllThatEndsBeforeMonitorExit() {
         val bytes = catchAllEndingBeforeMonitorExit()
         assertEquals(emptyList<String>(), MonitorCatchAllCheck.violations(bytes))

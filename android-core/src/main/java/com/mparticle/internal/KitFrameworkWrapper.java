@@ -127,12 +127,18 @@ public class KitFrameworkWrapper implements KitManager {
     }
 
     public void addKitsLoadedListener(KitsLoadedListener listener) {
-        if (listener != null) {
-            if (kitsLoaded) {
-                listener.onKitsLoaded();
-            } else {
+        if (listener == null) {
+            return;
+        }
+        boolean alreadyLoaded;
+        synchronized (kitsLoadedListeners) {
+            alreadyLoaded = kitsLoaded;
+            if (!alreadyLoaded) {
                 kitsLoadedListeners.add(listener);
             }
+        }
+        if (alreadyLoaded) {
+            listener.onKitsLoaded();
         }
     }
 
@@ -145,13 +151,29 @@ public class KitFrameworkWrapper implements KitManager {
         } else {
             disableQueuing();
         }
-        List<KitsLoadedListener> kitsLoadedListenersCopy = new ArrayList<>(kitsLoadedListeners);
-        for (KitsLoadedListener kitsLoadedListener : kitsLoadedListenersCopy) {
+        List<KitsLoadedListener> kitsLoadedListenersCopy;
+        synchronized (kitsLoadedListeners) {
+            kitsLoadedListenersCopy = new ArrayList<>(kitsLoadedListeners);
+            kitsLoadedListeners.clear();
+        }
+        for (int i = 0; i < kitsLoadedListenersCopy.size(); i++) {
+            KitsLoadedListener kitsLoadedListener = kitsLoadedListenersCopy.get(i);
             if (kitsLoadedListener != null) {
-                kitsLoadedListener.onKitsLoaded();
+                try {
+                    kitsLoadedListener.onKitsLoaded();
+                } catch (RuntimeException e) {
+                    if (i + 1 < kitsLoadedListenersCopy.size()) {
+                        synchronized (kitsLoadedListeners) {
+                            kitsLoadedListeners.addAll(
+                                0,
+                                kitsLoadedListenersCopy.subList(i + 1, kitsLoadedListenersCopy.size())
+                            );
+                        }
+                    }
+                    throw e;
+                }
             }
         }
-        kitsLoadedListeners.clear();
     }
 
     synchronized void disableQueuing() {

@@ -119,6 +119,26 @@ RoktLayout(
 )
 ```
 
+### Cold-start behavior
+
+If `selectPlacements`, `selectShoppableAds`, or `events` is called before the Rokt kit finishes
+loading (for example, in the first Activity's `onCreate`), the kit holds the call for up to
+3 seconds (counted from when the app makes the call) and forwards it once kits finish loading.
+If the active `Activity` is known at call time and differs from the captured `Activity` (or has
+finished or been destroyed) when kits finish loading, or if the mParticle user changed before load,
+the held call is dropped. A temporarily paused `Activity` that has not finished or been destroyed
+(for example, during a permission prompt) is kept. If the `Activity` is unknown at call time, the
+call is kept up to the 3-second limit. Any second placement call while one is already held (on an
+active `Activity`) is dropped rather than showing two offers. Each dropped or timed-out placement
+call emits the existing `RoktEvent.PlacementFailure` once on `events()` (buffered failures expire
+after 3 seconds). Subscribing to `events()` alone does not emit `PlacementFailure` if no placement
+call was made. Calling `clearSession` cancels any held placement call, clears pending cold-start
+failures, and defers the native session reset until kits load.
+
+`registerPaymentExtension` is synchronous and returns `false` if called before the Rokt kit is
+active. Register it after kits are initialized or check the return value. Earlier releases of this
+kit dropped early placement and event calls immediately without waiting.
+
 ### Placement analytics
 
 Placement requests log `selectPlacements` or `selectShoppableAds` events with type

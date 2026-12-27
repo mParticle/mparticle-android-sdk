@@ -1,5 +1,6 @@
 package com.mparticle.kits
 
+import android.app.Activity
 import android.graphics.Typeface
 import android.os.Looper
 import android.os.SystemClock
@@ -18,6 +19,9 @@ import com.rokt.roktsdk.payment.PaymentExtension
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Before
 import org.junit.Test
@@ -711,5 +715,683 @@ class RoktTest {
         assertEquals("sv-shoppable-fallback", observedSnapshot?.value)
         assertEquals("caller-mixed-case", dispatchedAttributes?.get("Screen_View_Id"))
         assertNull(dispatchedAttributes?.get("screen_view_id"))
+    }
+
+    private class FakeTimeoutScheduler {
+        data class Entry(
+            val delayMs: Long,
+            val runnable: Runnable,
+            var cancelled: Boolean = false,
+        )
+
+        val entries = mutableListOf<Entry>()
+
+        val schedule: (Long, Runnable) -> (() -> Unit) = { delayMs, runnable ->
+            val entry = Entry(delayMs, runnable)
+            entries.add(entry)
+            ({ entry.cancelled = true })
+        }
+
+        fun fireAll() {
+            entries.toList().filterNot { it.cancelled }.forEach { it.runnable.run() }
+        }
+    }
+
+    private class WrapperFixture(
+        val rokt: Rokt,
+        val wrapper: com.mparticle.internal.KitFrameworkWrapper,
+        val completeKitLoad: () -> Unit,
+    )
+
+    private fun newWrapperBackedRokt(
+        kitsLoaded: Boolean,
+        roktActiveAfterLoad: Boolean,
+        scheduler: FakeTimeoutScheduler,
+    ): WrapperFixture {
+        val wrapper = org.mockito.Mockito.mock(com.mparticle.internal.KitFrameworkWrapper::class.java)
+        var loaded = kitsLoaded
+        val listeners = mutableListOf<com.mparticle.internal.KitsLoadedListener>()
+        `when`(wrapper.kitsLoaded).thenAnswer { loaded }
+        `when`(wrapper.isEnabled).thenAnswer { configManager.enabled }
+        `when`(wrapper.isKitActive(MParticle.ServiceProviders.ROKT)).thenAnswer { loaded && roktActiveAfterLoad }
+        `when`(wrapper.getKitInstance(MParticle.ServiceProviders.ROKT)).thenAnswer {
+            if (loaded && roktActiveAfterLoad) roktKit else null
+        }
+        org.mockito.Mockito.doAnswer { invocation ->
+            val listener = invocation.getArgument<com.mparticle.internal.KitsLoadedListener>(0)
+            if (loaded) {
+                listener.onKitsLoaded()
+            } else {
+                listeners.add(listener)
+            }
+            null
+        }.`when`(wrapper).addKitsLoadedListener(any())
+
+        val queuedRokt = Rokt(wrapper)
+        queuedRokt.scheduleTimeout = scheduler.schedule
+        return WrapperFixture(
+            rokt = queuedRokt,
+            wrapper = wrapper,
+            completeKitLoad = {
+                loaded = true
+                val copy = ArrayList(listeners)
+                listeners.clear()
+                copy.forEach { it.onKitsLoaded() }
+            },
+        )
+    }
+
+    @Test
+    fun testSelectPlacements_beforeKitsLoaded_queuesWithSnapshottedInputsAndForwardsOnLoad() {
+        val scheduler = FakeTimeoutScheduler()
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+        val queuedRokt = fixture.rokt
+        queuedRokt.elapsedTimeMs = { 1_000L }
+        val internal = org.mockito.Mockito.mock(MParticle.Internal::class.java)
+        val appStateManager = org.mockito.Mockito.mock(AppStateManager::class.java)
+        `when`(mParticle.Internal()).thenReturn(internal)
+        `when`(internal.appStateManager).thenReturn(appStateManager)
+        `when`(appStateManager.getOrCreateScreenViewIdForPlacement()).thenReturn("sv-cold-start")
+
+        var observedSnapshot: ScreenViewIdSnapshot? = null
+        var dispatchedAttributes: Map<String, String>? = null
+        org.mockito.Mockito.doAnswer { invocation ->
+            observedSnapshot = RoktKit.currentCapturedScreenViewId()
+            @Suppress("UNCHECKED_CAST")
+            dispatchedAttributes = invocation.getArgument<Map<String, String>>(1)
+            null
+        }.`when`(roktListener).selectPlacements(any(), any(), any(), any(), any(), any(), any())
+
+        val attributes = mutableMapOf("email" to "a@example.com")
+        queuedRokt.selectPlacements(identifier = "coldStartView", attributes = attributes)
+        attributes["email"] = "mutated@example.com"
+        `when`(appStateManager.getOrCreateScreenViewIdForPlacement()).thenReturn("sv-later")
+
+        verify(roktListener, never()).selectPlacements(any(), any(), any(), any(), any(), any(), any())
+        assertEquals(1, scheduler.entries.size)
+        assertEquals(COLD_START_TIMEOUT_MS, scheduler.entries[0].delayMs)
+
+        fixture.completeKitLoad()
+
+        assertTrue(scheduler.entries[0].cancelled)
+        verify(roktListener).selectPlacements(eq("coldStartView"), any(), any(), any(), any(), any(), any())
+        assertEquals("a@example.com", dispatchedAttributes?.get("email"))
+        assertEquals("sv-cold-start", observedSnapshot?.value)
+    }
+
+    @Test
+    fun testSelectPlacements_beforeKitsLoaded_whenTimeoutExpires_dropsCallAndDoesNotForwardLater() {
+        val scheduler = FakeTimeoutScheduler()
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+
+        fixture.rokt.selectPlacements(identifier = "coldStartView", attributes = mapOf("k" to "v"))
+        scheduler.fireAll()
+        fixture.completeKitLoad()
+
+        verify(roktListener, never()).selectPlacements(any(), any(), any(), any(), any(), any(), any())
+    }
+
+    @Test
+    fun testSelectPlacements_beforeKitsLoaded_whenKitsLoadWithoutRokt_doesNotForward() {
+        val scheduler = FakeTimeoutScheduler()
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = false,
+            scheduler = scheduler,
+        )
+
+        fixture.rokt.selectPlacements(identifier = "coldStartView", attributes = emptyMap())
+        fixture.completeKitLoad()
+
+        assertTrue(scheduler.entries[0].cancelled)
+        verify(roktListener, never()).selectPlacements(any(), any(), any(), any(), any(), any(), any())
+    }
+
+    @Test
+    fun testSelectPlacements_whenKitsAlreadyLoadedAndRoktMissing_doesNotQueue() {
+        val scheduler = FakeTimeoutScheduler()
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = true,
+            roktActiveAfterLoad = false,
+            scheduler = scheduler,
+        )
+
+        fixture.rokt.selectPlacements(identifier = "missingView", attributes = emptyMap())
+
+        assertTrue(scheduler.entries.isEmpty())
+        verify(roktListener, never()).selectPlacements(any(), any(), any(), any(), any(), any(), any())
+    }
+
+    @Test
+    fun testSelectPlacements_beforeKitsLoaded_whenClearSessionCalled_cancelsQueuedCall() {
+        val scheduler = FakeTimeoutScheduler()
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+
+        fixture.rokt.selectPlacements(identifier = "coldStartView", attributes = mapOf("k" to "v"))
+        fixture.rokt.clearSession()
+        fixture.completeKitLoad()
+
+        assertTrue(scheduler.entries[0].cancelled)
+        verify(roktListener, never()).selectPlacements(any(), any(), any(), any(), any(), any(), any())
+    }
+
+    @Test
+    fun testSelectShoppableAds_beforeKitsLoaded_queuesAndForwardsOnLoad() {
+        val scheduler = FakeTimeoutScheduler()
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+
+        fixture.rokt.selectShoppableAds(identifier = "shoppableCold", attributes = mapOf("k" to "v"))
+        verify(roktListener, never()).selectShoppableAds(any(), any(), any(), any())
+
+        fixture.completeKitLoad()
+
+        assertTrue(scheduler.entries[0].cancelled)
+        verify(roktListener).selectShoppableAds(eq("shoppableCold"), any(), any(), isNull())
+    }
+
+    @Test
+    fun testEvents_beforeKitsLoaded_waitsAndEmitsOnceKitsLoad() = runTest {
+        val scheduler = FakeTimeoutScheduler()
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+        `when`(roktListener.events("coldEvents")).thenReturn(flowOf(RoktEvent.ShowLoadingIndicator))
+
+        val collected = mutableListOf<RoktEvent>()
+        val job = launch {
+            fixture.rokt.events("coldEvents").collect { collected.add(it) }
+        }
+        runCurrent()
+        assertTrue(collected.isEmpty())
+
+        fixture.completeKitLoad()
+        job.join()
+
+        assertEquals(listOf<RoktEvent>(RoktEvent.ShowLoadingIndicator), collected)
+    }
+
+    @Test
+    fun testEvents_beforeKitsLoaded_timesOutCleanly() = runTest {
+        val scheduler = FakeTimeoutScheduler()
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+        fixture.rokt.coldStartTimeoutMs = 50L
+
+        val collected = fixture.rokt.events("coldEvents").toList()
+
+        assertTrue(collected.isEmpty())
+    }
+
+    @Test
+    fun testColdStartDefaultTimeout_isThreeSeconds() {
+        assertEquals(3_000L, COLD_START_TIMEOUT_MS)
+    }
+
+    @Test
+    fun testSelectPlacements_beforeKitsLoaded_timesOutEmitsPlacementFailureOnceOnEvents() = runTest {
+        val scheduler = FakeTimeoutScheduler()
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+        fixture.rokt.elapsedTimeMs = { 1_000L }
+
+        fixture.rokt.selectPlacements(identifier = "coldTimeout", attributes = emptyMap())
+        assertEquals(3_000L, scheduler.entries[0].delayMs)
+        scheduler.entries[0].runnable.run()
+
+        val collected = fixture.rokt.events("coldTimeout").toList()
+        assertEquals(listOf<RoktEvent>(RoktEvent.PlacementFailure("coldTimeout")), collected)
+    }
+
+    @Test
+    fun testSelectPlacements_beforeKitsLoaded_activityChanged_dropsAndEmitsPlacementFailure() = runTest {
+        val scheduler = FakeTimeoutScheduler()
+        val activityA = org.mockito.Mockito.mock(Activity::class.java)
+        val activityB = org.mockito.Mockito.mock(Activity::class.java)
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+        `when`(fixture.wrapper.getCurrentActivity()).thenReturn(WeakReference(activityA))
+
+        fixture.rokt.selectPlacements(identifier = "pageChanged", attributes = emptyMap())
+        `when`(fixture.wrapper.getCurrentActivity()).thenReturn(WeakReference(activityB))
+        `when`(roktListener.events("pageChanged")).thenReturn(flowOf())
+        fixture.completeKitLoad()
+
+        verify(roktListener, never()).selectPlacements(any(), any(), any(), any(), any(), any(), any())
+        val collected = fixture.rokt.events("pageChanged").toList()
+        assertEquals(listOf<RoktEvent>(RoktEvent.PlacementFailure("pageChanged")), collected)
+    }
+
+    @Test
+    fun testSelectPlacements_beforeKitsLoaded_unknownActivity_keepsAndForwardsOnLoad() {
+        val scheduler = FakeTimeoutScheduler()
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+        `when`(fixture.wrapper.getCurrentActivity()).thenReturn(null)
+
+        fixture.rokt.selectPlacements(identifier = "unknownPage", attributes = mapOf("k" to "v"))
+        fixture.completeKitLoad()
+
+        verify(roktListener).selectPlacements(eq("unknownPage"), any(), any(), any(), any(), any(), any())
+    }
+
+    @Test
+    fun testSelectPlacements_twoCallsWhileHeld_onlyFirstRunsAndSecondEmitsPlacementFailure() = runTest {
+        val scheduler = FakeTimeoutScheduler()
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+
+        fixture.rokt.selectPlacements(identifier = "firstHeld", attributes = emptyMap())
+        fixture.rokt.selectPlacements(identifier = "secondHeld", attributes = emptyMap())
+        `when`(roktListener.events("secondHeld")).thenReturn(flowOf())
+        fixture.completeKitLoad()
+
+        verify(roktListener).selectPlacements(eq("firstHeld"), any(), any(), any(), any(), any(), any())
+        verify(roktListener, never()).selectPlacements(eq("secondHeld"), any(), any(), any(), any(), any(), any())
+        val secondEvents = fixture.rokt.events("secondHeld").toList()
+        assertEquals(listOf<RoktEvent>(RoktEvent.PlacementFailure("secondHeld")), secondEvents)
+    }
+
+    @Test
+    fun testSelectPlacements_twoCallsSameIdentifierWhileHeld_onlyFirstRunsAndNoFalseFailure() = runTest {
+        val scheduler = FakeTimeoutScheduler()
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+
+        fixture.rokt.selectPlacements(identifier = "dupSame", attributes = emptyMap())
+        fixture.rokt.selectPlacements(identifier = "dupSame", attributes = emptyMap())
+        `when`(roktListener.events("dupSame")).thenReturn(flowOf(RoktEvent.ShowLoadingIndicator))
+        fixture.completeKitLoad()
+
+        verify(roktListener, org.mockito.Mockito.times(1))
+            .selectPlacements(eq("dupSame"), any(), any(), any(), any(), any(), any())
+        val events = fixture.rokt.events("dupSame").toList()
+        assertEquals(listOf<RoktEvent>(RoktEvent.ShowLoadingIndicator), events)
+    }
+
+    @Test
+    fun testSelectPlacements_beforeKitsLoaded_setSessionCalled_dropsAndEmitsPlacementFailure() = runTest {
+        val scheduler = FakeTimeoutScheduler()
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+
+        fixture.rokt.selectPlacements(identifier = "sessionChanged", attributes = emptyMap())
+        fixture.rokt.setSession(com.mparticle.rokt.RoktSession("sid", "stoken"))
+        `when`(roktListener.events("sessionChanged")).thenReturn(flowOf())
+        fixture.completeKitLoad()
+
+        verify(roktListener, never()).selectPlacements(any(), any(), any(), any(), any(), any(), any())
+        val events = fixture.rokt.events("sessionChanged").toList()
+        assertEquals(listOf<RoktEvent>(RoktEvent.PlacementFailure("sessionChanged")), events)
+    }
+
+    @Test
+    fun testSelectPlacements_beforeKitsLoaded_firstIdentifyFromNull_keepsAndForwardsOnLoad() {
+        val scheduler = FakeTimeoutScheduler()
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+        val identity = org.mockito.Mockito.mock(com.mparticle.identity.IdentityApi::class.java)
+        val firstUser = org.mockito.Mockito.mock(com.mparticle.identity.MParticleUser::class.java)
+        `when`(mParticle.Identity()).thenReturn(identity)
+        `when`(identity.currentUser).thenReturn(null)
+        `when`(firstUser.id).thenReturn(42L)
+
+        fixture.rokt.selectPlacements(identifier = "firstInstall", attributes = emptyMap())
+        `when`(identity.currentUser).thenReturn(firstUser)
+        fixture.completeKitLoad()
+
+        verify(roktListener).selectPlacements(eq("firstInstall"), any(), any(), any(), any(), any(), any())
+    }
+
+    @Test
+    fun testSelectPlacements_beforeKitsLoaded_userIdChanged_dropsAndEmitsPlacementFailure() = runTest {
+        val scheduler = FakeTimeoutScheduler()
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+        val identity = org.mockito.Mockito.mock(com.mparticle.identity.IdentityApi::class.java)
+        val userA = org.mockito.Mockito.mock(com.mparticle.identity.MParticleUser::class.java)
+        val userB = org.mockito.Mockito.mock(com.mparticle.identity.MParticleUser::class.java)
+        `when`(mParticle.Identity()).thenReturn(identity)
+        `when`(userA.id).thenReturn(1L)
+        `when`(userB.id).thenReturn(2L)
+        `when`(identity.currentUser).thenReturn(userA)
+
+        fixture.rokt.selectPlacements(identifier = "userChanged", attributes = emptyMap())
+        `when`(identity.currentUser).thenReturn(userB)
+        `when`(roktListener.events("userChanged")).thenReturn(flowOf())
+        fixture.completeKitLoad()
+
+        verify(roktListener, never()).selectPlacements(any(), any(), any(), any(), any(), any(), any())
+        val events = fixture.rokt.events("userChanged").toList()
+        assertEquals(listOf<RoktEvent>(RoktEvent.PlacementFailure("userChanged")), events)
+    }
+
+    @Test
+    fun testEvents_timesOutBeforeLateSelectPlacements_dropsHeldPlacementAndDoesNotReplay() = runTest {
+        val scheduler = FakeTimeoutScheduler()
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+        fixture.rokt.coldStartTimeoutMs = 50L
+
+        val collected = mutableListOf<RoktEvent>()
+        val job = launch {
+            fixture.rokt.events("earlyEvents").collect { collected.add(it) }
+        }
+        runCurrent()
+        fixture.rokt.selectPlacements(identifier = "earlyEvents", attributes = emptyMap())
+        job.join()
+        fixture.completeKitLoad()
+
+        assertTrue(scheduler.entries[0].cancelled)
+        verify(roktListener, never()).selectPlacements(any(), any(), any(), any(), any(), any(), any())
+        assertEquals(listOf<RoktEvent>(RoktEvent.PlacementFailure("earlyEvents")), collected)
+    }
+
+    @Test
+    fun testEvents_waitsUntilHeldPlacementDeadline_andForwardsWhenKitLoadsInTime() = runTest {
+        val scheduler = FakeTimeoutScheduler()
+        var nowMs = 1_000L
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+        fixture.rokt.coldStartTimeoutMs = 50L
+        fixture.rokt.elapsedTimeMs = { nowMs }
+        `when`(roktListener.events("extendedEvents")).thenReturn(flowOf(RoktEvent.ShowLoadingIndicator))
+
+        val collected = mutableListOf<RoktEvent>()
+        val job = launch {
+            fixture.rokt.events("extendedEvents").collect { collected.add(it) }
+        }
+        runCurrent()
+        nowMs = 1_025L
+        fixture.rokt.selectPlacements(identifier = "extendedEvents", attributes = emptyMap())
+        nowMs = 1_050L
+        advanceTimeBy(50L)
+        runCurrent()
+
+        assertTrue(job.isActive)
+        assertFalse(scheduler.entries[0].cancelled)
+        assertTrue(collected.isEmpty())
+
+        fixture.completeKitLoad()
+        job.join()
+
+        verify(roktListener).selectPlacements(eq("extendedEvents"), any(), any(), any(), any(), any(), any())
+        assertEquals(listOf<RoktEvent>(RoktEvent.ShowLoadingIndicator), collected)
+    }
+
+    @Test
+    fun testOnKitsLoaded_whenReplayThrows_emitsPlacementFailureAndReleasesWaiters() = runTest {
+        val scheduler = FakeTimeoutScheduler()
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+        org.mockito.Mockito.doThrow(IllegalStateException("boom"))
+            .`when`(roktListener).selectPlacements(any(), any(), any(), any(), any(), any(), any())
+        `when`(roktListener.events("throwingReplay")).thenReturn(flowOf())
+
+        val collected = mutableListOf<RoktEvent>()
+        val job = launch {
+            fixture.rokt.events("throwingReplay").collect { collected.add(it) }
+        }
+        runCurrent()
+        fixture.rokt.selectPlacements(identifier = "throwingReplay", attributes = emptyMap())
+        fixture.completeKitLoad()
+        job.join()
+
+        assertEquals(listOf<RoktEvent>(RoktEvent.PlacementFailure("throwingReplay")), collected)
+    }
+
+    @Test
+    fun testSelectPlacements_beforeKitsLoaded_activityPaused_keepsAndForwardsOnLoad() {
+        val scheduler = FakeTimeoutScheduler()
+        val activityA = org.mockito.Mockito.mock(Activity::class.java)
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+        `when`(fixture.wrapper.getCurrentActivity()).thenReturn(WeakReference(activityA))
+
+        fixture.rokt.selectPlacements(identifier = "pausedPage", attributes = emptyMap())
+        `when`(fixture.wrapper.getCurrentActivity()).thenReturn(null)
+        fixture.completeKitLoad()
+
+        verify(roktListener).selectPlacements(eq("pausedPage"), any(), any(), any(), any(), any(), any())
+    }
+
+    @Test
+    fun testSelectPlacements_beforeKitsLoaded_activityFinishing_dropsAndEmitsPlacementFailure() = runTest {
+        val scheduler = FakeTimeoutScheduler()
+        val activityA = org.mockito.Mockito.mock(Activity::class.java)
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+        `when`(fixture.wrapper.getCurrentActivity()).thenReturn(WeakReference(activityA))
+
+        fixture.rokt.selectPlacements(identifier = "finishingPage", attributes = emptyMap())
+        `when`(activityA.isFinishing).thenReturn(true)
+        `when`(fixture.wrapper.getCurrentActivity()).thenReturn(null)
+        `when`(roktListener.events("finishingPage")).thenReturn(flowOf())
+        fixture.completeKitLoad()
+
+        verify(roktListener, never()).selectPlacements(any(), any(), any(), any(), any(), any(), any())
+        val collected = fixture.rokt.events("finishingPage").toList()
+        assertEquals(listOf<RoktEvent>(RoktEvent.PlacementFailure("finishingPage")), collected)
+    }
+
+    @Test
+    fun testSelectPlacements_beforeKitsLoaded_staleBufferedFailureExpiresAfterTimeout() = runTest {
+        val scheduler = FakeTimeoutScheduler()
+        var nowMs = 1_000L
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+        fixture.rokt.coldStartTimeoutMs = 3_000L
+        fixture.rokt.elapsedTimeMs = { nowMs }
+        `when`(roktListener.events("staleFailure")).thenReturn(flowOf(RoktEvent.ShowLoadingIndicator))
+
+        fixture.rokt.selectPlacements(identifier = "staleFailure", attributes = emptyMap())
+        scheduler.entries[0].runnable.run()
+        fixture.completeKitLoad()
+        nowMs = 4_000L
+
+        val collected = fixture.rokt.events("staleFailure").toList()
+        assertEquals(listOf<RoktEvent>(RoktEvent.ShowLoadingIndicator), collected)
+    }
+
+    @Test
+    fun testEvents_beforeKitsLoaded_kitsLoadWithoutRokt_withNoPlacementCall_emitsNothing() = runTest {
+        val scheduler = FakeTimeoutScheduler()
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = false,
+            scheduler = scheduler,
+        )
+
+        val collected = mutableListOf<RoktEvent>()
+        val job = launch {
+            fixture.rokt.events("missingKit").collect { collected.add(it) }
+        }
+        runCurrent()
+        fixture.completeKitLoad()
+        runCurrent()
+        assertTrue(job.isCompleted)
+
+        assertTrue(collected.isEmpty())
+    }
+
+    @Test
+    fun testEvents_beforeKitsLoaded_kitsLoadWithoutRokt_withHeldPlacement_emitsPlacementFailureOnce() = runTest {
+        val scheduler = FakeTimeoutScheduler()
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = false,
+            scheduler = scheduler,
+        )
+
+        val collected = mutableListOf<RoktEvent>()
+        val job = launch {
+            fixture.rokt.events("missingKit").collect { collected.add(it) }
+        }
+        runCurrent()
+        fixture.rokt.selectPlacements(identifier = "missingKit", attributes = emptyMap())
+        fixture.completeKitLoad()
+        job.join()
+
+        assertEquals(listOf<RoktEvent>(RoktEvent.PlacementFailure("missingKit")), collected)
+    }
+
+    @Test
+    fun testEvents_beforeKitsLoaded_countsTimeoutFromEventsCallTime() = runTest {
+        val scheduler = FakeTimeoutScheduler()
+        var nowMs = 1_000L
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+        fixture.rokt.coldStartTimeoutMs = 3_000L
+        fixture.rokt.elapsedTimeMs = { nowMs }
+
+        val flow = fixture.rokt.events("delayedCollect")
+        fixture.rokt.selectPlacements(identifier = "delayedCollect", attributes = emptyMap())
+        nowMs = 4_500L
+        val collected = flow.toList()
+        assertTrue(scheduler.entries[0].cancelled)
+        fixture.completeKitLoad()
+
+        verify(roktListener, never()).selectPlacements(any(), any(), any(), any(), any(), any(), any())
+        assertEquals(listOf<RoktEvent>(RoktEvent.PlacementFailure("delayedCollect")), collected)
+    }
+
+    @Test
+    fun testEvents_expiredFlowDoesNotCancelFreshPlacementWithSameIdentifier() = runTest {
+        val scheduler = FakeTimeoutScheduler()
+        var nowMs = 1_000L
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+        fixture.rokt.coldStartTimeoutMs = 3_000L
+        fixture.rokt.elapsedTimeMs = { nowMs }
+
+        val staleFlow = fixture.rokt.events("reusedId")
+        nowMs = 5_000L
+        fixture.rokt.selectPlacements(identifier = "reusedId", attributes = emptyMap())
+        val collected = staleFlow.toList()
+
+        assertTrue(collected.isEmpty())
+        assertFalse(scheduler.entries[0].cancelled)
+        fixture.completeKitLoad()
+        verify(roktListener).selectPlacements(eq("reusedId"), any(), any(), any(), any(), any(), any())
+    }
+
+    @Test
+    fun testSelectPlacements_activityPausedBeforeNextActivityCreates_replacesHeldCall() = runTest {
+        val scheduler = FakeTimeoutScheduler()
+        val activityA = org.mockito.Mockito.mock(Activity::class.java)
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+        `when`(fixture.wrapper.getCurrentActivity()).thenReturn(WeakReference(activityA))
+
+        fixture.rokt.selectPlacements(identifier = "fromA", attributes = emptyMap())
+        `when`(fixture.wrapper.getCurrentActivity()).thenReturn(null)
+        fixture.rokt.selectPlacements(identifier = "fromB", attributes = emptyMap())
+        `when`(roktListener.events("fromA")).thenReturn(flowOf())
+        fixture.completeKitLoad()
+
+        verify(roktListener, never()).selectPlacements(eq("fromA"), any(), any(), any(), any(), any(), any())
+        verify(roktListener).selectPlacements(eq("fromB"), any(), any(), any(), any(), any(), any())
+        assertEquals(listOf<RoktEvent>(RoktEvent.PlacementFailure("fromA")), fixture.rokt.events("fromA").toList())
+    }
+
+    @Test
+    fun testBufferedFailures_expireIndividuallyByTimestamp() = runTest {
+        val scheduler = FakeTimeoutScheduler()
+        var nowMs = 1_000L
+        val fixture = newWrapperBackedRokt(
+            kitsLoaded = false,
+            roktActiveAfterLoad = true,
+            scheduler = scheduler,
+        )
+        fixture.rokt.coldStartTimeoutMs = 3_000L
+        fixture.rokt.elapsedTimeMs = { nowMs }
+        `when`(roktListener.events("mixedAge")).thenReturn(flowOf())
+
+        fixture.rokt.selectPlacements(identifier = "mixedAge", attributes = emptyMap())
+        scheduler.entries[0].runnable.run()
+        nowMs = 3_000L
+        fixture.rokt.selectPlacements(identifier = "mixedAge", attributes = emptyMap())
+        scheduler.entries[1].runnable.run()
+        nowMs = 4_500L
+        fixture.completeKitLoad()
+
+        val collected = fixture.rokt.events("mixedAge").toList()
+        assertEquals(listOf<RoktEvent>(RoktEvent.PlacementFailure("mixedAge")), collected)
+    }
+
+    @Test
+    fun testColdStartDefaultTimeout_hasNoPublicCompanion() {
+        assertFalse(Rokt::class.java.declaredClasses.any { it.simpleName == "Companion" })
     }
 }

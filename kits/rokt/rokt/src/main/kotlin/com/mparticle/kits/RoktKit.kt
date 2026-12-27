@@ -648,7 +648,7 @@ class RoktKit :
             return false
         }
         val sessionStarted = coreSessionStartGeneration.get() != snapshot.coreSessionStartGeneration
-        if (sessionStarted) {
+        if (sessionStarted && (snapshot.sessionUuid == null || snapshot.sessionUuid != liveSessionUuid)) {
             if (snapshot.sessionUuid != null) {
                 return false
             }

@@ -1,8 +1,12 @@
 package com.mparticle.kits
 
+import android.app.Activity
 import android.graphics.Typeface
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.RestrictTo
 import com.mparticle.MParticle
+import com.mparticle.internal.KitFrameworkWrapper
 import com.mparticle.internal.KitManager
 import com.mparticle.internal.Logger
 import com.mparticle.rokt.RoktSession
@@ -11,13 +15,106 @@ import com.rokt.roktsdk.RoktConfig
 import com.rokt.roktsdk.RoktEvent
 import com.rokt.roktsdk.payment.PaymentExtension
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import java.lang.ref.WeakReference
+import kotlin.coroutines.resume
+
+internal const val COLD_START_TIMEOUT_MS = 3_000L
+private const val MAX_BUFFERED_PLACEMENT_FAILURES = 16
+private const val KIT_NOT_AVAILABLE_WARNING =
+    "Rokt Kit is not available. Make sure the Rokt Kit is included in your app."
+
+private fun defaultScheduleTimeout(timeoutMs: Long, runnable: Runnable): () -> Unit {
+    val looper = Looper.getMainLooper() ?: return {}
+    val handler = Handler(looper)
+    handler.postDelayed(runnable, timeoutMs)
+    return { handler.removeCallbacks(runnable) }
+}
 
 /**
  * Public facade for interacting with the Rokt Kit through mParticle.
  */
 class Rokt internal constructor(private val mKitManager: KitManager) {
+    private val kitFrameworkWrapper: KitFrameworkWrapper? = mKitManager as? KitFrameworkWrapper
+    private val pendingLock = Any()
+    private var pendingPlacementCall: PendingPlacementCall? = null
+    private var pendingClearSession = false
+    private val pendingEventWaiters = mutableListOf<EventWaiter>()
+    private val undeliveredFailures = LinkedHashMap<String, ArrayDeque<Long>>()
+    private var kitsLoadedListenerRegistered = false
+
+    internal var coldStartTimeoutMs: Long = COLD_START_TIMEOUT_MS
+    internal var scheduleTimeout: (Long, Runnable) -> (() -> Unit) = ::defaultScheduleTimeout
+    internal var elapsedTimeMs: () -> Long = { System.nanoTime() / 1_000_000L }
+
+    private class EventWaiter(val identifier: String, val deadlineMs: Long) {
+        var pendingFailures = 0
+        var onKitsLoaded: (() -> Unit)? = null
+    }
+
+    private sealed class PendingPlacementCall(
+        val identifier: String,
+        val attributes: Map<String, String>,
+        val config: RoktConfig?,
+        val capturedScreenViewId: ScreenViewIdSnapshot,
+        val capturedUserId: Long?,
+        val callStartMs: Long,
+        val hadCapturedActivity: Boolean,
+        val capturedActivity: WeakReference<Activity>?,
+    ) {
+        var finished = false
+        var failureAlreadyEmitted = false
+        var cancelTimeout: (() -> Unit)? = null
+
+        class SelectPlacements(
+            identifier: String,
+            attributes: Map<String, String>,
+            val embeddedViews: Map<String, WeakReference<RoktEmbeddedView>>?,
+            val fontTypefaces: Map<String, WeakReference<Typeface>>?,
+            config: RoktConfig?,
+            val options: PlacementOptions,
+            capturedScreenViewId: ScreenViewIdSnapshot,
+            val routeKey: String?,
+            capturedUserId: Long?,
+            callStartMs: Long,
+            hadCapturedActivity: Boolean,
+            capturedActivity: WeakReference<Activity>?,
+        ) : PendingPlacementCall(
+            identifier,
+            attributes,
+            config,
+            capturedScreenViewId,
+            capturedUserId,
+            callStartMs,
+            hadCapturedActivity,
+            capturedActivity,
+        )
+
+        class SelectShoppableAds(
+            identifier: String,
+            attributes: Map<String, String>,
+            config: RoktConfig?,
+            capturedScreenViewId: ScreenViewIdSnapshot,
+            capturedUserId: Long?,
+            callStartMs: Long,
+            hadCapturedActivity: Boolean,
+            capturedActivity: WeakReference<Activity>?,
+        ) : PendingPlacementCall(
+            identifier,
+            attributes,
+            config,
+            capturedScreenViewId,
+            capturedUserId,
+            callStartMs,
+            hadCapturedActivity,
+            capturedActivity,
+        )
+    }
+
     /**
      * Display a Rokt placement with the specified parameters.
      *
@@ -75,9 +172,10 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
         MParticle.logRoktApiUsage("SELECT_PLACEMENTS")
         if (isEnabled()) {
             val resolved = resolveRoktKit()
+            val attributesCopy = HashMap(attributes)
+            val options = buildPlacementOptions()
             if (resolved != null) {
                 val (kitIntegration, roktListener) = resolved
-                val attributesCopy = HashMap(attributes)
                 val capturedScreenViewId = captureScreenViewId(attributesCopy, kitIntegration.configuration, routeKey)
                 RoktKitRequestHelper.selectPlacements(
                     kitIntegration = kitIntegration,
@@ -87,11 +185,36 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
                     placeHolders = embeddedViews,
                     fontTypefaces = fontTypefaces,
                     config = config,
-                    options = buildPlacementOptions(),
+                    options = options,
                     capturedScreenViewId = capturedScreenViewId,
                 )
             } else {
-                Logger.warning("Rokt Kit is not available. Make sure the Rokt Kit is included in your app.")
+                val wrapper = kitFrameworkWrapper
+                if (wrapper != null && !wrapper.kitsLoaded) {
+                    val callStartMs = elapsedTimeMs()
+                    val capturedScreenViewId = captureScreenViewId(attributesCopy, null, routeKey)
+                    val capturedUserId = currentUserIdOrNull()
+                    val capturedActivity = captureCurrentActivity()
+                    enqueuePlacementCall(
+                        wrapper = wrapper,
+                        pending = PendingPlacementCall.SelectPlacements(
+                            identifier = identifier,
+                            attributes = attributesCopy,
+                            embeddedViews = embeddedViews?.let { HashMap(it) },
+                            fontTypefaces = fontTypefaces?.let { HashMap(it) },
+                            config = config,
+                            options = options,
+                            capturedScreenViewId = capturedScreenViewId,
+                            routeKey = routeKey,
+                            capturedUserId = capturedUserId,
+                            callStartMs = callStartMs,
+                            hadCapturedActivity = capturedActivity != null,
+                            capturedActivity = capturedActivity,
+                        ),
+                    )
+                } else {
+                    Logger.warning(KIT_NOT_AVAILABLE_WARNING)
+                }
             }
         }
     }
@@ -104,10 +227,66 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
      */
     fun events(identifier: String): Flow<RoktEvent> {
         MParticle.logRoktApiUsage("ROKT_EVENTS")
-        return if (isEnabled()) {
-            resolveRoktKit()?.second?.events(identifier) ?: flowOf()
-        } else {
-            flowOf()
+        if (!isEnabled()) {
+            return flowOf()
+        }
+        val callStartMs = elapsedTimeMs()
+        resolveRoktKit()?.let { resolved ->
+            if (!hasUndeliveredFailures(identifier)) {
+                return resolved.second.events(identifier)
+            }
+            return flow {
+                repeat(drainUndeliveredFailures(identifier)) {
+                    emit(RoktEvent.PlacementFailure(identifier))
+                }
+                emitAll(resolved.second.events(identifier))
+            }
+        }
+        val wrapper = kitFrameworkWrapper ?: return flow {
+            repeat(drainUndeliveredFailures(identifier)) {
+                emit(RoktEvent.PlacementFailure(identifier))
+            }
+        }
+        if (wrapper.kitsLoaded) {
+            return flow {
+                repeat(drainUndeliveredFailures(identifier)) {
+                    emit(RoktEvent.PlacementFailure(identifier))
+                }
+            }
+        }
+        return flow {
+            val waiter = EventWaiter(identifier, callStartMs + coldStartTimeoutMs)
+            val initialBuffered = drainUndeliveredFailures(identifier)
+            repeat(initialBuffered) {
+                emit(RoktEvent.PlacementFailure(identifier))
+            }
+            val postEmitBuffered = synchronized(pendingLock) {
+                val count = drainUndeliveredFailuresLocked(identifier)
+                pendingEventWaiters.add(waiter)
+                count
+            }
+            try {
+                repeat(postEmitBuffered) {
+                    emit(RoktEvent.PlacementFailure(identifier))
+                }
+                val remainingMs = (coldStartTimeoutMs - (elapsedTimeMs() - callStartMs)).coerceAtLeast(0L)
+                val resolved = awaitRoktKitLoaded(wrapper, waiter, remainingMs)
+                val failureCount = synchronized(pendingLock) {
+                    val count = waiter.pendingFailures
+                    waiter.pendingFailures = 0
+                    count
+                }
+                repeat(failureCount) {
+                    emit(RoktEvent.PlacementFailure(identifier))
+                }
+                if (resolved != null) {
+                    emitAll(resolved.second.events(identifier))
+                }
+            } finally {
+                synchronized(pendingLock) {
+                    pendingEventWaiters.remove(waiter)
+                }
+            }
         }
     }
 
@@ -150,9 +329,9 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
         MParticle.logRoktApiUsage("SELECT_SHOPPABLE_ADS")
         if (isEnabled()) {
             val resolved = resolveRoktKit()
+            val attributesCopy = HashMap(attributes)
             if (resolved != null) {
                 val (kitIntegration, roktListener) = resolved
-                val attributesCopy = HashMap(attributes)
                 val capturedScreenViewId = captureScreenViewId(attributesCopy, kitIntegration.configuration)
                 RoktKitRequestHelper.selectShoppableAds(
                     kitIntegration = kitIntegration,
@@ -163,7 +342,28 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
                     capturedScreenViewId = capturedScreenViewId,
                 )
             } else {
-                Logger.warning("Rokt Kit is not available. Make sure the Rokt Kit is included in your app.")
+                val wrapper = kitFrameworkWrapper
+                if (wrapper != null && !wrapper.kitsLoaded) {
+                    val callStartMs = elapsedTimeMs()
+                    val capturedScreenViewId = captureScreenViewId(attributesCopy, null)
+                    val capturedUserId = currentUserIdOrNull()
+                    val capturedActivity = captureCurrentActivity()
+                    enqueuePlacementCall(
+                        wrapper = wrapper,
+                        pending = PendingPlacementCall.SelectShoppableAds(
+                            identifier = identifier,
+                            attributes = attributesCopy,
+                            config = config,
+                            capturedScreenViewId = capturedScreenViewId,
+                            capturedUserId = capturedUserId,
+                            callStartMs = callStartMs,
+                            hadCapturedActivity = capturedActivity != null,
+                            capturedActivity = capturedActivity,
+                        ),
+                    )
+                } else {
+                    Logger.warning(KIT_NOT_AVAILABLE_WARNING)
+                }
             }
         }
     }
@@ -210,7 +410,16 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
         MParticle.logRoktApiUsage("ROKT_CLEAR_SESSION")
         if (isEnabled()) {
             RoktKit.bumpRoktSessionGeneration()
-            resolveRoktKit()?.second?.clearSession()
+            val resolved = resolveRoktKit()
+            val deferReset = resolved == null
+            cancelPendingPlacementCalls(deferNativeReset = deferReset)
+            if (deferReset) {
+                kitFrameworkWrapper?.takeIf { !it.kitsLoaded }?.let { wrapper ->
+                    ensureKitsLoadedListenerRegistered(wrapper)
+                }
+            } else {
+                resolved?.second?.clearSession()
+            }
         }
     }
 
@@ -307,6 +516,466 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
                 )
             }
         }
+    }
+
+    private fun currentUserIdOrNull(): Long? = try {
+        MParticle.getInstance()?.Identity()?.currentUser?.id
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun captureCurrentActivity(): WeakReference<Activity>? {
+        val active = mKitManager.getCurrentActivity()?.get() ?: return null
+        return WeakReference(active)
+    }
+
+    private fun isCapturedActivityActive(pending: PendingPlacementCall, allowPaused: Boolean): Boolean {
+        if (!pending.hadCapturedActivity) {
+            return true
+        }
+        val captured = pending.capturedActivity?.get() ?: return false
+        if (captured.isFinishing || captured.isDestroyed) {
+            return false
+        }
+        val current = mKitManager.getCurrentActivity()?.get() ?: return allowPaused
+        return current === captured
+    }
+
+    private fun pruneExpiredFailuresLocked(nowMs: Long) {
+        val maxAgeMs = coldStartTimeoutMs
+        val iterator = undeliveredFailures.entries.iterator()
+        while (iterator.hasNext()) {
+            val timestamps = iterator.next().value
+            while (timestamps.isNotEmpty() && nowMs - timestamps.first() >= maxAgeMs) {
+                timestamps.removeFirst()
+            }
+            if (timestamps.isEmpty()) {
+                iterator.remove()
+            }
+        }
+    }
+
+    private fun recordPlacementFailure(identifier: String) {
+        synchronized(pendingLock) {
+            val waiter = pendingEventWaiters.firstOrNull { it.identifier == identifier }
+            if (waiter != null) {
+                waiter.pendingFailures += 1
+                return
+            }
+            val nowMs = elapsedTimeMs()
+            pruneExpiredFailuresLocked(nowMs)
+            val existing = undeliveredFailures[identifier]
+            if (existing != null) {
+                existing.addLast(nowMs)
+                return
+            }
+            if (undeliveredFailures.size >= MAX_BUFFERED_PLACEMENT_FAILURES) {
+                val oldestKey = undeliveredFailures.entries.iterator().next().key
+                undeliveredFailures.remove(oldestKey)
+            }
+            undeliveredFailures[identifier] = ArrayDeque<Long>().apply { addLast(nowMs) }
+        }
+    }
+
+    private fun hasUndeliveredFailures(identifier: String): Boolean = synchronized(pendingLock) {
+        pruneExpiredFailuresLocked(elapsedTimeMs())
+        (undeliveredFailures[identifier]?.size ?: 0) > 0
+    }
+
+    private fun drainUndeliveredFailuresLocked(identifier: String): Int {
+        pruneExpiredFailuresLocked(elapsedTimeMs())
+        return undeliveredFailures.remove(identifier)?.size ?: 0
+    }
+
+    private fun drainUndeliveredFailures(identifier: String): Int = synchronized(pendingLock) {
+        drainUndeliveredFailuresLocked(identifier)
+    }
+
+    private fun enqueuePlacementCall(wrapper: KitFrameworkWrapper, pending: PendingPlacementCall) {
+        val timeoutMs = coldStartTimeoutMs
+        val remainingMs = (timeoutMs - (elapsedTimeMs() - pending.callStartMs)).coerceAtLeast(0L)
+        if (remainingMs <= 0L) {
+            Logger.warning("Cold-start wait budget already expired before queueing placement '${pending.identifier}'.")
+            recordPlacementFailure(pending.identifier)
+            return
+        }
+        var staleDropped: PendingPlacementCall? = null
+        var staleCancel: (() -> Unit)? = null
+        var duplicateDropped = false
+        var duplicateSameIdentifier = false
+        synchronized(pendingLock) {
+            val existing = pendingPlacementCall
+            if (existing != null && !existing.finished) {
+                if (existing.hadCapturedActivity && !isCapturedActivityActive(existing, allowPaused = false)) {
+                    existing.finished = true
+                    existing.failureAlreadyEmitted = true
+                    staleCancel = existing.cancelTimeout
+                    existing.cancelTimeout = null
+                    staleDropped = existing
+                    pendingPlacementCall = pending
+                } else {
+                    duplicateDropped = true
+                    duplicateSameIdentifier = existing.identifier == pending.identifier
+                }
+            } else {
+                pendingPlacementCall = pending
+            }
+        }
+        staleCancel?.invoke()
+        staleDropped?.let { stale ->
+            Logger.warning("Activity changed while waiting for Rokt Kit; dropping placement '${stale.identifier}'.")
+            recordPlacementFailure(stale.identifier)
+        }
+        if (duplicateDropped) {
+            Logger.warning(
+                "Another cold-start placement call is already held; dropping duplicate '${pending.identifier}'.",
+            )
+            if (!duplicateSameIdentifier) {
+                recordPlacementFailure(pending.identifier)
+            }
+            return
+        }
+        val timeoutRunnable = Runnable {
+            val dropped = synchronized(pendingLock) {
+                if (pending.finished) {
+                    false
+                } else {
+                    pending.finished = true
+                    if (pendingPlacementCall === pending) {
+                        pendingPlacementCall = null
+                    }
+                    pending.cancelTimeout = null
+                    val emit = !pending.failureAlreadyEmitted
+                    pending.failureAlreadyEmitted = true
+                    emit
+                }
+            }
+            if (dropped) {
+                Logger.warning(
+                    "Rokt Kit did not load within $timeoutMs ms; dropping placement '${pending.identifier}'.",
+                )
+                recordPlacementFailure(pending.identifier)
+            }
+        }
+        val cancelTimeout = scheduleTimeout(remainingMs, timeoutRunnable)
+        val shouldCancelImmediately = synchronized(pendingLock) {
+            if (pending.finished) {
+                true
+            } else {
+                pending.cancelTimeout = cancelTimeout
+                false
+            }
+        }
+        if (shouldCancelImmediately) {
+            cancelTimeout()
+        }
+        ensureKitsLoadedListenerRegistered(wrapper)
+    }
+
+    private suspend fun awaitRoktKitLoaded(
+        wrapper: KitFrameworkWrapper,
+        waiter: EventWaiter,
+        timeoutMs: Long,
+    ): Pair<KitIntegration, RoktKitBridge>? {
+        if (!isEnabled()) {
+            return null
+        }
+        var waitMs = timeoutMs
+        var extendedFor: PendingPlacementCall? = null
+        while (true) {
+            if (waitMs <= 0L) {
+                val extension = takeHeldPlacementExtension(waiter, extendedFor)
+                if (extension != null) {
+                    extendedFor = extension.first
+                    waitMs = extension.second
+                    continue
+                }
+                Logger.warning("Rokt Kit cold-start wait budget expired before event stream wait.")
+                dropHeldPlacementForTimedOutWaiter(waiter)
+                return null
+            }
+            resolveRoktKit()?.let { return it }
+            if (wrapper.kitsLoaded) {
+                Logger.warning(KIT_NOT_AVAILABLE_WARNING)
+                return null
+            }
+            val loaded = withTimeoutOrNull(waitMs) {
+                suspendCancellableCoroutine { continuation ->
+                    var alreadyLoaded = false
+                    synchronized(pendingLock) {
+                        if (wrapper.kitsLoaded) {
+                            alreadyLoaded = true
+                        } else {
+                            waiter.onKitsLoaded = {
+                                if (continuation.isActive) {
+                                    continuation.resume(Unit)
+                                }
+                            }
+                        }
+                    }
+                    if (alreadyLoaded) {
+                        if (continuation.isActive) {
+                            continuation.resume(Unit)
+                        }
+                        return@suspendCancellableCoroutine
+                    }
+                    continuation.invokeOnCancellation {
+                        synchronized(pendingLock) {
+                            waiter.onKitsLoaded = null
+                        }
+                    }
+                    ensureKitsLoadedListenerRegistered(wrapper)
+                }
+            }
+            if (loaded == null) {
+                val extension = takeHeldPlacementExtension(waiter, extendedFor)
+                if (extension != null) {
+                    extendedFor = extension.first
+                    waitMs = extension.second
+                    continue
+                }
+                Logger.warning("Rokt Kit did not load within $waitMs ms; stopping event stream wait.")
+                dropHeldPlacementForTimedOutWaiter(waiter)
+                return null
+            }
+            if (!isEnabled()) {
+                return null
+            }
+            return resolveRoktKit().also {
+                if (it == null) {
+                    Logger.warning(KIT_NOT_AVAILABLE_WARNING)
+                }
+            }
+        }
+    }
+
+    private fun takeHeldPlacementExtension(
+        waiter: EventWaiter,
+        alreadyExtendedFor: PendingPlacementCall?,
+    ): Pair<PendingPlacementCall, Long>? {
+        val nowMs = elapsedTimeMs()
+        return synchronized(pendingLock) {
+            val held = pendingPlacementCall
+            if (held != null &&
+                held !== alreadyExtendedFor &&
+                !held.finished &&
+                held.identifier == waiter.identifier &&
+                held.callStartMs < waiter.deadlineMs
+            ) {
+                val remainingMs = (held.callStartMs + coldStartTimeoutMs - nowMs).coerceAtLeast(0L)
+                if (remainingMs > 0L) held to remainingMs else null
+            } else {
+                null
+            }
+        }
+    }
+
+    private fun dropHeldPlacementForTimedOutWaiter(waiter: EventWaiter) {
+        var droppedHeldCancel: (() -> Unit)? = null
+        synchronized(pendingLock) {
+            val held = pendingPlacementCall
+            if (held != null &&
+                !held.finished &&
+                held.identifier == waiter.identifier &&
+                held.callStartMs < waiter.deadlineMs
+            ) {
+                held.finished = true
+                pendingPlacementCall = null
+                droppedHeldCancel = held.cancelTimeout
+                held.cancelTimeout = null
+                if (!held.failureAlreadyEmitted) {
+                    held.failureAlreadyEmitted = true
+                    waiter.pendingFailures += 1
+                }
+            }
+        }
+        droppedHeldCancel?.invoke()
+    }
+
+    private fun ensureKitsLoadedListenerRegistered(wrapper: KitFrameworkWrapper) {
+        val shouldRegister = synchronized(pendingLock) {
+            if (kitsLoadedListenerRegistered) {
+                false
+            } else {
+                kitsLoadedListenerRegistered = true
+                true
+            }
+        }
+        if (!shouldRegister) {
+            return
+        }
+        wrapper.addKitsLoadedListener {
+            onKitsLoaded()
+        }
+    }
+
+    private fun onKitsLoaded() {
+        val pending: PendingPlacementCall?
+        val cancel: (() -> Unit)?
+        val waiterCallbacks: List<() -> Unit>
+        val shouldApplyClearSession: Boolean
+        synchronized(pendingLock) {
+            kitsLoadedListenerRegistered = false
+            shouldApplyClearSession = pendingClearSession
+            pending = pendingPlacementCall
+            pendingPlacementCall = null
+            if (pending != null) {
+                pending.finished = true
+                cancel = pending.cancelTimeout
+                pending.cancelTimeout = null
+            } else {
+                cancel = null
+            }
+            waiterCallbacks = pendingEventWaiters.mapNotNull { it.onKitsLoaded }
+            for (waiter in pendingEventWaiters) {
+                waiter.onKitsLoaded = null
+            }
+        }
+        cancel?.invoke()
+        try {
+            val resolved = if (shouldApplyClearSession || pending != null) {
+                resolveRoktKit()
+            } else {
+                null
+            }
+            var deferredResetDelta = 0L
+            if (shouldApplyClearSession && resolved != null) {
+                val preClearGen = RoktKit.currentRoktSessionGeneration()
+                resolved.second.clearSession()
+                deferredResetDelta = RoktKit.currentRoktSessionGeneration() - preClearGen
+                synchronized(pendingLock) {
+                    pendingClearSession = false
+                }
+            }
+            if (pending != null && isEnabled()) {
+                val expired = (elapsedTimeMs() - pending.callStartMs) >= coldStartTimeoutMs
+                val expectedGen = pending.capturedScreenViewId.roktSessionGeneration + deferredResetDelta
+                val sessionChanged = RoktKit.currentRoktSessionGeneration() != expectedGen
+                val capturedUserId = pending.capturedUserId
+                val currentUserId = currentUserIdOrNull()
+                val userChanged =
+                    capturedUserId != null && currentUserId != null && currentUserId != capturedUserId
+                if (resolved == null) {
+                    Logger.warning(KIT_NOT_AVAILABLE_WARNING)
+                    emitPendingFailureOnce(pending)
+                } else if (sessionChanged) {
+                    Logger.warning(
+                        "Session changed while waiting for Rokt Kit; dropping placement '${pending.identifier}'.",
+                    )
+                    emitPendingFailureOnce(pending)
+                } else if (expired) {
+                    Logger.warning(
+                        "Cold-start wait budget expired before replay; dropping placement '${pending.identifier}'.",
+                    )
+                    emitPendingFailureOnce(pending)
+                } else if (userChanged) {
+                    Logger.warning(
+                        "User changed while waiting for Rokt Kit; dropping placement '${pending.identifier}'.",
+                    )
+                    emitPendingFailureOnce(pending)
+                } else if (!isCapturedActivityActive(pending, allowPaused = true)) {
+                    Logger.warning(
+                        "Activity changed while waiting for Rokt Kit; dropping placement '${pending.identifier}'.",
+                    )
+                    emitPendingFailureOnce(pending)
+                } else {
+                    try {
+                        val (kitIntegration, roktListener) = resolved
+                        val routeKey = (pending as? PendingPlacementCall.SelectPlacements)?.routeKey
+                        val capturedScreenViewId = resolveReplayedScreenViewId(
+                            attributes = pending.attributes,
+                            captured = pending.capturedScreenViewId,
+                            kitConfiguration = kitIntegration.configuration,
+                            routeKey = routeKey,
+                        )
+                        when (pending) {
+                            is PendingPlacementCall.SelectPlacements -> {
+                                RoktKitRequestHelper.selectPlacements(
+                                    kitIntegration = kitIntegration,
+                                    roktListener = roktListener,
+                                    viewName = pending.identifier,
+                                    attributes = pending.attributes,
+                                    placeHolders = pending.embeddedViews,
+                                    fontTypefaces = pending.fontTypefaces,
+                                    config = pending.config,
+                                    options = pending.options,
+                                    capturedScreenViewId = capturedScreenViewId,
+                                )
+                            }
+
+                            is PendingPlacementCall.SelectShoppableAds -> {
+                                RoktKitRequestHelper.selectShoppableAds(
+                                    kitIntegration = kitIntegration,
+                                    roktListener = roktListener,
+                                    viewName = pending.identifier,
+                                    attributes = pending.attributes,
+                                    config = pending.config,
+                                    capturedScreenViewId = capturedScreenViewId,
+                                )
+                            }
+                        }
+                    } catch (e: RuntimeException) {
+                        Logger.warning(
+                            "Failed to replay cold-start placement '${pending.identifier}': ${e.message}",
+                        )
+                        emitPendingFailureOnce(pending)
+                    }
+                }
+            }
+        } finally {
+            for (callback in waiterCallbacks) {
+                callback()
+            }
+        }
+    }
+
+    private fun emitPendingFailureOnce(pending: PendingPlacementCall) {
+        val shouldEmit = synchronized(pendingLock) {
+            val emit = !pending.failureAlreadyEmitted
+            pending.failureAlreadyEmitted = true
+            emit
+        }
+        if (shouldEmit) {
+            recordPlacementFailure(pending.identifier)
+        }
+    }
+
+    private fun cancelPendingPlacementCalls(deferNativeReset: Boolean) {
+        val cancel = synchronized(pendingLock) {
+            if (deferNativeReset) {
+                pendingClearSession = true
+            }
+            undeliveredFailures.clear()
+            for (waiter in pendingEventWaiters) {
+                waiter.pendingFailures = 0
+            }
+            val existing = pendingPlacementCall ?: return@synchronized null
+            pendingPlacementCall = null
+            existing.finished = true
+            existing.failureAlreadyEmitted = true
+            val c = existing.cancelTimeout
+            existing.cancelTimeout = null
+            c
+        }
+        cancel?.invoke()
+    }
+
+    private fun resolveReplayedScreenViewId(
+        attributes: Map<String, String>,
+        captured: ScreenViewIdSnapshot,
+        kitConfiguration: KitConfiguration?,
+        routeKey: String?,
+    ): ScreenViewIdSnapshot {
+        if (!RoktKit.isAttributeAllowed(RoktKit.SCREEN_VIEW_ID, kitConfiguration)) {
+            return captured.copy(value = null)
+        }
+        if (hasEffectiveCallerScreenViewId(attributes, kitConfiguration)) {
+            return captured.copy(value = null)
+        }
+        if (captured.value == null && hasEffectiveCallerScreenViewId(attributes, null)) {
+            return captureScreenViewId(attributes, kitConfiguration, routeKey)
+        }
+        return captured
     }
 
     private fun resolveRoktKit(): Pair<KitIntegration, RoktKitBridge>? {

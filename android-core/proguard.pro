@@ -142,6 +142,11 @@
 -keep class com.mparticle.internal.KitManager$* { *; }
 # MParticle.Internal.getKitManager() returns KitFrameworkWrapper across the published AAR boundary.
 -keepnames class com.mparticle.internal.KitFrameworkWrapper
+# Rokt kit checks load state and registers a kits-loaded listener across the published AAR boundary.
+-keep class com.mparticle.internal.KitFrameworkWrapper {
+    public boolean getKitsLoaded();
+    public void addKitsLoadedListener(com.mparticle.internal.KitsLoadedListener);
+}
 -keep class com.mparticle.internal.CoreCallbacks { *; }
 -keep class com.mparticle.internal.CoreCallbacks$KitListener { *; }
 -keep class com.mparticle.internal.ReportingManager { *; }
@@ -171,6 +176,7 @@
 -keep class com.mparticle.internal.Logger { *; }
 -keep class com.mparticle.internal.Logger$* { *; }
 -keep class com.mparticle.internal.KitsLoadedCallback { *; }
+-keep class com.mparticle.internal.KitsLoadedListener { *; }
 -keep class com.mparticle.internal.listeners.InternalListenerManager { *; }
 -keep class com.mparticle.internal.RoktKitApi { *; }
 

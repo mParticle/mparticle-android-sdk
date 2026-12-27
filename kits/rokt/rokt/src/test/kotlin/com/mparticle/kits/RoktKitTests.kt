@@ -3108,6 +3108,101 @@ class RoktKitTests {
     }
 
     @Test
+    fun selectPlacements_whenOnSessionStartReplaysSameSessionUuid_preservesCapturedScreenViewId() {
+        val capturedAttributes = mutableListOf<Map<String, String>>()
+        mockkObject(Rokt)
+        every {
+            Rokt.selectPlacements(
+                any<String>(),
+                capture(capturedAttributes),
+                any(),
+                any(),
+                any(),
+                any(),
+                any(),
+            )
+        } just runs
+
+        try {
+            val instance = MParticle.getInstance()!!
+            stubAppStateManagerScreenViewId("sv-later-screen")
+            val activeSession = mock(com.mparticle.Session::class.java)
+            Mockito.`when`(activeSession.sessionUUID).thenReturn("SESSION-1")
+            Mockito.`when`(instance.currentSession).thenReturn(activeSession)
+
+            // 1. Replayed onSessionStart for the same sessionUUID keeps the captured screen_view_id.
+            val replayedSnapshot = ScreenViewIdSnapshot(
+                value = "sv-origin-replayed",
+                instance = instance,
+                sessionUuid = "SESSION-1",
+                roktSessionGeneration = RoktKit.currentRoktSessionGeneration(),
+            )
+            roktKit.onSessionStart()
+            RoktKit.withCapturedScreenViewId(replayedSnapshot) {
+                roktKit.selectPlacements(
+                    viewName = "checkout_view",
+                    attributes = mapOf("cart_value" to "42.00"),
+                    placeHolders = null,
+                    fontTypefaces = null,
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                    placementOptions = null,
+                )
+            }
+
+            // 2. onSessionStart when live sessionUUID is null still drops the captured screen_view_id.
+            val nullLiveSnapshot = ScreenViewIdSnapshot(
+                value = "sv-origin-null-live",
+                instance = instance,
+                sessionUuid = "SESSION-1",
+                roktSessionGeneration = RoktKit.currentRoktSessionGeneration(),
+            )
+            Mockito.`when`(instance.currentSession).thenReturn(null)
+            roktKit.onSessionStart()
+            RoktKit.withCapturedScreenViewId(nullLiveSnapshot) {
+                roktKit.selectPlacements(
+                    viewName = "checkout_view",
+                    attributes = mapOf("cart_value" to "42.00"),
+                    placeHolders = null,
+                    fontTypefaces = null,
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                    placementOptions = null,
+                )
+            }
+
+            // 3. onSessionEnd followed by onSessionStart with the same sessionUUID still drops the captured ID.
+            Mockito.`when`(instance.currentSession).thenReturn(activeSession)
+            val endedSameUuidSnapshot = ScreenViewIdSnapshot(
+                value = "sv-origin-ended-same-uuid",
+                instance = instance,
+                sessionUuid = "SESSION-1",
+                roktSessionGeneration = RoktKit.currentRoktSessionGeneration(),
+            )
+            roktKit.onSessionEnd()
+            roktKit.onSessionStart()
+            RoktKit.withCapturedScreenViewId(endedSameUuidSnapshot) {
+                roktKit.selectPlacements(
+                    viewName = "checkout_view",
+                    attributes = mapOf("cart_value" to "42.00"),
+                    placeHolders = null,
+                    fontTypefaces = null,
+                    filterUser = selectPlacementsTestUser(),
+                    roktConfig = null,
+                    placementOptions = null,
+                )
+            }
+
+            assertEquals(3, capturedAttributes.size)
+            assertEquals("sv-origin-replayed", capturedAttributes[0]["screen_view_id"])
+            assertFalse(capturedAttributes[1].containsKey("screen_view_id"))
+            assertFalse(capturedAttributes[2].containsKey("screen_view_id"))
+        } finally {
+            unmockkObject(Rokt)
+        }
+    }
+
+    @Test
     fun selectPlacementsAndShoppableAds_duringIdleForegroundSession_preservesOverlayAndNavigatedScreenViewId() {
         val capturedViewNames = mutableListOf<String>()
         val capturedAttributes = mutableListOf<Map<String, String>>()
