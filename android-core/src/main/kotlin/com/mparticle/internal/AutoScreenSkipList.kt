@@ -37,6 +37,7 @@ internal object AutoScreenSkipList {
         "com.adyen.",
         "com.klarna.",
         "androidx.browser.customtabs.",
+        "com.proyecto26.inappbrowser.",
         "com.google.android.gms.auth.",
         "net.openid.appauth.",
         "com.auth0.android.",

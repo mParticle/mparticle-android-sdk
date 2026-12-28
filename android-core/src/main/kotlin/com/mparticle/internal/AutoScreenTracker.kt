@@ -3308,6 +3308,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     autoTrackingActive
                 ) {
                     cancelPendingWrapperMissingRouteWarningLocked()
+                    val skippedWrapperReturn = skippedInterstitialReturnVisit
                     lastPausedActiveVisit = null
                     skippedInterstitialReturnVisit = null
                     val isExcludedNavDestination =
@@ -3448,6 +3449,31 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
                     if (AutoScreenSkipList.isRouteExcluded(activeWrapperRoute.screenName)) {
                         clearAutoBoundVisitLocked(activity)
                         return@synchronized null
+                    }
+                    if (
+                        skippedWrapperReturn != null &&
+                        !skippedWrapperReturn.isBridgeClaim &&
+                        skippedWrapperReturn.activityRef.get() === activity &&
+                        skippedWrapperReturn.sessionId != null &&
+                        skippedWrapperReturn.sessionId == currentActiveSessionId() &&
+                        skippedWrapperReturn.screenViewId == activeWrapperRoute.lastEmittedScreenViewId &&
+                        activeWrapperRoute.lastEmittedRouteKey == activeWrapperRoute.routeKey &&
+                        activeWrapperRoute.lastEmittedScreenName == activeWrapperRoute.screenName &&
+                        !isExcludedNavDestination &&
+                        controllerState !is SingleControllerState.Multiple &&
+                        appStateManager.getBoundScreenViewIdForActivity(activity) == null &&
+                        !appStateManager.isEarlyManualLogRecordedForActivity(activity)
+                    ) {
+                        appStateManager.carryOverConfigChangeScreenViewId(activity, skippedWrapperReturn.screenViewId)
+                        putAutoLoggedVisitLocked(
+                            AutoActivityVisit(
+                                WeakReference(activity),
+                                skippedWrapperReturn.screenViewId,
+                                skippedWrapperReturn.destinationIdentity,
+                                skippedWrapperReturn.screenName,
+                                0,
+                            ),
+                        )
                     }
                     val liveBoundId = appStateManager.getBoundScreenViewIdForActivity(activity)
                     val stillBound = activeWrapperRoute.lastEmittedScreenViewId != null &&
@@ -4578,7 +4604,7 @@ class AutoScreenTracker(context: Context, private val configManager: ConfigManag
             if (!activity.isChangingConfigurations || !autoTrackingActive) {
                 clearPendingConfigChangeForActivityLocked(activity)
             }
-            if (!isActivitySkipped(activity)) {
+            if (!isActivitySkipped(activity) || (hasWrapperHostRouteLocked(activity) && !isWrapperActivityBlockedLocked(activity))) {
                 val logged = getActiveAutoLoggedVisitLocked(activity)
                 val bridgeClaim = if (logged == null && autoTrackingActive) getActiveBridgeClaimLocked(activity) else null
                 val activeSessionId = currentActiveSessionId()

@@ -558,6 +558,31 @@ class AutoScreenTrackingTest {
     }
 
     @Test
+    fun testSkipListSkipsReactNativeInAppBrowserPackageOnly() {
+        val inAppBrowserActivity = Mockito.mock(SampleDetailActivity::class.java)
+        val inAppBrowserComponent = Mockito.mock(ComponentName::class.java)
+        Mockito.`when`(inAppBrowserComponent.className).thenReturn("com.proyecto26.inappbrowser.SampleBrowserActivity")
+        Mockito.`when`(inAppBrowserActivity.componentName).thenReturn(inAppBrowserComponent)
+        assertTrue(AutoScreenSkipList.isSkippedByClassName("com.proyecto26.inappbrowser.SampleBrowserActivity"))
+        assertTrue(AutoScreenSkipList.shouldSkipActivity(inAppBrowserActivity))
+        assertEquals(
+            AutoScreenSkipList.ActivitySkipReason.SDK_OR_SYSTEM_INTERSTITIAL,
+            AutoScreenSkipList.classifyActivitySkip(inAppBrowserActivity),
+        )
+
+        val siblingActivity = Mockito.mock(SampleDetailActivity::class.java)
+        val siblingComponent = Mockito.mock(ComponentName::class.java)
+        Mockito.`when`(siblingComponent.className).thenReturn("com.proyecto26.inappbrowserextra.SampleActivity")
+        Mockito.`when`(siblingActivity.componentName).thenReturn(siblingComponent)
+        assertFalse(AutoScreenSkipList.isSkippedByClassName("com.proyecto26.inappbrowserextra.SampleActivity"))
+        assertFalse(AutoScreenSkipList.shouldSkipActivity(siblingActivity))
+        assertEquals(
+            AutoScreenSkipList.ActivitySkipReason.NONE,
+            AutoScreenSkipList.classifyActivitySkip(siblingActivity),
+        )
+    }
+
+    @Test
     fun testConsumerProguardKeepsAllWrapperExactClasses() {
         val skipListFile = resolveAndroidCoreFile("src/main/kotlin/com/mparticle/internal/AutoScreenSkipList.kt")
         val skipListWithoutComments = skipListFile
@@ -8391,6 +8416,78 @@ class AutoScreenTrackingTest {
         flushFrames()
         assertEquals(1, capturedScreenMessages().size)
         assertEquals(visitId, appStateManager.getBoundScreenViewIdForActivity(wrapperHost))
+    }
+
+    @Test
+    fun testWrapperHostSkipsSecondPageViewAfterSkippedInterstitialReturn() {
+        val wrapperHost = Mockito.mock(crc64SampleWrapperActivity::class.java)
+        Mockito.`when`(wrapperHost.taskId).thenReturn(1)
+        val browserActivity = Mockito.mock(SampleDetailActivity::class.java)
+        Mockito.`when`(browserActivity.taskId).thenReturn(1)
+        val browserComponent = Mockito.mock(ComponentName::class.java)
+        Mockito.`when`(browserComponent.className).thenReturn("com.proyecto26.inappbrowser.SampleBrowserActivity")
+        Mockito.`when`(browserActivity.componentName).thenReturn(browserComponent)
+        assertTrue(AutoScreenSkipList.isWrapperHostActivity(wrapperHost))
+        assertTrue(AutoScreenSkipList.shouldSkipActivity(browserActivity))
+        assertFalse(appStateManager.isOverlayActivity(browserActivity))
+
+        appStateManager.onActivityResumed(wrapperHost)
+        mp.Internal().reportWrapperRoute("/home", "/home", mapOf("tab" to "feed"), wrapperHost)
+        flushFrames()
+        val visitId = appStateManager.getBoundScreenViewIdForActivity(wrapperHost)
+        assertNotNull(visitId)
+        assertEquals(1, capturedScreenMessages().size)
+
+        appStateManager.onActivityPaused(wrapperHost)
+        appStateManager.onActivityResumed(browserActivity)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertNull(appStateManager.getCurrentScreenViewId())
+
+        appStateManager.onActivityPaused(browserActivity)
+        appStateManager.onActivityDestroyed(browserActivity)
+        appStateManager.onActivityResumed(wrapperHost)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+        assertEquals(visitId, appStateManager.getBoundScreenViewIdForActivity(wrapperHost))
+        assertEquals(visitId, appStateManager.getOrCreateScreenViewIdForPlacement())
+    }
+
+    @Test
+    fun testWrapperHostLogsNewRouteAfterSkippedInterstitialWhenRouteChanges() {
+        val wrapperHost = Mockito.mock(crc64SampleWrapperActivity::class.java)
+        Mockito.`when`(wrapperHost.taskId).thenReturn(1)
+        val browserActivity = Mockito.mock(SampleDetailActivity::class.java)
+        Mockito.`when`(browserActivity.taskId).thenReturn(1)
+        val browserComponent = Mockito.mock(ComponentName::class.java)
+        Mockito.`when`(browserComponent.className).thenReturn("com.proyecto26.inappbrowser.SampleBrowserActivity")
+        Mockito.`when`(browserActivity.componentName).thenReturn(browserComponent)
+
+        appStateManager.onActivityResumed(wrapperHost)
+        mp.Internal().reportWrapperRoute("/home", "/home", mapOf("tab" to "feed"), wrapperHost)
+        flushFrames()
+        val visitId = appStateManager.getBoundScreenViewIdForActivity(wrapperHost)
+        assertNotNull(visitId)
+        assertEquals(1, capturedScreenMessages().size)
+
+        appStateManager.onActivityPaused(wrapperHost)
+        appStateManager.onActivityResumed(browserActivity)
+        flushFrames()
+        mp.Internal().reportWrapperRoute("/details", "/details", null, wrapperHost)
+        flushFrames()
+        assertEquals(1, capturedScreenMessages().size)
+
+        appStateManager.onActivityPaused(browserActivity)
+        appStateManager.onActivityDestroyed(browserActivity)
+        appStateManager.onActivityResumed(wrapperHost)
+        flushFrames()
+
+        val msgs = capturedScreenMessages()
+        assertEquals(2, msgs.size)
+        assertEquals("/details", msgs[1].optString(MessageKey.NAME))
+        val newVisitId = appStateManager.getBoundScreenViewIdForActivity(wrapperHost)
+        assertNotNull(newVisitId)
+        assertNotEquals(visitId, newVisitId)
     }
 
     @Test
