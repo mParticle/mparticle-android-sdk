@@ -177,3 +177,19 @@
 -keepclassmembers,allowoptimization class androidx.navigation.fragment.DialogFragmentNavigator$Destination {
     public java.lang.String getClassName();
 }
+
+# Wrapper host Activity base classes matched by name in AutoScreenSkipList.
+# -keepnames implies allowshrinking, so apps without a wrapper drop them.
+-keepnames class com.facebook.react.ReactActivity
+-keepnames class io.flutter.embedding.android.FlutterActivity
+-keepnames class io.flutter.embedding.android.FlutterFragmentActivity
+-keepnames class io.flutter.app.FlutterActivity
+-keepnames class com.unity3d.player.UnityPlayerActivity
+-keepnames class com.unity3d.player.UnityPlayerGameActivity
+-keepnames class org.apache.cordova.CordovaActivity
+-keepnames class com.getcapacitor.BridgeActivity
+-keepnames class microsoft.maui.** extends android.app.Activity
+-keepnames class crc64*.** extends android.app.Activity
+-keepnames class md5*.** extends android.app.Activity
+-keepnames class **.crc64* extends android.app.Activity
+-keepnames class **.md5* extends android.app.Activity

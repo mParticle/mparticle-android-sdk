@@ -119,6 +119,9 @@ kotlin {
 
 // ReleaseBytecodeMonitorTest checks the R8-minified classes that ship in the release AAR.
 tasks.withType(Test).configureEach { test ->
+    test.inputs.file(layout.projectDirectory.file('consumer-proguard.pro'))
+        .withPropertyName('consumerProguardRules')
+        .withPathSensitivity(PathSensitivity.NONE)
     if (test.name == 'testReleaseUnitTest') {
         def releaseAar = tasks.named('bundleReleaseAar').flatMap { it.archiveFile }
         test.inputs.file(releaseAar).withPropertyName('releaseAar').withPathSensitivity(PathSensitivity.NONE)

@@ -44,6 +44,7 @@ import org.junit.Test
 import org.mockito.ArgumentCaptor
 import org.mockito.MockedStatic
 import org.mockito.Mockito
+import java.io.File
 import java.lang.ref.WeakReference
 import java.util.Random
 
@@ -554,6 +555,55 @@ class AutoScreenTrackingTest {
         @Suppress("DEPRECATION")
         Mockito.`when`(pm.getActivityInfo(comp, PackageManager.GET_META_DATA)).thenReturn(info)
         assertTrue(AutoScreenSkipList.shouldSkipActivity(manifestActivity))
+    }
+
+    @Test
+    fun testConsumerProguardKeepsAllWrapperExactClasses() {
+        val skipListFile = resolveAndroidCoreFile("src/main/kotlin/com/mparticle/internal/AutoScreenSkipList.kt")
+        val skipListWithoutComments = skipListFile
+            .readText()
+            .replace(Regex("""/\*.*?\*/""", RegexOption.DOT_MATCHES_ALL), "")
+            .lineSequence()
+            .joinToString("\n") { it.substringBefore("//") }
+        val wrapperSetRegex = Regex("""val\s+wrapperExactClasses\b[^=]*=\s*setOf\(([^)]*)\)""")
+        val wrapperSetMatch = wrapperSetRegex.find(skipListWithoutComments)
+        assertNotNull("Could not find wrapperExactClasses set in ${skipListFile.path}", wrapperSetMatch)
+        val wrapperClasses = Regex("\"([^\"]+)\"").findAll(wrapperSetMatch!!.groupValues[1]).map { it.groupValues[1] }.toSet()
+        assertTrue("Expected wrapperExactClasses to be non-empty", wrapperClasses.isNotEmpty())
+        assertTrue("Expected wrapperExactClasses to include ReactActivity", "com.facebook.react.ReactActivity" in wrapperClasses)
+
+        val proguardFile = resolveAndroidCoreFile("consumer-proguard.pro")
+        val activeRules = proguardFile
+            .readLines()
+            .map { it.substringBefore('#').trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        val keptClassRegex = Regex("""^-keepnames\s+class\s+([^\s{]+)\s*$""")
+        val keptClassNames = activeRules
+            .mapNotNull { line -> keptClassRegex.matchEntire(line)?.groupValues?.get(1) }
+            .toSet()
+        val missing = wrapperClasses.filterNot { it in keptClassNames }.sorted()
+        assertEquals("Missing -keepnames rules in ${proguardFile.path} for AutoScreenSkipList.wrapperExactClasses", emptyList<String>(), missing)
+
+        val expectedMauiRules = listOf(
+            "-keepnames class microsoft.maui.** extends android.app.Activity",
+            "-keepnames class crc64*.** extends android.app.Activity",
+            "-keepnames class md5*.** extends android.app.Activity",
+            "-keepnames class **.crc64* extends android.app.Activity",
+            "-keepnames class **.md5* extends android.app.Activity",
+        )
+        val missingMauiRules = expectedMauiRules.filterNot { it in activeRules }
+        assertEquals("Missing MAUI -keepnames rules in ${proguardFile.path}", emptyList<String>(), missingMauiRules)
+    }
+
+    private fun resolveAndroidCoreFile(relativePath: String): File {
+        val direct = File(relativePath)
+        if (direct.isFile) {
+            return direct
+        }
+        val fromRoot = File("android-core", relativePath)
+        check(fromRoot.isFile) { "Missing $relativePath (checked ${direct.absolutePath} and ${fromRoot.absolutePath})" }
+        return fromRoot
     }
 
     @Test
