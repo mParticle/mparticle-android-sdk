@@ -278,6 +278,12 @@ When `AutoLogPageView` is turned on for your workspace, the SDK logs screen view
 
 Do not also call `MParticle.logScreen` in these apps. One call turns automatic tracking off until the next app version.
 
+### Screen Naming
+
+- **Activities and plain full-screen Fragments:** named by their simple class name (`javaClass.simpleName`). Full-screen Fragments inside a tracked `NavHost` use AndroidX Navigation destination naming instead.
+- **AndroidX Navigation destinations:** resolved in order: `destination.route` (trimmed, if non-empty); then the destination ID's resource entry name (`getResourceEntryName(id)`, trimmed, if non-empty and not `0_resource_name_obfuscated`); then `destination.label` (trimmed, if non-empty). If none yields a name, or if the first non-empty candidate exceeds 256 characters, the destination is not logged (later sources are not tried).
+- **Resource shortening and obfuscation:** when resource shrinking or obfuscation replaces destination ID names with `0_resource_name_obfuscated` (or shortens/renames them), set an explicit `app:route` on XML navigation destinations (or a `route` in Compose Navigation) so screen names stay stable and readable. Because `MParticle.Navigation.excludeRoutes(...)` matches the resolved name, update any exclusion written for the old resource name or label.
+
 With predictive back gestures in Compose Navigation, Android composes the previous destination as soon as the swipe starts and before navigation commits (and the user may cancel). Request offers once the destination reaches `RESUMED` so they are not sent with the previous screen's `screen_view_id`.
 
 To leave a screen out:
