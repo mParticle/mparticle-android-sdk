@@ -551,36 +551,91 @@ public class ConfigManager {
 
     public void updateConfig(JSONObject responseJSON, String etag, String
             lastModified) throws JSONException {
-        boolean autoLogChanged;
+        boolean shouldNotify = false;
+        Throwable primaryFailure = null;
         synchronized (this) {
             if (responseJSON == null) {
                 responseJSON = new JSONObject();
             }
-            JSONArray kitConfig = responseJSON.has(KEY_EMBEDDED_KITS) ? (JSONArray) responseJSON.remove(KEY_EMBEDDED_KITS) : null;
-            JSONArray trustedOut = new JSONArray();
-            JSONArray combinedKitConfig = SideloadedKitsUtils.INSTANCE.combineConfig(
-                    kitConfig,
-                    sideloadedKits,
-                    getTrustedSideloadedConfigArray(),
-                    trustedOut
-            );
-            saveCombinedConfigJson(responseJSON, kitConfig, combinedKitConfig, trustedOut, etag, lastModified, System.currentTimeMillis());
-            autoLogChanged = updateCoreConfig(responseJSON, true);
-            updateKitConfig(combinedKitConfig);
+            boolean previousAutoLogPageView = autoLogPageViewFlag;
+            try {
+                if (!parseAutoLogPageView(responseJSON)) {
+                    autoLogPageViewFlag = false;
+                }
+                JSONArray kitConfig = responseJSON.has(KEY_EMBEDDED_KITS) ? (JSONArray) responseJSON.remove(KEY_EMBEDDED_KITS) : null;
+                JSONArray trustedOut = new JSONArray();
+                JSONArray combinedKitConfig = SideloadedKitsUtils.INSTANCE.combineConfig(
+                        kitConfig,
+                        sideloadedKits,
+                        getTrustedSideloadedConfigArray(),
+                        trustedOut
+                );
+                saveCombinedConfigJson(responseJSON, kitConfig, combinedKitConfig, trustedOut, etag, lastModified, System.currentTimeMillis());
+                updateCoreConfig(responseJSON, true);
+                updateKitConfig(combinedKitConfig);
+            } catch (Throwable t) {
+                primaryFailure = t;
+            } finally {
+                boolean currentAutoLogPageView = autoLogPageViewFlag;
+                shouldNotify = previousAutoLogPageView != currentAutoLogPageView
+                        && (primaryFailure == null || !currentAutoLogPageView);
+            }
         }
-        if (autoLogChanged) {
-            notifyAutoScreenTrackerConfigUpdated();
+        notifyAutoScreenTrackerAfterUpdate(shouldNotify, primaryFailure);
+        if (primaryFailure != null) {
+            sneakyThrow(primaryFailure);
         }
     }
 
     public void reloadCoreConfig(JSONObject responseJSON) throws JSONException {
-        boolean autoLogChanged;
+        boolean shouldNotify = false;
+        Throwable primaryFailure = null;
         synchronized (this) {
-            autoLogChanged = updateCoreConfig(responseJSON, false);
+            boolean previousAutoLogPageView = autoLogPageViewFlag;
+            try {
+                updateCoreConfig(responseJSON, false);
+            } catch (Throwable t) {
+                primaryFailure = t;
+            } finally {
+                boolean currentAutoLogPageView = autoLogPageViewFlag;
+                shouldNotify = previousAutoLogPageView != currentAutoLogPageView
+                        && (primaryFailure == null || !currentAutoLogPageView);
+            }
         }
-        if (autoLogChanged) {
+        notifyAutoScreenTrackerAfterUpdate(shouldNotify, primaryFailure);
+        if (primaryFailure != null) {
+            sneakyThrow(primaryFailure);
+        }
+    }
+
+    private static boolean parseAutoLogPageView(JSONObject responseJSON) {
+        JSONObject flagsObject = responseJSON.optJSONObject(KEY_FLAGS);
+        Object rawAutoLog = flagsObject != null ? flagsObject.opt(KEY_AUTO_LOG_PAGE_VIEW) : null;
+        return rawAutoLog instanceof String && "True".equals(rawAutoLog);
+    }
+
+    private void notifyAutoScreenTrackerAfterUpdate(boolean shouldNotify, @Nullable Throwable primaryFailure) {
+        if (!shouldNotify) {
+            return;
+        }
+        if (primaryFailure == null) {
             notifyAutoScreenTrackerConfigUpdated();
+            return;
         }
+        try {
+            notifyAutoScreenTrackerConfigUpdated();
+        } catch (Throwable notifyError) {
+            try {
+                Logger.error(notifyError);
+            } catch (Throwable ignored) {
+                // Preserve the original config failure even if a custom log handler throws.
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> void sneakyThrow(Throwable failure) throws T {
+        throw (T) failure;
     }
 
     private void notifyAutoScreenTrackerConfigUpdated() {
@@ -603,8 +658,13 @@ public class ConfigManager {
         }
     }
 
-    private synchronized boolean updateCoreConfig(JSONObject responseJSON, boolean newConfig) throws
+    private synchronized void updateCoreConfig(JSONObject responseJSON, boolean newConfig) throws
             JSONException {
+        boolean nextAutoLogPageView = parseAutoLogPageView(responseJSON);
+        if (!nextAutoLogPageView) {
+            autoLogPageViewFlag = false;
+        }
+
         SharedPreferences.Editor editor = sPreferences.edit();
         if (responseJSON.has(KEY_UNHANDLED_EXCEPTIONS)) {
             mLogUnhandledExceptions = responseJSON.getString(KEY_UNHANDLED_EXCEPTIONS);
@@ -620,11 +680,8 @@ public class ConfigManager {
             editor.putBoolean(KEY_DIRECT_URL_ROUTING, directUrlRouting);
         }
 
-        boolean nextAutoLogPageView = false;
         if (responseJSON.has(KEY_FLAGS)) {
             JSONObject items = responseJSON.getJSONObject(KEY_FLAGS);
-            Object rawAutoLog = items.opt(KEY_AUTO_LOG_PAGE_VIEW);
-            nextAutoLogPageView = rawAutoLog instanceof String && "True".equals(rawAutoLog);
             if (items.has(KEY_AUDIENCE_API)) {
                 audienceAPIFlag = items.getBoolean(KEY_AUDIENCE_API);
             }
@@ -690,12 +747,10 @@ public class ConfigManager {
                 instance.Internal().getKitManager().updateDataplan(mDataplanOptions);
             }
         }
-        boolean previousAutoLogPageView = autoLogPageViewFlag;
         autoLogPageViewFlag = nextAutoLogPageView;
         editor.apply();
         applyConfig();
         onConfigLoaded(ConfigType.CORE, newConfig);
-        return previousAutoLogPageView != nextAutoLogPageView;
     }
 
     public String getActiveModuleIds() {

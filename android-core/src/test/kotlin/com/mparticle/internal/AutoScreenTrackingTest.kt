@@ -28,6 +28,7 @@ import com.mparticle.internal.Constants.MessageKey
 import com.mparticle.internal.database.services.MParticleDBManager
 import com.mparticle.internal.messages.BaseMPMessage
 import com.mparticle.mock.MockContext
+import org.json.JSONException
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -37,6 +38,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.mockito.ArgumentCaptor
@@ -243,6 +245,170 @@ class AutoScreenTrackingTest {
 
         realConfig.updateConfig(JSONObject("""{}"""))
         assertFalse(realConfig.isAutoLogPageViewEnabled)
+    }
+
+    @Test
+    fun testConfigManagerClearsAutoLogPageViewAndNotifiesOnMalformedFlagsOrLaterJsonException() {
+        val realConfig = ConfigManager(context)
+        val trackerMock = Mockito.mock(AutoScreenTracker::class.java)
+        var lockHeldDuringNotify: Boolean? = null
+        Mockito.doAnswer {
+            lockHeldDuringNotify = Thread.holdsLock(realConfig)
+            null
+        }.`when`(trackerMock).onConfigUpdated()
+        setMParticleField("mAutoScreenTracker", trackerMock)
+
+        val payloads =
+            listOf(
+                """{"flags":"not-an-object"}""",
+                """{"flags":[]}""",
+                """{"flags":123}""",
+                """{"flags":true}""",
+                """{"flags":null}""",
+                """{"flags":{"AutoLogPageView":"false","AudienceAPI":"not-a-boolean"}}""",
+                """{"flags":{"AudienceAPI":"not-a-boolean"}}""",
+                """{"oo":"not-a-boolean"}""",
+                """{"flags":{"AutoLogPageView":"false"},"oo":"not-a-boolean"}""",
+            )
+
+        for (payload in payloads) {
+            realConfig.updateConfig(JSONObject("""{"flags":{"AutoLogPageView":"True"}}"""))
+            assertTrue(realConfig.isAutoLogPageViewEnabled)
+            Mockito.clearInvocations(trackerMock)
+            lockHeldDuringNotify = null
+
+            try {
+                realConfig.updateConfig(JSONObject(payload))
+                fail("Expected JSONException for updateConfig payload: $payload")
+            } catch (_: JSONException) {
+            }
+            assertFalse("Expected AutoLogPageView cleared for updateConfig payload: $payload", realConfig.isAutoLogPageViewEnabled)
+            Mockito.verify(trackerMock).onConfigUpdated()
+            assertEquals(false, lockHeldDuringNotify)
+
+            realConfig.updateConfig(JSONObject("""{"flags":{"AutoLogPageView":"True"}}"""))
+            assertTrue(realConfig.isAutoLogPageViewEnabled)
+            Mockito.clearInvocations(trackerMock)
+            lockHeldDuringNotify = null
+
+            try {
+                realConfig.reloadCoreConfig(JSONObject(payload))
+                fail("Expected JSONException for reloadCoreConfig payload: $payload")
+            } catch (_: JSONException) {
+            }
+            assertFalse("Expected AutoLogPageView cleared for reloadCoreConfig payload: $payload", realConfig.isAutoLogPageViewEnabled)
+            Mockito.verify(trackerMock).onConfigUpdated()
+            assertEquals(false, lockHeldDuringNotify)
+        }
+    }
+
+    @Test
+    fun testConfigManagerDoesNotEnableAutoLogPageViewOnLaterJsonException() {
+        val realConfig = ConfigManager(context)
+        val trackerMock = Mockito.mock(AutoScreenTracker::class.java)
+        setMParticleField("mAutoScreenTracker", trackerMock)
+        assertFalse(realConfig.isAutoLogPageViewEnabled)
+
+        val payload = """{"flags":{"AutoLogPageView":"True"},"oo":"not-a-boolean"}"""
+        try {
+            realConfig.updateConfig(JSONObject(payload))
+            fail("Expected JSONException for updateConfig payload: $payload")
+        } catch (_: JSONException) {
+        }
+        assertFalse(realConfig.isAutoLogPageViewEnabled)
+        Mockito.verify(trackerMock, Mockito.never()).onConfigUpdated()
+
+        try {
+            realConfig.reloadCoreConfig(JSONObject(payload))
+            fail("Expected JSONException for reloadCoreConfig payload: $payload")
+        } catch (_: JSONException) {
+        }
+        assertFalse(realConfig.isAutoLogPageViewEnabled)
+        Mockito.verify(trackerMock, Mockito.never()).onConfigUpdated()
+    }
+
+    @Test
+    fun testConfigManagerClearsAutoLogPageViewOnNonArrayEmbeddedKitsAndPreservesPrimaryFailure() {
+        val realConfig = ConfigManager(context)
+        val trackerMock = Mockito.mock(AutoScreenTracker::class.java)
+        var lockHeldDuringNotify: Boolean? = null
+        Mockito.doAnswer {
+            lockHeldDuringNotify = Thread.holdsLock(realConfig)
+            null
+        }.`when`(trackerMock).onConfigUpdated()
+        setMParticleField("mAutoScreenTracker", trackerMock)
+
+        realConfig.updateConfig(JSONObject("""{"flags":{"AutoLogPageView":"True"}}"""))
+        assertTrue(realConfig.isAutoLogPageViewEnabled)
+        Mockito.clearInvocations(trackerMock)
+        lockHeldDuringNotify = null
+
+        val badEmbeddedKitsPayload = """{"flags":{"AutoLogPageView":"false"},"${ConfigManager.KEY_EMBEDDED_KITS}":"not-an-array"}"""
+        try {
+            realConfig.updateConfig(JSONObject(badEmbeddedKitsPayload))
+            fail("Expected ClassCastException for non-array embedded kits")
+        } catch (_: ClassCastException) {
+        }
+        assertFalse(realConfig.isAutoLogPageViewEnabled)
+        Mockito.verify(trackerMock).onConfigUpdated()
+        assertEquals(false, lockHeldDuringNotify)
+
+        realConfig.updateConfig(JSONObject("""{"flags":{"AutoLogPageView":"True"}}"""))
+        assertTrue(realConfig.isAutoLogPageViewEnabled)
+        Mockito.clearInvocations(trackerMock)
+        Mockito.doThrow(IllegalStateException("tracker notify failed")).`when`(trackerMock).onConfigUpdated()
+        try {
+            realConfig.updateConfig(JSONObject("""{"flags":"not-an-object"}"""))
+            fail("Expected JSONException to be preserved when tracker notification throws")
+        } catch (_: JSONException) {
+        }
+        assertFalse(realConfig.isAutoLogPageViewEnabled)
+        Mockito.verify(trackerMock).onConfigUpdated()
+    }
+
+    @Test
+    fun testConfigManagerNotifiesTrackerOnValidEnableAndDisableTransitionsOnly() {
+        val realConfig = ConfigManager(context)
+        val trackerMock = Mockito.mock(AutoScreenTracker::class.java)
+        var lockHeldDuringNotify: Boolean? = null
+        Mockito.doAnswer {
+            lockHeldDuringNotify = Thread.holdsLock(realConfig)
+            null
+        }.`when`(trackerMock).onConfigUpdated()
+        setMParticleField("mAutoScreenTracker", trackerMock)
+
+        realConfig.updateConfig(JSONObject("""{"flags":{"AutoLogPageView":"True"}}"""))
+        assertTrue(realConfig.isAutoLogPageViewEnabled)
+        Mockito.verify(trackerMock).onConfigUpdated()
+        assertEquals(false, lockHeldDuringNotify)
+
+        Mockito.clearInvocations(trackerMock)
+        realConfig.updateConfig(JSONObject("""{"flags":{"AutoLogPageView":"True"}}"""))
+        assertTrue(realConfig.isAutoLogPageViewEnabled)
+        Mockito.verify(trackerMock, Mockito.never()).onConfigUpdated()
+
+        Mockito.clearInvocations(trackerMock)
+        lockHeldDuringNotify = null
+        realConfig.updateConfig(JSONObject("""{"flags":{"AutoLogPageView":"false"}}"""))
+        assertFalse(realConfig.isAutoLogPageViewEnabled)
+        Mockito.verify(trackerMock).onConfigUpdated()
+        assertEquals(false, lockHeldDuringNotify)
+
+        realConfig.updateConfig(JSONObject("""{"flags":{"AutoLogPageView":"True"}}"""))
+        Mockito.clearInvocations(trackerMock)
+        lockHeldDuringNotify = null
+        realConfig.updateConfig(JSONObject("""{}"""))
+        assertFalse(realConfig.isAutoLogPageViewEnabled)
+        Mockito.verify(trackerMock).onConfigUpdated()
+        assertEquals(false, lockHeldDuringNotify)
+
+        realConfig.reloadCoreConfig(JSONObject("""{"flags":{"AutoLogPageView":"True"}}"""))
+        Mockito.clearInvocations(trackerMock)
+        lockHeldDuringNotify = null
+        realConfig.reloadCoreConfig(JSONObject("""{}"""))
+        assertFalse(realConfig.isAutoLogPageViewEnabled)
+        Mockito.verify(trackerMock).onConfigUpdated()
+        assertEquals(false, lockHeldDuringNotify)
     }
 
     @Test
