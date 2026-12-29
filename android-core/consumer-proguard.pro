@@ -61,6 +61,10 @@
     public void addAutoScreenEnabledListener(com.mparticle.MParticle$AutoScreenEnabledListener);
     public void removeAutoScreenEnabledListener(com.mparticle.MParticle$AutoScreenEnabledListener);
 }
+# Invoked reflectively by wrapper SDKs during runtime invalidation.
+-keep class com.mparticle.MParticle$Internal {
+    public void clearWrapperRouteState(android.app.Activity);
+}
 -keep,allowshrinking class com.mparticle.internal.AutoScreenTracker$WrapperRouteScreenViewIdResult {
     public com.mparticle.internal.AutoScreenTracker$WrapperRouteScreenViewIdResult$Status getStatus();
     public java.lang.String getScreenViewId();

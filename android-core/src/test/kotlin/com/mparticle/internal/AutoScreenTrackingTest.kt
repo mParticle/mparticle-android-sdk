@@ -8028,6 +8028,216 @@ class AutoScreenTrackingTest {
     }
 
     @Test
+    fun testWrapperContextInvalidatedClearsPendingConfigChangeAndPreventsPreviousPageCarryOver() {
+        val oldHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(oldHost.taskId).thenReturn(71)
+        Mockito.`when`(oldHost.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityResumed(oldHost)
+        mp.Internal().reportWrapperRoute("/cart", "route-cart", null, oldHost)
+        flushFrames()
+        val oldCartId = appStateManager.getBoundScreenViewIdForActivity(oldHost)
+        assertNotNull(oldCartId)
+        assertEquals(oldCartId, mp.Internal().resolveWrapperRouteScreenViewId("route-cart"))
+
+        appStateManager.onActivityPaused(oldHost)
+        appStateManager.onActivityDestroyed(oldHost)
+        mp.Internal().clearWrapperRouteState(oldHost)
+
+        val newHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(newHost.taskId).thenReturn(71)
+        Mockito.`when`(newHost.isChangingConfigurations).thenReturn(false)
+        appStateManager.onActivityCreated(newHost, Mockito.mock(Bundle::class.java))
+        appStateManager.onActivityResumed(newHost)
+        flushFrames()
+
+        assertNull(mp.Internal().resolveWrapperRouteScreenViewId("route-cart"))
+        assertEquals(
+            AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.UNKNOWN_ROUTE_KEY,
+            mp.Internal().resolveWrapperRouteScreenViewIdResult("route-cart").status,
+        )
+        assertNotEquals(oldCartId, appStateManager.getBoundScreenViewIdForActivity(newHost))
+        val pendingField = AutoScreenTracker::class.java.getDeclaredField("pendingConfigChangeVisit").apply { isAccessible = true }
+        assertNull(pendingField.get(autoScreenTracker))
+
+        mp.Internal().reportWrapperRoute("/home", "route-home", null, newHost)
+        flushFrames()
+        val homeId = appStateManager.getBoundScreenViewIdForActivity(newHost)
+        assertNotNull(homeId)
+        assertNotEquals(oldCartId, homeId)
+        assertEquals(homeId, mp.Internal().resolveWrapperRouteScreenViewId("route-home"))
+    }
+
+    @Test
+    fun testWrapperContextInvalidatedClearsCurrentHostStateWithoutRecreationAndPreservesForeignLiveHost() {
+        val otherHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(otherHost.taskId).thenReturn(72)
+        appStateManager.onActivityResumed(otherHost)
+        mp.Internal().reportWrapperRoute("/other", "route-other", null, otherHost)
+        flushFrames()
+        val otherId = mp.Internal().resolveWrapperRouteScreenViewId("route-other")
+        assertNotNull(otherId)
+
+        val rnHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(rnHost.taskId).thenReturn(73)
+        appStateManager.onActivityResumed(rnHost)
+        mp.Internal().reportWrapperRoute("/home", "route-home-reload", null, rnHost)
+        flushFrames()
+        val oldHomeId = appStateManager.getBoundScreenViewIdForActivity(rnHost)
+        assertNotNull(oldHomeId)
+
+        mp.Internal().clearWrapperRouteState(rnHost)
+
+        assertNull(mp.Internal().resolveWrapperRouteScreenViewId("route-home-reload"))
+        assertNull(appStateManager.getBoundScreenViewIdForActivity(rnHost))
+        assertEquals(otherId, mp.Internal().resolveWrapperRouteScreenViewId("route-other"))
+
+        mp.Internal().reportWrapperRoute("/home", "route-home-reload", null, rnHost)
+        flushFrames()
+        val newHomeId = appStateManager.getBoundScreenViewIdForActivity(rnHost)
+        assertNotNull(newHomeId)
+        assertNotEquals(oldHomeId, newHomeId)
+        assertEquals(newHomeId, mp.Internal().resolveWrapperRouteScreenViewId("route-home-reload"))
+    }
+
+    @Test
+    fun testWrapperContextInvalidatedPreservesPlainNativeVisitNullHostAndRotatingForeignOwner() {
+        // 1. Null host is a no-op and preserves pending wrapper rotation state.
+        val rotatingHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(rotatingHost.taskId).thenReturn(75)
+        Mockito.`when`(rotatingHost.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityResumed(rotatingHost)
+        mp.Internal().reportWrapperRoute("/shared-rot", "route-shared-rot", null, rotatingHost)
+        flushFrames()
+        val rotatingId = mp.Internal().resolveWrapperRouteScreenViewId("route-shared-rot")
+        assertNotNull(rotatingId)
+
+        appStateManager.onActivityPaused(rotatingHost)
+        appStateManager.onActivityDestroyed(rotatingHost)
+        mp.Internal().clearWrapperRouteState(null)
+        assertEquals(rotatingId, mp.Internal().resolveWrapperRouteScreenViewId("route-shared-rot"))
+
+        // 2. Non-recreated same-class Activity in same task does not clear foreign pending wrapper rotation.
+        val unrelatedSameClassHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(unrelatedSameClassHost.taskId).thenReturn(75)
+        mp.Internal().clearWrapperRouteState(unrelatedSameClassHost)
+        assertEquals(rotatingId, mp.Internal().resolveWrapperRouteScreenViewId("route-shared-rot"))
+
+        // 3. Invalidating a host that never reported a wrapper route preserves its plain native visit binding.
+        val plainNativeHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(plainNativeHost.taskId).thenReturn(76)
+        appStateManager.onActivityResumed(plainNativeHost)
+        flushFrames()
+        val nativeId = appStateManager.getBoundScreenViewIdForActivity(plainNativeHost)
+        assertNotNull(nativeId)
+        mp.Internal().clearWrapperRouteState(plainNativeHost)
+        assertEquals(nativeId, appStateManager.getBoundScreenViewIdForActivity(plainNativeHost))
+    }
+
+    @Test
+    fun testWrapperContextInvalidatedProtectsRotatingNewerOwnerWithSameRouteKey() {
+        val oldHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(oldHost.taskId).thenReturn(77)
+        appStateManager.onActivityResumed(oldHost)
+        mp.Internal().reportWrapperRoute("/dup", "route-dup", null, oldHost)
+        flushFrames()
+
+        val newerHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(newerHost.taskId).thenReturn(78)
+        Mockito.`when`(newerHost.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityResumed(newerHost)
+        mp.Internal().reportWrapperRoute("/dup", "route-dup", null, newerHost)
+        flushFrames()
+        val newerId = mp.Internal().resolveWrapperRouteScreenViewId("route-dup")
+        assertNotNull(newerId)
+
+        appStateManager.onActivityPaused(newerHost)
+        appStateManager.onActivityDestroyed(newerHost)
+
+        // Clearing oldHost must not delete newerHost's pending rotation cache entry for the same routeKey.
+        mp.Internal().clearWrapperRouteState(oldHost)
+        assertEquals(newerId, mp.Internal().resolveWrapperRouteScreenViewId("route-dup"))
+    }
+
+    @Test
+    fun testWrapperRouteRotationWithChangedRouteBeforeResumeDoesNotSeedPreviousEmittedId() {
+        val oldHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(oldHost.taskId).thenReturn(74)
+        Mockito.`when`(oldHost.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityResumed(oldHost)
+        mp.Internal().reportWrapperRoute("/cart", "route-cart-before", null, oldHost)
+        flushFrames()
+        val oldCartId = appStateManager.getBoundScreenViewIdForActivity(oldHost)
+        assertNotNull(oldCartId)
+
+        appStateManager.onActivityPaused(oldHost)
+        appStateManager.onActivityDestroyed(oldHost)
+
+        val newHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(newHost.taskId).thenReturn(74)
+        Mockito.`when`(newHost.isChangingConfigurations).thenReturn(false)
+        appStateManager.onActivityCreated(newHost, Mockito.mock(Bundle::class.java))
+        mp.Internal().reportWrapperRoute("/home", "route-home-after", null, newHost)
+        appStateManager.onActivityResumed(newHost)
+
+        val pendingField = AutoScreenTracker::class.java.getDeclaredField("pendingConfigChangeVisit").apply { isAccessible = true }
+        assertNull(pendingField.get(autoScreenTracker))
+
+        val routesField = AutoScreenTracker::class.java.getDeclaredField("wrapperHostRoutes").apply { isAccessible = true }
+        val routes = routesField.get(autoScreenTracker) as List<*>
+        val newEntry = routes.first { entry ->
+            val ref = entry!!.javaClass.getDeclaredField("activityRef").apply { isAccessible = true }.get(entry) as java.lang.ref.WeakReference<*>
+            ref.get() === newHost
+        }
+        val lastEmittedId = newEntry!!.javaClass.getDeclaredField("lastEmittedScreenViewId").apply { isAccessible = true }.get(newEntry)
+        val immediateNewHomeId = appStateManager.getBoundScreenViewIdForActivity(newHost)
+        assertNotNull(immediateNewHomeId)
+        assertNotEquals(oldCartId, immediateNewHomeId)
+        assertEquals(immediateNewHomeId, lastEmittedId)
+
+        flushFrames()
+        val newHomeId = appStateManager.getBoundScreenViewIdForActivity(newHost)
+        assertNotNull(newHomeId)
+        assertNotEquals(oldCartId, newHomeId)
+        assertEquals(newHomeId, mp.Internal().resolveWrapperRouteScreenViewId("route-home-after"))
+    }
+
+    @Test
+    fun testWrapperRouteRotationWithExcludedChangedRouteBeforeResumeLeavesLastEmittedNull() {
+        AutoScreenSkipList.excludeRoutes("/excluded-after")
+        val oldHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(oldHost.taskId).thenReturn(74)
+        Mockito.`when`(oldHost.isChangingConfigurations).thenReturn(true)
+        appStateManager.onActivityResumed(oldHost)
+        mp.Internal().reportWrapperRoute("/cart", "route-cart-before-excl", null, oldHost)
+        flushFrames()
+        val oldCartId = appStateManager.getBoundScreenViewIdForActivity(oldHost)
+        assertNotNull(oldCartId)
+
+        appStateManager.onActivityPaused(oldHost)
+        appStateManager.onActivityDestroyed(oldHost)
+
+        val newHost = Mockito.mock(SampleMainActivity::class.java)
+        Mockito.`when`(newHost.taskId).thenReturn(74)
+        Mockito.`when`(newHost.isChangingConfigurations).thenReturn(false)
+        appStateManager.onActivityCreated(newHost, Mockito.mock(Bundle::class.java))
+        mp.Internal().reportWrapperRoute("/excluded-after", "route-excluded-after", null, newHost)
+        appStateManager.onActivityResumed(newHost)
+
+        val pendingField = AutoScreenTracker::class.java.getDeclaredField("pendingConfigChangeVisit").apply { isAccessible = true }
+        assertNull(pendingField.get(autoScreenTracker))
+
+        val routesField = AutoScreenTracker::class.java.getDeclaredField("wrapperHostRoutes").apply { isAccessible = true }
+        val routes = routesField.get(autoScreenTracker) as List<*>
+        val newEntry = routes.first { entry ->
+            val ref = entry!!.javaClass.getDeclaredField("activityRef").apply { isAccessible = true }.get(entry) as java.lang.ref.WeakReference<*>
+            ref.get() === newHost
+        }
+        val lastEmittedId = newEntry!!.javaClass.getDeclaredField("lastEmittedScreenViewId").apply { isAccessible = true }.get(newEntry)
+        assertNull(lastEmittedId)
+        assertNull(appStateManager.getBoundScreenViewIdForActivity(newHost))
+    }
+
+    @Test
     fun testWrapperRouteRespectsExplicitActivityExclusionAndRestoresBridgeVisitOnRotation() {
         val excludedActivity = Mockito.mock(SampleExcludedActivity::class.java)
         Mockito.`when`(excludedActivity.taskId).thenReturn(1)

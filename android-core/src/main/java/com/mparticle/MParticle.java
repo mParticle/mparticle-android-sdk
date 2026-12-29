@@ -2234,6 +2234,13 @@ public class MParticle {
         }
 
         @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+        public void clearWrapperRouteState(@Nullable Activity hostActivity) {
+            if (mAutoScreenTracker != null) {
+                mAutoScreenTracker.onWrapperContextInvalidated(hostActivity);
+            }
+        }
+
+        @RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
         @Nullable
         public String resolveWrapperRouteScreenViewId(@Nullable String routeKey) {
             if (mAutoScreenTracker == null) {

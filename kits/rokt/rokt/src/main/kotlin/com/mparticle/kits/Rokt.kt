@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import androidx.annotation.RestrictTo
 import com.mparticle.MParticle
+import com.mparticle.internal.AutoScreenTracker
 import com.mparticle.internal.KitFrameworkWrapper
 import com.mparticle.internal.KitManager
 import com.mparticle.internal.Logger
@@ -1040,11 +1041,42 @@ class Rokt internal constructor(private val mKitManager: KitManager) {
             )
         }
         val value = try {
-            instance
-                ?.Internal()
-                ?.appStateManager
-                ?.getOrCreateScreenViewIdForPlacement()
-                ?.takeIf { it.isNotBlank() }
+            val internal = instance?.Internal()
+            if (internal == null) {
+                null
+            } else if (normalizedRouteKey != null) {
+                val hasLookupMethod = try {
+                    internal.javaClass.getMethod("resolveWrapperRouteScreenViewIdResult", String::class.java)
+                    true
+                } catch (_: NoSuchMethodException) {
+                    false
+                }
+                val wrapperStatus = if (hasLookupMethod) {
+                    try {
+                        internal.resolveWrapperRouteScreenViewIdResult(normalizedRouteKey)?.status
+                    } catch (_: Throwable) {
+                        null
+                    }
+                } else {
+                    null
+                }
+                if (
+                    !hasLookupMethod ||
+                    wrapperStatus == AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.FALLBACK_ALLOWED
+                ) {
+                    internal
+                        .appStateManager
+                        ?.getOrCreateScreenViewIdForPlacement()
+                        ?.takeIf { it.isNotBlank() }
+                } else {
+                    null
+                }
+            } else {
+                internal
+                    .appStateManager
+                    ?.getOrCreateScreenViewIdForPlacement()
+                    ?.takeIf { it.isNotBlank() }
+            }
         } catch (_: Throwable) {
             null
         }

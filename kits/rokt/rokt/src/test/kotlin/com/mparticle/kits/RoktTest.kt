@@ -1394,4 +1394,97 @@ class RoktTest {
     fun testColdStartDefaultTimeout_hasNoPublicCompanion() {
         assertFalse(Rokt::class.java.declaredClasses.any { it.simpleName == "Companion" })
     }
+
+    @Test
+    fun testSelectPlacementsForWrapperRoute_doesNotSeedFallbackIdWhenNonFallbackOrError() {
+        val mainLooper = org.mockito.Mockito.mock(Looper::class.java)
+        org.powermock.api.mockito.PowerMockito.mockStatic(Looper::class.java)
+        `when`(Looper.getMainLooper()).thenReturn(mainLooper)
+        `when`(Looper.myLooper()).thenReturn(mainLooper)
+
+        val internal = org.mockito.Mockito.mock(MParticle.Internal::class.java)
+        val appStateManager = org.mockito.Mockito.mock(AppStateManager::class.java)
+        val session = org.mockito.Mockito.mock(Session::class.java)
+        `when`(mParticle.Internal()).thenReturn(internal)
+        `when`(internal.appStateManager).thenReturn(appStateManager)
+        `when`(mParticle.currentSession).thenReturn(session)
+        `when`(session.sessionUUID).thenReturn("SESSION-1")
+        `when`(appStateManager.getOrCreateScreenViewIdForPlacement()).thenReturn("sv-previous-page")
+        `when`(internal.resolveWrapperRouteScreenViewIdResult("route-unknown")).thenReturn(
+            com.mparticle.internal.AutoScreenTracker.WrapperRouteScreenViewIdResult(
+                com.mparticle.internal.AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.UNKNOWN_ROUTE_KEY,
+            ),
+        )
+        `when`(internal.resolveWrapperRouteScreenViewIdResult("route-resolved")).thenReturn(
+            com.mparticle.internal.AutoScreenTracker.WrapperRouteScreenViewIdResult(
+                com.mparticle.internal.AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.RESOLVED,
+                "sv-current-page",
+            ),
+        )
+        `when`(internal.resolveWrapperRouteScreenViewIdResult("route-error")).thenThrow(
+            RuntimeException("lookup failed"),
+        )
+        `when`(internal.resolveWrapperRouteScreenViewIdResult("route-linkage-error")).thenThrow(
+            NoSuchMethodError("inner linkage failure"),
+        )
+        `when`(internal.resolveWrapperRouteScreenViewIdResult("route-fallback")).thenReturn(
+            com.mparticle.internal.AutoScreenTracker.WrapperRouteScreenViewIdResult(
+                com.mparticle.internal.AutoScreenTracker.WrapperRouteScreenViewIdResult.Status.FALLBACK_ALLOWED,
+            ),
+        )
+
+        val capturedSnapshots = mutableListOf<ScreenViewIdSnapshot?>()
+        `when`(mParticleUser.getUserAttributes(any()))
+            .thenAnswer { invocation ->
+                val listener = invocation.getArgument<UserAttributeListenerType>(0)
+                if (listener is TypedUserAttributeListener) {
+                    listener.onUserAttributesReceived(emptyMap(), emptyMap(), 1L)
+                }
+                null
+            }
+        org.mockito.Mockito.doAnswer {
+            capturedSnapshots.add(RoktKit.currentCapturedScreenViewId())
+            null
+        }.`when`(roktListener).selectPlacements(any(), any(), any(), any(), any(), any(), any())
+
+        rokt.selectPlacementsForWrapperRoute(
+            identifier = "checkout",
+            attributes = mapOf("cart_value" to "42.00"),
+            routeKey = "route-unknown",
+        )
+        rokt.selectPlacementsForWrapperRoute(
+            identifier = "checkout",
+            attributes = mapOf("cart_value" to "42.00"),
+            routeKey = "route-resolved",
+        )
+        rokt.selectPlacementsForWrapperRoute(
+            identifier = "checkout",
+            attributes = mapOf("cart_value" to "42.00"),
+            routeKey = "route-error",
+        )
+        rokt.selectPlacementsForWrapperRoute(
+            identifier = "checkout",
+            attributes = mapOf("cart_value" to "42.00"),
+            routeKey = "route-linkage-error",
+        )
+        assertEquals(4, capturedSnapshots.size)
+        assertNull(capturedSnapshots[0]?.value)
+        assertEquals("route-unknown", capturedSnapshots[0]?.routeKey)
+        assertNull(capturedSnapshots[1]?.value)
+        assertEquals("route-resolved", capturedSnapshots[1]?.routeKey)
+        assertNull(capturedSnapshots[2]?.value)
+        assertEquals("route-error", capturedSnapshots[2]?.routeKey)
+        assertNull(capturedSnapshots[3]?.value)
+        assertEquals("route-linkage-error", capturedSnapshots[3]?.routeKey)
+        verify(appStateManager, never()).getOrCreateScreenViewIdForPlacement()
+
+        rokt.selectPlacementsForWrapperRoute(
+            identifier = "checkout",
+            attributes = mapOf("cart_value" to "42.00"),
+            routeKey = "route-fallback",
+        )
+        assertEquals(5, capturedSnapshots.size)
+        assertEquals("sv-previous-page", capturedSnapshots[4]?.value)
+        assertEquals("route-fallback", capturedSnapshots[4]?.routeKey)
+    }
 }
