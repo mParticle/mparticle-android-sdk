@@ -64,7 +64,7 @@ android {
     flavorDimensions += 'sizevariant'
     productFlavors {
         baseline { dimension 'sizevariant' }
-        compose { dimension 'sizevariant' }
+        create('compose') { dimension 'sizevariant' }
         kit { dimension 'sizevariant' }
         sdkplus { dimension 'sizevariant' }
     }
@@ -100,7 +100,7 @@ dependencies {
     // kit is Compose-based, so an empty baseline charged it for Compose the host already has.
     // This set is a convention, not a measured average: see README.md.
     implementation platform('androidx.compose:compose-bom:2026.05.01')
-    implementation 'androidx.core:core-ktx:1.15.0'
+    implementation 'androidx.core:core-ktx:1.18.0'
     implementation 'androidx.appcompat:appcompat:1.8.0'
     implementation 'androidx.activity:activity-compose:1.10.1'
     implementation 'androidx.lifecycle:lifecycle-runtime-compose:2.8.7'
